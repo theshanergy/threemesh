@@ -1,16 +1,24 @@
-import type { ToolId, InferenceResult, Vec3 } from '@/types'
+import type { ToolId, InferenceResult, Vec3, SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
-import { vec3Distance, formatLength } from '@/utils/math3d'
+import { vec3Distance, formatLength, vec3Sub, vec3Add, vec3Scale, vec3Length, vec3Normalize } from '@/utils/math3d'
 import { getOrCreateVertex, addEdge, splitAllEdgesAtVertex } from '@/core/GeometryModel'
 import { runFaceDetection } from '@/core/FaceDetection'
+import type { ParsedMeasurement } from '@/utils/measurement'
 
 interface LineState {
   isDrawing: boolean
   startPoint: Vec3 | null
   startInference: InferenceResult | null
   currentPoint: Vec3 | null
+}
+
+/** Params retained after a commit so a typed length can re-apply it. */
+interface LineCommit {
+  start: Vec3
+  dir: Vec3
+  historyIndex: number
 }
 
 export class LineTool extends BaseTool {
@@ -20,10 +28,12 @@ export class LineTool extends BaseTool {
   readonly statusText = 'Line: Click to set start point.'
 
   private state: LineState = { isDrawing: false, startPoint: null, startInference: null, currentPoint: null }
+  private lastCommit: LineCommit | null = null
 
   deactivate(): void {
     super.deactivate()
     this.state = { isDrawing: false, startPoint: null, startInference: null, currentPoint: null }
+    this.lastCommit = null
   }
 
   onMouseMove(e: MouseEvent): void {
@@ -86,18 +96,18 @@ export class LineTool extends BaseTool {
     this.finishLine()
   }
 
-  private commitLine(endPoint: Vec3, endInference: InferenceResult): void {
-    const start = this.state.startPoint!
-    if (vec3Distance(start, endPoint) < 1e-4) return
-
-    const store = useSceneStore.getState()
-
-    let m = store.model
+  /**
+   * Pure geometry of a line commit: create/find vertices, split crossed
+   * edges, add the edge, run face detection. Shared by the interactive
+   * commit and the typed-measurement re-apply.
+   */
+  private static buildLineModel(model: SceneModel, start: Vec3, end: Vec3): SceneModel {
+    let m = model
 
     // Create / find start and end vertices
     const [m1, v1id] = getOrCreateVertex(m, start)
     m = m1
-    const [m2, v2id] = getOrCreateVertex(m, endPoint)
+    const [m2, v2id] = getOrCreateVertex(m, end)
     m = m2
 
     // Split every existing edge that geometrically contains v1 or v2.
@@ -112,11 +122,26 @@ export class LineTool extends BaseTool {
     m = m3
 
     // Face detection (including split-face check)
-    m = runFaceDetection(m, v1id, v2id)
+    return runFaceDetection(m, v1id, v2id)
+  }
 
-    // Push history after model is fully built so the snapshot is valid
+  private commitLine(endPoint: Vec3, endInference: InferenceResult): void {
+    const start = this.state.startPoint!
+    if (vec3Distance(start, endPoint) < 1e-4) return
+
+    const store = useSceneStore.getState()
+
+    // Apply first, then push — history snapshots the post-operation state.
+    // applyEdit routes the commit into the open edit context (root when none).
+    this.applyEdit(m => LineTool.buildLineModel(m, start, endPoint))
     store.pushToHistory('Draw Line')
-    store.applyModel(m)
+
+    // Retain segment params so a typed length can re-apply this commit
+    this.lastCommit = {
+      start,
+      dir: vec3Normalize(vec3Sub(endPoint, start)),
+      historyIndex: useSceneStore.getState().historyIndex,
+    }
 
     // Continue from the end point (chain lines)
     this.state.startPoint = endPoint
@@ -139,5 +164,43 @@ export class LineTool extends BaseTool {
     if (e.key === 'Escape') {
       this.finishLine()
     }
+  }
+
+  applyMeasurement(parsed: ParsedMeasurement): boolean {
+    if (parsed.kind !== 'length') return false
+    const len = parsed.value
+    if (Math.abs(len) < 1e-4) return false
+
+    // Mid-operation: place the endpoint at the typed length along the
+    // current rubber-band direction (negative reverses).
+    if (this.state.isDrawing && this.state.startPoint && this.state.currentPoint) {
+      const start = this.state.startPoint
+      const dirVec = vec3Sub(this.state.currentPoint, start)
+      if (vec3Length(dirVec) > 1e-6) {
+        const end = vec3Add(start, vec3Scale(vec3Normalize(dirVec), len))
+        this.commitLine(end, { type: 'endpoint', position: end })
+        this.ctx.sceneSync.clearTemp()
+        return true
+      }
+    }
+
+    // Just committed: re-place the last segment's endpoint at the typed
+    // length along its original direction.
+    if (this.lastCommit) {
+      const { start, dir, historyIndex } = this.lastCommit
+      const end = vec3Add(start, vec3Scale(dir, len))
+      if (vec3Distance(start, end) < 1e-4) return false
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Line', base => LineTool.buildLineModel(base, start, end))
+      if (!ok) return false
+      // The chain continues from the re-placed endpoint
+      if (this.state.isDrawing) {
+        this.state.startPoint = end
+        this.state.currentPoint = end
+      }
+      useToolStore.getState().setMeasurement(formatLength(Math.abs(len)))
+      return true
+    }
+
+    return false
   }
 }

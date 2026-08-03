@@ -3,9 +3,19 @@ import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { vec3Distance, formatLength } from '@/utils/math3d'
-import { getOrCreateVertex, addEdge, addFace } from '@/core/GeometryModel'
+import { commitLoop } from '@/core/CommitGeometry'
+import { drawingPlaneFromInference, projectToDrawingPlane, planeRingPoints, type DrawingPlane } from './drawingPlane'
+import type { ParsedMeasurement } from '@/utils/measurement'
 
-const SEGMENTS = 24
+const DEFAULT_SEGMENTS = 24
+
+/** Params retained after a commit so typed values can re-apply it. */
+interface CircleCommit {
+  plane: DrawingPlane
+  center: Vec3
+  radius: number
+  historyIndex: number
+}
 
 export class CircleTool extends BaseTool {
   readonly id: ToolId = 'circle'
@@ -13,11 +23,17 @@ export class CircleTool extends BaseTool {
   readonly cursor = 'crosshair'
   readonly statusText = 'Circle: Click to set center point.'
 
+  /** Persistent segment-count default — `Ns` in the VCB updates it. */
+  private segments = DEFAULT_SEGMENTS
   private center: Vec3 | null = null
+  private plane: DrawingPlane | null = null
+  private lastCommit: CircleCommit | null = null
 
   deactivate(): void {
     super.deactivate()
     this.center = null
+    this.plane = null
+    this.lastCommit = null
   }
 
   onMouseMove(e: MouseEvent): void {
@@ -29,11 +45,15 @@ export class CircleTool extends BaseTool {
     this.ctx.sceneSync.clearTemp()
     this.ctx.inferenceRenderer.clear()
 
-    if (this.center) {
-      const radius = vec3Distance(this.center, current)
-      this.ctx.sceneSync.addTempCircle(this.center, radius, SEGMENTS)
+    if (this.center && this.plane) {
+      const projected = projectToDrawingPlane(this.plane, current)
+      const radius = vec3Distance(this.center, projected)
+      const ring = planeRingPoints(this.plane, this.center, radius, this.segments)
+      for (let i = 0; i < ring.length; i++) {
+        this.ctx.sceneSync.addTempLine(ring[i], ring[(i + 1) % ring.length])
+      }
       this.ctx.sceneSync.addTempPoint(this.center, 0x00cc44)
-      this.ctx.sceneSync.addTempLine(this.center, current, 0x888888)
+      this.ctx.sceneSync.addTempLine(this.center, projected, 0x888888)
       useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`, true)
     }
 
@@ -48,46 +68,33 @@ export class CircleTool extends BaseTool {
 
     if (!this.center) {
       this.center = inference.position
+      this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       useToolStore.getState().setStatusText('Circle: Click to set radius.')
-    } else {
-      const radius = vec3Distance(this.center, inference.position)
+    } else if (this.plane) {
+      const projected = projectToDrawingPlane(this.plane, inference.position)
+      const radius = vec3Distance(this.center, projected)
       if (radius > 1e-4) {
-        this.commitCircle(this.center, radius)
+        this.commitCircle(this.plane, this.center, radius)
       }
       this.center = null
+      this.plane = null
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
     }
   }
 
-  private commitCircle(center: Vec3, radius: number): void {
+  private commitCircle(plane: DrawingPlane, center: Vec3, radius: number): void {
     const store = useSceneStore.getState()
+
+    // Integrate with existing geometry: split crossed edges, dedupe edges,
+    // subdivide/create faces via face detection. Circle edges stay soft.
+    const points = planeRingPoints(plane, center, radius, this.segments)
+    this.applyEdit(m => commitLoop(m, points, { soft: true }).model)
     store.pushToHistory('Draw Circle')
 
-    let m = store.model
-    const vertexIds: string[] = []
+    // Retain params so a typed radius / segment count can re-apply
+    this.lastCommit = { plane, center, radius, historyIndex: useSceneStore.getState().historyIndex }
 
-    for (let i = 0; i < SEGMENTS; i++) {
-      const angle = (i / SEGMENTS) * Math.PI * 2
-      const x = center[0] + Math.cos(angle) * radius
-      const y = center[1]
-      const z = center[2] + Math.sin(angle) * radius
-      const [newModel, vid] = getOrCreateVertex(m, [x, y, z])
-      m = newModel
-      vertexIds.push(vid)
-    }
-
-    // Add edges
-    for (let i = 0; i < SEGMENTS; i++) {
-      const [newModel] = addEdge(m, vertexIds[i], vertexIds[(i + 1) % SEGMENTS], { soft: true })
-      m = newModel
-    }
-
-    // Add face
-    const [newModel] = addFace(m, vertexIds)
-    m = newModel
-
-    store.applyModel(m)
     this.ctx.sceneSync.clearTemp()
   }
 
@@ -95,9 +102,55 @@ export class CircleTool extends BaseTool {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
       this.center = null
+      this.plane = null
       this.ctx.sceneSync.clearTemp()
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
     }
+  }
+
+  applyMeasurement(parsed: ParsedMeasurement): boolean {
+    // `Ns` — set segment count (persistent tool default)
+    if (parsed.kind === 'segments') {
+      if (parsed.n < 3) return false
+      this.segments = parsed.n
+      // Mid-operation: the preview picks up the new count on next mousemove
+      if (this.center) return true
+      // Just committed: rebuild the circle with the new segment count
+      if (this.lastCommit) {
+        const { plane, center, radius, historyIndex } = this.lastCommit
+        const points = planeRingPoints(plane, center, radius, this.segments)
+        const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { soft: true }).model)
+        if (!ok) return false
+      }
+      return true
+    }
+
+    if (parsed.kind !== 'length') return false
+    const radius = parsed.value
+    if (radius < 1e-4) return false
+
+    // Mid-operation: center placed — commit at the typed radius
+    if (this.center && this.plane) {
+      this.commitCircle(this.plane, this.center, radius)
+      this.center = null
+      this.plane = null
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      useToolStore.getState().setStatusText(this.statusText)
+      return true
+    }
+
+    // Just committed: re-apply with the typed radius
+    if (this.lastCommit) {
+      const { plane, center, historyIndex } = this.lastCommit
+      const points = planeRingPoints(plane, center, radius, this.segments)
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { soft: true }).model)
+      if (!ok) return false
+      this.lastCommit = { plane, center, radius, historyIndex }
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      return true
+    }
+
+    return false
   }
 }

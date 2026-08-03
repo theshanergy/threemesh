@@ -2,15 +2,19 @@
  * Operations — higher-level geometry operations like push/pull, offset, move.
  */
 
-import type { SceneModel, Face, Vec3 } from '@/types'
+import type { SceneModel, Edge, Vec3 } from '@/types'
 import {
   addVertex,
   addEdge,
   addFace,
   removeFace,
+  reverseFace,
+  findEdge,
+  removeEdge,
+  removeOrphanedVertices,
+  getOrCreateVertex,
   getVertexPos,
   getFaceVertexPositions,
-  getEdgesForVertex,
   getFacesForVertexPair,
   moveVertices,
 } from './GeometryModel'
@@ -21,9 +25,25 @@ import {
   vec3Sub,
   vec3Dot,
   vec3Cross,
-  vec3Equal,
-  polygonNormal,
 } from '@/utils/math3d'
+import {
+  translateInstances,
+  rotateInstances,
+  scaleInstances,
+  getInstanceWorldVertexPositions,
+  duplicateInstance,
+} from './GroupOperations'
+
+/** Split a selection into component-instance ids and everything else. */
+function splitInstanceIds(model: SceneModel, selectedIds: string[]): { instanceIds: string[]; otherIds: string[] } {
+  const instanceIds: string[] = []
+  const otherIds: string[] = []
+  for (const id of selectedIds) {
+    if (model.componentInstances[id]) instanceIds.push(id)
+    else otherIds.push(id)
+  }
+  return { instanceIds, otherIds }
+}
 
 // ─── Push/Pull ────────────────────────────────────────────────────────────────
 
@@ -52,6 +72,20 @@ export function pushPullFace(
 
   let m = model
   const newVertexIds: string[] = []
+  const n = originalVerts.length
+
+  // P2.11 (SketchUp parity): extruding a curve keeps the surface smooth.
+  // Boundary edge i of the source face (originalVerts[i] → [i+1]) passes its
+  // soft/smooth flags to the corresponding new top edge, and the VERTICAL
+  // side edge at vertex i becomes soft+smooth when BOTH boundary edges
+  // meeting at that vertex are curve-like (soft or smooth) — so cylinder
+  // walls smooth while corners where an arc meets a straight edge stay hard.
+  const srcEdges: (Edge | undefined)[] = originalVerts.map((v1, i) =>
+    findEdge(model, v1, originalVerts[(i + 1) % n]),
+  )
+  const isCurve = (e: Edge | undefined): boolean => !!e && (e.soft || e.smooth)
+  const verticalSmooth = (i: number): boolean =>
+    isCurve(srcEdges[(i - 1 + n) % n]) && isCurve(srcEdges[i])
 
   // Create new vertices offset from original
   for (const pos of points) {
@@ -61,11 +95,15 @@ export function pushPullFace(
     newVertexIds.push(newId)
   }
 
-  // Create edges for new top face
+  // Create edges for new top face (inherit source boundary edge flags)
   for (let i = 0; i < newVertexIds.length; i++) {
     const a = newVertexIds[i]
     const b = newVertexIds[(i + 1) % newVertexIds.length]
-    const [newModel] = addEdge(m, a, b, { layerId: face.layerId })
+    const [newModel] = addEdge(m, a, b, {
+      layerId: face.layerId,
+      soft: srcEdges[i]?.soft ?? false,
+      smooth: srcEdges[i]?.smooth ?? false,
+    })
     m = newModel
   }
 
@@ -76,10 +114,12 @@ export function pushPullFace(
     const v3 = newVertexIds[(i + 1) % newVertexIds.length]
     const v4 = newVertexIds[i]
 
-    // Create side edges
-    const [m1] = addEdge(m, v1, v4, { layerId: face.layerId })
+    // Create side edges (soft+smooth along smooth curve walls — see above)
+    const s1 = verticalSmooth(i)
+    const s2 = verticalSmooth((i + 1) % n)
+    const [m1] = addEdge(m, v1, v4, { layerId: face.layerId, soft: s1, smooth: s1 })
     m = m1
-    const [m2] = addEdge(m, v2, v3, { layerId: face.layerId })
+    const [m2] = addEdge(m, v2, v3, { layerId: face.layerId, soft: s2, smooth: s2 })
     m = m2
 
     // Reverse side winding when pulling so normals always point outward.
@@ -96,10 +136,42 @@ export function pushPullFace(
   )
   m = m4
 
-  // Remove original face (it's now the bottom, enclosed by side faces)
-  // Only remove if this is a new extrusion from a flat surface
-  // For now, keep the bottom face for solid geometry
-  // m = removeFace(m, faceId)
+  // Handle the original face (SketchUp semantics):
+  // - A standalone face (or one bordered only by coplanar faces) becomes the
+  //   far cap of the new solid. Keep it, but when pulling (distance > 0) flip
+  //   it so its normal points outward, away from the extrusion.
+  // - A face that caps an existing volume (every boundary edge shared with a
+  //   non-coplanar face) would end up strictly inside the new shell: remove
+  //   it, plus any of its edges no longer used by a remaining face.
+  // The shared-edge test runs against the ORIGINAL model so the side faces
+  // just added don't count as neighbors.
+  const isVolumeCap = originalVerts.every((v1, i) => {
+    const v2 = originalVerts[(i + 1) % originalVerts.length]
+    return getFacesForVertexPair(model, v1, v2).some(
+      f => f.id !== faceId && Math.abs(vec3Dot(f.normal as Vec3, normal)) < 0.999,
+    )
+  })
+
+  if (isVolumeCap) {
+    m = removeFace(m, faceId)
+    // Drop boundary edges that no longer border any face. In practice the new
+    // side faces keep them alive (SketchUp keeps the ring edges too); this
+    // guards against degenerate inputs.
+    for (let i = 0; i < originalVerts.length; i++) {
+      const v1 = originalVerts[i]
+      const v2 = originalVerts[(i + 1) % originalVerts.length]
+      if (getFacesForVertexPair(m, v1, v2).length === 0) {
+        const edge = findEdge(m, v1, v2)
+        if (edge) m = removeEdge(m, edge.id)
+      }
+    }
+    m = removeOrphanedVertices(m)
+  } else if (distance > 0) {
+    // Pulling: the original face now bounds the solid from behind — flip its
+    // winding so the normal points outward (opposite the pull direction).
+    // Pushing (distance < 0) leaves it as the near cap, already outward.
+    m = reverseFace(m, faceId)
+  }
 
   return { model: m, newFaceId, movedVertexIds: newVertexIds }
 }
@@ -122,6 +194,59 @@ export function collectVertexIds(model: SceneModel, selectedIds: string[]): Set<
   return vertexIds
 }
 
+// ─── Section Plane Transform Helper ──────────────────────────────────────────
+
+/**
+ * Apply origin (and optionally normal) transforms to any SELECTED section
+ * planes. No-op for models/selections without section planes; used by
+ * moveSelection/rotateSelection so the Move/Rotate tools transform section
+ * planes with zero tool-side special-casing.
+ */
+function transformSelectedSectionPlanes(
+  model: SceneModel,
+  selectedIds: string[],
+  xformOrigin: (origin: Vec3) => Vec3,
+  xformNormal?: (normal: Vec3) => Vec3,
+): SceneModel {
+  const planes = model.sectionPlanes ?? {}
+  const ids = selectedIds.filter(id => planes[id])
+  if (ids.length === 0) return model
+  const sectionPlanes = { ...planes }
+  for (const id of ids) {
+    const sp = sectionPlanes[id]
+    const origin = xformOrigin(sp.origin)
+    const normal = xformNormal ? vec3Normalize(xformNormal(sp.normal)) : sp.normal
+    sectionPlanes[id] = { ...sp, origin, normal }
+  }
+  return { ...model, sectionPlanes }
+}
+
+// ─── Annotation Transform Helper (P2.6) ──────────────────────────────────────
+
+/**
+ * Translate any SELECTED annotations by `delta`. KEEP-IT-SIMPLE semantics
+ * (annotated in TODO.md): a dimension moves its OFFSET only (the measured
+ * endpoints a/b stay pinned — Move repositions the dimension line); a text
+ * annotation moves its ANCHOR (the label follows since screenOffset is
+ * unchanged; SketchUp's label-only drag is deferred). Rotate/Scale ignore
+ * annotations this pass.
+ */
+function translateSelectedAnnotations(model: SceneModel, selectedIds: string[], delta: Vec3): SceneModel {
+  const annotations = model.annotations ?? {}
+  const ids = selectedIds.filter(id => annotations[id])
+  if (ids.length === 0) return model
+  const next = { ...annotations }
+  for (const id of ids) {
+    const ann = next[id]
+    if (ann.kind === 'dimension') {
+      next[id] = { ...ann, offset: vec3Add(ann.offset, delta) }
+    } else {
+      next[id] = { ...ann, anchor: vec3Add(ann.anchor, delta) }
+    }
+  }
+  return { ...model, annotations: next }
+}
+
 // ─── Move ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -132,15 +257,25 @@ export function moveSelection(
   selectedIds: string[],
   delta: Vec3,
 ): SceneModel {
-  const vertexIds = collectVertexIds(model, selectedIds)
+  // Selected component instances move as whole entities (transform only).
+  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
+  let m = translateInstances(model, instanceIds, delta)
 
+  // Selected section planes translate their origin (key motion: along the
+  // plane normal, but any translation is valid — the plane is infinite).
+  m = transformSelectedSectionPlanes(m, selectedIds, (origin) => vec3Add(origin, delta))
+
+  // Selected annotations: dimension moves its offset, text moves its anchor.
+  m = translateSelectedAnnotations(m, selectedIds, delta)
+
+  const vertexIds = collectVertexIds(m, otherIds)
   const moves = new Map<string, Vec3>()
   for (const vid of vertexIds) {
-    const pos = getVertexPos(model, vid)
+    const pos = getVertexPos(m, vid)
     moves.set(vid, vec3Add(pos, delta))
   }
 
-  return moveVertices(model, moves)
+  return moveVertices(m, moves)
 }
 
 // ─── Rotate ───────────────────────────────────────────────────────────────────
@@ -155,20 +290,32 @@ export function rotateSelection(
   axis: Vec3,
   angle: number,
 ): SceneModel {
-  const vertexIds = collectVertexIds(model, selectedIds)
+  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
+  let m = rotateInstances(model, instanceIds, center, axis, angle)
+
+  // Selected section planes rotate origin AND normal about the axis.
+  const nAxis = vec3Normalize(axis)
+  m = transformSelectedSectionPlanes(
+    m,
+    selectedIds,
+    (origin) => rotatePoint(origin, center, nAxis, angle),
+    (normal) => rotatePoint(normal, [0, 0, 0], nAxis, angle),
+  )
+
+  const vertexIds = collectVertexIds(m, otherIds)
   const normalizedAxis = vec3Normalize(axis)
   const moves = new Map<string, Vec3>()
 
   for (const vid of vertexIds) {
-    const pos = getVertexPos(model, vid)
+    const pos = getVertexPos(m, vid)
     const rotated = rotatePoint(pos, center, normalizedAxis, angle)
     moves.set(vid, rotated)
   }
 
-  return moveVertices(model, moves)
+  return moveVertices(m, moves)
 }
 
-function rotatePoint(point: Vec3, center: Vec3, axis: Vec3, angle: number): Vec3 {
+export function rotatePoint(point: Vec3, center: Vec3, axis: Vec3, angle: number): Vec3 {
   const p = vec3Sub(point, center)
   const cos = Math.cos(angle)
   const sin = Math.sin(angle)
@@ -180,6 +327,142 @@ function rotatePoint(point: Vec3, center: Vec3, axis: Vec3, angle: number): Vec3
     p[0] * (az * ax * (1 - cos) - ay * sin) + p[1] * (az * ay * (1 - cos) + ax * sin) + p[2] * (cos + az * az * (1 - cos)),
   ]
   return vec3Add(rotated, center)
+}
+
+// ─── Copy (Ctrl-modified Move / Rotate) ──────────────────────────────────────
+
+export interface CopySelectionResult {
+  model: SceneModel
+  /** Ids of the copies: new faces, edges, standalone vertices and instances. */
+  newIds: string[]
+}
+
+/**
+ * Duplicate the selected entities with fresh ids, placing the copies at
+ * positions produced by `xformPoint`. SketchUp copy semantics: a face brings
+ * its bounding edges and vertices; an edge brings its endpoints. Copied
+ * vertices weld with any existing vertex at the destination position
+ * (getOrCreateVertex) and copied edges dedupe against existing edges — the
+ * normal commit path. Component instances are duplicated and handed to
+ * `xformInstances` for their transform.
+ */
+function copySelectionTransformed(
+  model: SceneModel,
+  selectedIds: string[],
+  xformPoint: (p: Vec3) => Vec3,
+  xformInstances: (m: SceneModel, newInstanceIds: string[]) => SceneModel,
+): CopySelectionResult {
+  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
+
+  // Expand the soup selection: faces bring edges + vertices, edges bring vertices.
+  const faceIds = new Set<string>()
+  const edgeIds = new Set<string>()
+  const vertexIds = new Set<string>()
+  const bareVertexIds = new Set<string>()
+  for (const id of otherIds) {
+    if (model.faces[id]) faceIds.add(id)
+    else if (model.edges[id]) edgeIds.add(id)
+    else if (model.vertices[id]) {
+      vertexIds.add(id)
+      bareVertexIds.add(id)
+    }
+  }
+  for (const fid of faceIds) {
+    const face = model.faces[fid]
+    for (let i = 0; i < face.vertices.length; i++) {
+      vertexIds.add(face.vertices[i])
+      const e = findEdge(model, face.vertices[i], face.vertices[(i + 1) % face.vertices.length])
+      if (e) edgeIds.add(e.id)
+    }
+  }
+  for (const eid of edgeIds) {
+    const e = model.edges[eid]
+    if (!e) continue
+    vertexIds.add(e.v1)
+    vertexIds.add(e.v2)
+  }
+
+  let m = model
+  const newIds: string[] = []
+
+  const vidMap = new Map<string, string>()
+  for (const vid of vertexIds) {
+    const v = m.vertices[vid]
+    if (!v) continue
+    const [nm, nid] = getOrCreateVertex(m, xformPoint([v.x, v.y, v.z]))
+    m = nm
+    vidMap.set(vid, nid)
+    if (bareVertexIds.has(vid)) newIds.push(nid)
+  }
+  for (const eid of edgeIds) {
+    const e = model.edges[eid]
+    if (!e) continue
+    const v1 = vidMap.get(e.v1)
+    const v2 = vidMap.get(e.v2)
+    if (!v1 || !v2 || v1 === v2) continue
+    const [nm, nid] = addEdge(m, v1, v2, {
+      soft: e.soft,
+      smooth: e.smooth,
+      layerId: e.layerId,
+      hidden: e.hidden,
+    })
+    m = nm
+    newIds.push(nid)
+  }
+  for (const fid of faceIds) {
+    const f = model.faces[fid]
+    if (!f) continue
+    const mapped = f.vertices.map(v => vidMap.get(v))
+    if (mapped.some(v => !v) || new Set(mapped).size < 3) continue
+    const [nm, nid] = addFace(m, mapped as string[], {
+      materialId: f.materialId,
+      layerId: f.layerId,
+      hidden: f.hidden,
+      reversed: f.reversed,
+    })
+    m = nm
+    newIds.push(nid)
+  }
+
+  // Instances: duplicate in place, then transform the duplicates.
+  const newInstanceIds: string[] = []
+  for (const iid of instanceIds) {
+    const r = duplicateInstance(m, iid)
+    if (!r) continue
+    m = r.model
+    newInstanceIds.push(r.instanceId)
+  }
+  m = xformInstances(m, newInstanceIds)
+  newIds.push(...newInstanceIds)
+
+  return { model: m, newIds }
+}
+
+/** Copy the selection and move the copies by delta (Ctrl+Move). */
+export function copyMoveSelection(model: SceneModel, selectedIds: string[], delta: Vec3): CopySelectionResult {
+  return copySelectionTransformed(
+    model,
+    selectedIds,
+    p => vec3Add(p, delta),
+    (m, ids) => translateInstances(m, ids, delta),
+  )
+}
+
+/** Copy the selection and rotate the copies (Ctrl+Rotate). */
+export function copyRotateSelection(
+  model: SceneModel,
+  selectedIds: string[],
+  center: Vec3,
+  axis: Vec3,
+  angle: number,
+): CopySelectionResult {
+  const n = vec3Normalize(axis)
+  return copySelectionTransformed(
+    model,
+    selectedIds,
+    p => rotatePoint(p, center, n, angle),
+    (m, ids) => rotateInstances(m, ids, center, axis, angle),
+  )
 }
 
 // ─── Scale ────────────────────────────────────────────────────────────────────
@@ -195,11 +478,14 @@ export function scaleSelection(
   scaleY: number,
   scaleZ: number,
 ): SceneModel {
-  const vertexIds = collectVertexIds(model, selectedIds)
+  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
+  let m = scaleInstances(model, instanceIds, center, scaleX, scaleY, scaleZ)
+
+  const vertexIds = collectVertexIds(m, otherIds)
 
   const moves = new Map<string, Vec3>()
   for (const vid of vertexIds) {
-    const pos = getVertexPos(model, vid)
+    const pos = getVertexPos(m, vid)
     const scaled: Vec3 = [
       center[0] + (pos[0] - center[0]) * scaleX,
       center[1] + (pos[1] - center[1]) * scaleY,
@@ -208,76 +494,10 @@ export function scaleSelection(
     moves.set(vid, scaled)
   }
 
-  return moveVertices(model, moves)
+  return moveVertices(m, moves)
 }
 
 // ─── Offset Face ──────────────────────────────────────────────────────────────
-
-/**
- * Offset a face inward/outward by a given distance.
- * Creates a new inner/outer face.
- */
-export function offsetFace(
-  model: SceneModel,
-  faceId: string,
-  distance: number,
-): SceneModel {
-  const face = model.faces[faceId]
-  if (!face) return model
-
-  const verts = face.vertices
-  const points = getFaceVertexPositions(model, face)
-  const normal = face.normal as Vec3
-  const n = verts.length
-
-  // Compute inward-offset vertices
-  const offsetPoints: Vec3[] = []
-  for (let i = 0; i < n; i++) {
-    const prev = points[(i - 1 + n) % n]
-    const curr = points[i]
-    const next = points[(i + 1) % n]
-
-    const d1 = vec3Normalize(vec3Sub(curr, prev))
-    const d2 = vec3Normalize(vec3Sub(next, curr))
-
-    const perp1 = vec3Normalize(vec3Cross(d1, normal))
-    const perp2 = vec3Normalize(vec3Cross(d2, normal))
-
-    // Average the two perpendicular directions for the corner bisector
-    const bisector = vec3Normalize(vec3Add(perp1, perp2))
-    const dotP = vec3Dot(bisector, perp1)
-    const scaleFactor = dotP < 0.01 ? distance : distance / dotP
-
-    offsetPoints.push(vec3Add(curr, vec3Scale(bisector, scaleFactor)))
-  }
-
-  let m = model
-  const newVertexIds: string[] = []
-
-  for (const pos of offsetPoints) {
-    const [newModel, newId] = addVertex(m, pos[0], pos[1], pos[2])
-    m = newModel
-    newVertexIds.push(newId)
-  }
-
-  // Connect inner vertices
-  for (let i = 0; i < n; i++) {
-    const [newModel] = addEdge(m, newVertexIds[i], newVertexIds[(i + 1) % n])
-    m = newModel
-  }
-
-  // Connect inner to outer
-  for (let i = 0; i < n; i++) {
-    const [newModel] = addEdge(m, verts[i], newVertexIds[i])
-    m = newModel
-  }
-
-  // Create inner face
-  const [m2] = addFace(m, newVertexIds, { materialId: face.materialId, layerId: face.layerId })
-  m = m2
-
-  return m
-}
 
 /**
  * Full offset: removes the original face, creates ring quads and a new inner face.
@@ -361,8 +581,9 @@ export interface BoundingBox {
 }
 
 export function getSelectionBounds(model: SceneModel, selectedIds: string[]): BoundingBox | null {
-  const vertexIds = collectVertexIds(model, selectedIds)
-  if (vertexIds.size === 0) return null
+  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
+  const vertexIds = collectVertexIds(model, otherIds)
+  if (vertexIds.size === 0 && instanceIds.length === 0) return null
 
   let minX = Infinity, minY = Infinity, minZ = Infinity
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
@@ -375,6 +596,16 @@ export function getSelectionBounds(model: SceneModel, selectedIds: string[]): Bo
     minZ = Math.min(minZ, v.z); maxZ = Math.max(maxZ, v.z)
   }
 
+  for (const iid of instanceIds) {
+    for (const p of getInstanceWorldVertexPositions(model, iid)) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0])
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1])
+      minZ = Math.min(minZ, p[2]); maxZ = Math.max(maxZ, p[2])
+    }
+  }
+
+  if (!Number.isFinite(minX)) return null
+
   const min: Vec3 = [minX, minY, minZ]
   const max: Vec3 = [maxX, maxY, maxZ]
   const center: Vec3 = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
@@ -384,41 +615,101 @@ export function getSelectionBounds(model: SceneModel, selectedIds: string[]): Bo
 }
 
 export function getModelBounds(model: SceneModel): BoundingBox | null {
-  const allIds = Object.keys(model.vertices)
+  const allIds = [...Object.keys(model.vertices), ...Object.keys(model.componentInstances)]
   if (allIds.length === 0) return null
   return getSelectionBounds(model, allIds)
 }
 
-// ─── Intersect ────────────────────────────────────────────────────────────────
+// ─── Model Rescale (Tape Measure) ─────────────────────────────────────────────
 
 /**
- * Find intersection point of two lines in 3D.
- * Returns null if lines are parallel or don't intersect closely enough.
+ * Uniformly scale the ENTIRE model about the world origin by `factor`:
+ * root soup vertices, every component definition's local geometry, every
+ * instance transform's translation (root and nested — rotation/scale parts of
+ * the matrices are untouched, which is exact for a uniform scale about the
+ * origin), and guide positions. Face normals are unchanged by a positive
+ * uniform scale. Used by the tape-measure "measure two points, type a new
+ * length" rescale. `factor` must be finite and > 0.
  */
-export function lineLineIntersect(
-  p1: Vec3, d1: Vec3,
-  p2: Vec3, d2: Vec3,
-  eps = 1e-4,
-): Vec3 | null {
-  // Solve: p1 + t*d1 = p2 + s*d2
-  const w = vec3Sub(p1, p2)
-  const a = vec3Dot(d1, d1)
-  const b = vec3Dot(d1, d2)
-  const c = vec3Dot(d2, d2)
-  const d = vec3Dot(d1, w)
-  const e = vec3Dot(d2, w)
-  const denom = a * c - b * b
+export function scaleEntireModel(model: SceneModel, factor: number): SceneModel {
+  if (!Number.isFinite(factor) || factor <= 0) return model
 
-  if (Math.abs(denom) < eps) return null
+  const scaleVertexDict = <V extends { x: number; y: number; z: number }>(dict: Record<string, V>): Record<string, V> =>
+    Object.fromEntries(
+      Object.entries(dict).map(([id, v]) => [id, { ...v, x: v.x * factor, y: v.y * factor, z: v.z * factor }]),
+    )
 
-  const t = (b * e - c * d) / denom
-  const s = (a * e - b * d) / denom
+  const scaleInstanceDict = <I extends { transform: number[] }>(dict: Record<string, I>): Record<string, I> =>
+    Object.fromEntries(
+      Object.entries(dict).map(([id, inst]) => {
+        const t = inst.transform.slice()
+        t[12] *= factor
+        t[13] *= factor
+        t[14] *= factor
+        return [id, { ...inst, transform: t }]
+      }),
+    )
 
-  const p = vec3Add(p1, vec3Scale(d1, t))
-  const q = vec3Add(p2, vec3Scale(d2, s))
+  const componentDefinitions = Object.fromEntries(
+    Object.entries(model.componentDefinitions).map(([id, def]) => [
+      id,
+      {
+        ...def,
+        geometry: {
+          ...def.geometry,
+          vertices: scaleVertexDict(def.geometry.vertices),
+          ...(def.geometry.instances ? { instances: scaleInstanceDict(def.geometry.instances) } : {}),
+        },
+      },
+    ]),
+  )
 
-  if (vec3Sub(p, q).reduce((s, v) => s + v * v, 0) > eps * eps) return null
+  const guides = Object.fromEntries(
+    Object.entries(model.guides).map(([id, g]) => {
+      if (g.type === 'point') {
+        return [id, {
+          ...g,
+          x: g.x * factor,
+          y: g.y * factor,
+          z: g.z * factor,
+          ...(g.anchor ? { anchor: [g.anchor[0] * factor, g.anchor[1] * factor, g.anchor[2] * factor] as Vec3 } : {}),
+        }]
+      }
+      return [id, {
+        ...g,
+        origin: [g.origin[0] * factor, g.origin[1] * factor, g.origin[2] * factor] as Vec3,
+      }]
+    }),
+  )
 
-  const mid = vec3Add(p, q)
-  return [mid[0] / 2, mid[1] / 2, mid[2] / 2] as Vec3
+  // Section plane origins scale about the world origin too (normals unchanged).
+  const sectionPlanes = Object.fromEntries(
+    Object.entries(model.sectionPlanes ?? {}).map(([id, sp]) => [
+      id,
+      { ...sp, origin: [sp.origin[0] * factor, sp.origin[1] * factor, sp.origin[2] * factor] as Vec3 },
+    ]),
+  )
+
+  // Annotation points scale about the world origin too.
+  const scaleVec = (v: Vec3): Vec3 => [v[0] * factor, v[1] * factor, v[2] * factor]
+  const annotations = Object.fromEntries(
+    Object.entries(model.annotations ?? {}).map(([id, ann]) => [
+      id,
+      ann.kind === 'dimension'
+        ? { ...ann, a: scaleVec(ann.a), b: scaleVec(ann.b), offset: scaleVec(ann.offset) }
+        : { ...ann, anchor: scaleVec(ann.anchor) },
+    ]),
+  )
+
+  return {
+    ...model,
+    vertices: scaleVertexDict(model.vertices),
+    componentDefinitions,
+    componentInstances: scaleInstanceDict(model.componentInstances),
+    guides,
+    sectionPlanes,
+    annotations,
+    // Custom drawing axes: the origin rides the rescale, directions unchanged.
+    ...(model.axes ? { axes: { ...model.axes, origin: scaleVec(model.axes.origin) } } : {}),
+  }
 }

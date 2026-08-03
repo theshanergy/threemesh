@@ -8,9 +8,23 @@
  * Callers should validate inputs before calling if strict error handling is needed.
  */
 
-import type { SceneModel, Vertex, Edge, Face, Group, Material, Layer, Guide, Vec3 } from '@/types'
+import type { SceneModel, Vertex, Edge, Face, Material, Layer, Guide, Vec3 } from '@/types'
 import { genId } from '@/utils/id'
 import { polygonNormal, vec3Equal, isPointOnSegment } from '@/utils/math3d'
+import {
+  adoptEdgeGridWithEdge,
+  adoptEdgePairMap,
+  adoptFaceKeyMap,
+  adoptVertexEdgesIndex,
+  adoptVertexGrid,
+  edgePairKey,
+  edgesNearPoint,
+  getEdgePairMap,
+  getVertexGrid,
+  isSpatialIndexingEnabled,
+  refreshEdgeGridVertices,
+  EDGE_GRID_MAX_EPS,
+} from './SpatialIndex'
 
 // ─── Model Factory ───────────────────────────────────────────────────────────
 
@@ -21,7 +35,6 @@ export function createEmptyModel(): SceneModel {
     vertices: {},
     edges: {},
     faces: {},
-    groups: {},
     componentDefinitions: {},
     componentInstances: {},
     materials: {
@@ -48,10 +61,14 @@ export function createEmptyModel(): SceneModel {
         name: 'Layer0',
         visible: true,
         locked: false,
-        color: '#000000',
+        // Neutral default-tag color so color-by-tag (P3.6) reads sensibly.
+        color: '#a9b0ba',
       },
     },
     guides: {},
+    sectionPlanes: {},
+    annotations: {},
+    scenes: [],
     activeLayerId: defaultLayerId,
   }
 }
@@ -67,11 +84,88 @@ export function addVertex(model: SceneModel, x: number, y: number, z: number): [
 }
 
 export function getOrCreateVertex(model: SceneModel, pos: Vec3, eps = 1e-4): [SceneModel, string] {
-  // Find existing vertex at this position
-  for (const v of Object.values(model.vertices)) {
-    if (vec3Equal([v.x, v.y, v.z], pos, eps)) return [model, v.id]
+  if (!isSpatialIndexingEnabled()) {
+    // Legacy full scan (debug escape hatch / verification baseline).
+    for (const v of Object.values(model.vertices)) {
+      if (vec3Equal([v.x, v.y, v.z], pos, eps)) return [model, v.id]
+    }
+    return addVertex(model, pos[0], pos[1], pos[2])
   }
-  return addVertex(model, pos[0], pos[1], pos[2])
+
+  // P4.2: uniform hash grid over vertices, cached by vertices-dict identity.
+  // Grid candidates are verified against THIS dict (existence + vec3Equal on
+  // the record's own coordinates) and processed in insertion-sequence order,
+  // so the result is identical to the legacy first-match linear scan.
+  const grid = getVertexGrid(model.vertices)
+  const candidates = grid.queryBox(pos[0] - eps, pos[1] - eps, pos[2] - eps, pos[0] + eps, pos[1] + eps, pos[2] + eps)
+  for (const c of candidates) {
+    const v = model.vertices[c.id]
+    if (v && vec3Equal([v.x, v.y, v.z], pos, eps)) return [model, v.id]
+  }
+
+  // No match — create the vertex, extend the SAME grid with it and adopt the
+  // derived dict, so op chains (commitLoop/commitChain/paste) never rebuild.
+  const id = genId()
+  const vertices = { ...model.vertices, [id]: { id, x: pos[0], y: pos[1], z: pos[2] } }
+  grid.add(id, pos[0], pos[1], pos[2])
+  adoptVertexGrid(vertices, grid)
+  // A pure vertex addition cannot move any edge — keep the edge grid live.
+  refreshEdgeGridVertices(model.edges, model.vertices, vertices)
+  return [{ ...model, vertices }, id]
+}
+
+/**
+ * Batched getOrCreateVertex (P4.2): weld/create MANY points with a single
+ * vertices-dict copy instead of one O(V) spread per point. Semantically
+ * identical to calling getOrCreateVertex sequentially — the same grid is
+ * queried/extended in the same order, and intra-batch welds resolve against
+ * the pending additions too. Used by the hot commit paths (commitLoop /
+ * commitChain).
+ */
+export function getOrCreateVerticesBatch(
+  model: SceneModel,
+  points: Vec3[],
+  eps = 1e-4,
+): [SceneModel, string[]] {
+  if (!isSpatialIndexingEnabled()) {
+    let m = model
+    const out: string[] = []
+    for (const p of points) {
+      const [nm, id] = getOrCreateVertex(m, p, eps)
+      m = nm
+      out.push(id)
+    }
+    return [m, out]
+  }
+  const grid = getVertexGrid(model.vertices)
+  const added: Record<string, Vertex> = {}
+  let addedCount = 0
+  const out: string[] = []
+  for (const p of points) {
+    const candidates = grid.queryBox(p[0] - eps, p[1] - eps, p[2] - eps, p[0] + eps, p[1] + eps, p[2] + eps)
+    let found: string | null = null
+    for (const c of candidates) {
+      const v = model.vertices[c.id] ?? added[c.id]
+      if (v && vec3Equal([v.x, v.y, v.z], p, eps)) {
+        found = v.id
+        break
+      }
+    }
+    if (found) {
+      out.push(found)
+      continue
+    }
+    const id = genId()
+    added[id] = { id, x: p[0], y: p[1], z: p[2] }
+    addedCount++
+    grid.add(id, p[0], p[1], p[2])
+    out.push(id)
+  }
+  if (addedCount === 0) return [model, out]
+  const vertices = { ...model.vertices, ...added }
+  adoptVertexGrid(vertices, grid)
+  refreshEdgeGridVertices(model.edges, model.vertices, vertices)
+  return [{ ...model, vertices }, out]
 }
 
 export function removeVertex(model: SceneModel, id: string): SceneModel {
@@ -105,10 +199,11 @@ export function addEdge(
   v2: string,
   opts: Partial<Omit<Edge, 'id' | 'v1' | 'v2'>> = {},
 ): [SceneModel, string] {
-  // Check for existing edge between these vertices
-  for (const e of Object.values(model.edges)) {
-    if ((e.v1 === v1 && e.v2 === v2) || (e.v1 === v2 && e.v2 === v1)) return [model, e.id]
-  }
+  // Check for existing edge between these vertices. P4.2: O(1) via the
+  // identity-cached pair map (stale hits fall back to findEdge's exact scan).
+  const existing = findEdge(model, v1, v2)
+  if (existing) return [model, existing.id]
+
   const id = genId()
   const edge: Edge = {
     id,
@@ -119,7 +214,19 @@ export function addEdge(
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
   }
-  return [{ ...model, edges: { ...model.edges, [id]: edge } }, id]
+  const edges = { ...model.edges, [id]: edge }
+  if (isSpatialIndexingEnabled()) {
+    // Extend + adopt the pair map for the derived dict so edge-by-edge model
+    // building stays O(1) per addEdge. Overwrite is correct here: this pair
+    // has no live edge in THIS dict chain (findEdge above just missed).
+    const map = getEdgePairMap(model.edges)
+    map.set(edgePairKey(v1, v2), id)
+    adoptEdgePairMap(edges, map)
+    // Keep the cached edge box grid + vertex adjacency live too.
+    adoptEdgeGridWithEdge(model.edges, edges, edge, model.vertices)
+    adoptVertexEdgesIndex(model.edges, edges, edge)
+  }
+  return [{ ...model, edges }, id]
 }
 
 export function removeEdge(model: SceneModel, id: string): SceneModel {
@@ -145,6 +252,18 @@ export function removeEdge(model: SceneModel, id: string): SceneModel {
 }
 
 export function findEdge(model: SceneModel, v1: string, v2: string): Edge | undefined {
+  if (isSpatialIndexingEnabled()) {
+    // P4.2: O(1) pair-map lookup, verified against THIS dict (maps can be
+    // shared across branched derived dicts — see SpatialIndex). A hit whose
+    // edge exists here with the right pair is authoritative; a MISSING entry
+    // proves absence (entries are never removed, dict removals rebuild); only
+    // a stale hit (id not in this dict) needs the exact linear fallback.
+    const map = getEdgePairMap(model.edges)
+    const id = map.get(edgePairKey(v1, v2))
+    if (id === undefined) return undefined
+    const e = model.edges[id]
+    if (e && ((e.v1 === v1 && e.v2 === v2) || (e.v1 === v2 && e.v2 === v1))) return e
+  }
   return Object.values(model.edges).find(
     e => (e.v1 === v1 && e.v2 === v2) || (e.v1 === v2 && e.v2 === v1),
   )
@@ -176,7 +295,10 @@ export function addFace(
     hidden: opts.hidden ?? false,
     reversed: opts.reversed ?? false,
   }
-  return [{ ...model, faces: { ...model.faces, [id]: face } }, id]
+  const faces = { ...model.faces, [id]: face }
+  // P4.2: keep a cached cycle-key map live across the addition.
+  if (isSpatialIndexingEnabled()) adoptFaceKeyMap(model.faces, faces, face)
+  return [{ ...model, faces }, id]
 }
 
 export function removeFace(model: SceneModel, id: string): SceneModel {
@@ -257,9 +379,17 @@ export function removeMaterial(model: SceneModel, id: string): SceneModel {
 
 // ─── Layer Operations ─────────────────────────────────────────────────────────
 
+/** SketchUp-like tag color palette — new tags cycle through it so the
+ *  color-by-tag style (P3.6) shows distinguishable colors out of the box. */
+const LAYER_COLOR_PALETTE = [
+  '#d0453e', '#3e78d0', '#3ed05e', '#d0a03e', '#8e3ed0',
+  '#3ec4d0', '#d03e98', '#7ed03e', '#d0673e', '#3e46d0',
+]
+
 export function addLayer(model: SceneModel, name: string): [SceneModel, string] {
   const id = genId()
-  const layer: Layer = { id, name, visible: true, locked: false, color: '#000000' }
+  const color = LAYER_COLOR_PALETTE[Object.keys(model.layers).length % LAYER_COLOR_PALETTE.length]
+  const layer: Layer = { id, name, visible: true, locked: false, color }
   return [{ ...model, layers: { ...model.layers, [id]: layer } }, id]
 }
 
@@ -279,7 +409,17 @@ export function removeLayer(model: SceneModel, id: string): SceneModel {
 
 // ─── Guide Operations ─────────────────────────────────────────────────────────
 
-export function addGuide(model: SceneModel, guide: Omit<Guide, 'id'>): [SceneModel, string] {
+/**
+ * Guide lines are conceptually infinite; they are rendered/picked as segments
+ * clamped to ±GUIDE_EXTENT world units around their origin.
+ */
+export const GUIDE_EXTENT = 1000
+
+/** Omit that distributes over union members (Omit<Guide,'id'> would collapse
+ *  the GuidePoint | GuideLine union to its common properties). */
+type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never
+
+export function addGuide(model: SceneModel, guide: DistributiveOmit<Guide, 'id'>): [SceneModel, string] {
   const id = genId()
   const g = { ...guide, id } as Guide
   return [{ ...model, guides: { ...model.guides, [id]: g } }, id]
@@ -297,8 +437,37 @@ export function clearGuides(model: SceneModel): SceneModel {
 // ─── Batch Operations ─────────────────────────────────────────────────────────
 
 export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
-  let m = model
+  // Component instances are removed first (their definitions are
+  // garbage-collected when the last instance dies).
+  let m = removeInstances(model, ids.filter(id => model.componentInstances[id]))
   const idSet = new Set(ids)
+  // Guides (tape-measure guide lines/points) are erasable entities too.
+  if (Object.keys(m.guides).some(id => idSet.has(id))) {
+    m = {
+      ...m,
+      guides: Object.fromEntries(Object.entries(m.guides).filter(([id]) => !idSet.has(id))),
+    }
+  }
+  // Section planes are deletable entities (root-only; `?? {}` tolerates
+  // pre-P2.5 models without the dict).
+  if (Object.keys(m.sectionPlanes ?? {}).some(id => idSet.has(id))) {
+    m = {
+      ...m,
+      sectionPlanes: Object.fromEntries(
+        Object.entries(m.sectionPlanes).filter(([id]) => !idSet.has(id)),
+      ),
+    }
+  }
+  // Annotations (dimensions / leader text) are erasable entities (root-only;
+  // `?? {}` tolerates pre-P2.6 models without the dict).
+  if (Object.keys(m.annotations ?? {}).some(id => idSet.has(id))) {
+    m = {
+      ...m,
+      annotations: Object.fromEntries(
+        Object.entries(m.annotations).filter(([id]) => !idSet.has(id)),
+      ),
+    }
+  }
   const vertices = Object.fromEntries(Object.entries(m.vertices).filter(([id]) => !idSet.has(id)))
   const edges = Object.fromEntries(
     Object.entries(m.edges).filter(([id, e]) => !idSet.has(id) && !idSet.has(e.v1) && !idSet.has(e.v2)),
@@ -309,6 +478,14 @@ export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
       return idSet.has(id) || idSet.has(e.v1) || idSet.has(e.v2)
     }),
   )
+  // P4.2: vertex-pair → edge-id map built ONCE (first edge per pair wins,
+  // matching findEdge's first-match semantics) — replaces the O(F·deg·E)
+  // findEdge-in-loop below with O(E + F·deg).
+  const edgeIdByPair = new Map<string, string>()
+  for (const e of Object.values(m.edges)) {
+    const k = e.v1 < e.v2 ? `${e.v1}|${e.v2}` : `${e.v2}|${e.v1}`
+    if (!edgeIdByPair.has(k)) edgeIdByPair.set(k, e.id)
+  }
   const faces = Object.fromEntries(
     Object.entries(m.faces).filter(([id, f]) => {
       if (idSet.has(id)) return false
@@ -317,13 +494,53 @@ export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
       for (let i = 0; i < f.vertices.length; i++) {
         const a = f.vertices[i]
         const b = f.vertices[(i + 1) % f.vertices.length]
-        const edge = findEdge(m, a, b)
-        if (edge && removedEdgeIds.has(edge.id)) return false
+        const k = a < b ? `${a}|${b}` : `${b}|${a}`
+        const edgeId = edgeIdByPair.get(k)
+        if (edgeId && removedEdgeIds.has(edgeId)) return false
       }
       return true
     }),
   )
   return removeOrphanedVertices({ ...m, vertices, edges, faces })
+}
+
+/**
+ * Remove component instances by id. Definitions that become unreachable are
+ * garbage-collected. Non-instance ids are ignored.
+ */
+export function removeInstances(model: SceneModel, ids: string[]): SceneModel {
+  const idSet = new Set(ids.filter(id => model.componentInstances[id]))
+  if (idSet.size === 0) return model
+  const componentInstances = Object.fromEntries(
+    Object.entries(model.componentInstances).filter(([id]) => !idSet.has(id)),
+  )
+  return garbageCollectDefinitions({ ...model, componentInstances })
+}
+
+/**
+ * Remove component definitions that are no longer reachable from any root
+ * instance (walking through nested child instances). A definition referenced
+ * only by another unreachable definition is collected too.
+ */
+export function garbageCollectDefinitions(model: SceneModel): SceneModel {
+  const reachable = new Set<string>()
+  const queue = Object.values(model.componentInstances).map(inst => inst.definitionId)
+  while (queue.length > 0) {
+    const defId = queue.pop()!
+    if (reachable.has(defId)) continue
+    reachable.add(defId)
+    const def = model.componentDefinitions[defId]
+    if (!def) continue
+    for (const child of Object.values(def.geometry.instances ?? {})) {
+      queue.push(child.definitionId)
+    }
+  }
+  const allIds = Object.keys(model.componentDefinitions)
+  if (allIds.every(id => reachable.has(id))) return model
+  const componentDefinitions = Object.fromEntries(
+    Object.entries(model.componentDefinitions).filter(([id]) => reachable.has(id)),
+  )
+  return { ...model, componentDefinitions }
 }
 
 export function moveVertices(model: SceneModel, moves: Map<string, Vec3>): SceneModel {
@@ -438,8 +655,15 @@ export function splitAllEdgesAtVertex(
   const p: Vec3 = [v.x, v.y, v.z]
 
   let m = model
-  // Snapshot edge ids — splitting mutates the edge set
-  const edgeIds = Object.keys(m.edges)
+  // Snapshot edge candidates — splitting mutates the edge set. P4.2: the edge
+  // bounding-box grid narrows candidates to edges near the vertex; candidates
+  // come back in edge-dict insertion order, so processing matches the legacy
+  // full scan exactly. Grid registration padding only covers eps up to
+  // EDGE_GRID_MAX_EPS — larger tolerances fall back to the full scan.
+  const edgeIds =
+    isSpatialIndexingEnabled() && eps <= EDGE_GRID_MAX_EPS
+      ? edgesNearPoint(m, p, eps)
+      : Object.keys(m.edges)
   for (const eid of edgeIds) {
     const edge = m.edges[eid]
     if (!edge) continue
@@ -453,31 +677,22 @@ export function splitAllEdgesAtVertex(
     const ap: Vec3 = [a.x, a.y, a.z]
     const bp: Vec3 = [b.x, b.y, b.z]
 
-    if (isPointOnSegmentVec3(p, ap, bp, eps)) {
+    if (isPointOnSegment(p, ap, bp, eps)) {
       m = splitEdgeAtVertex(m, eid, vertexId)
     }
   }
   return m
 }
 
-/** Check whether point p lies on the segment a→b (within tolerance). */
-function isPointOnSegmentVec3(p: Vec3, a: Vec3, b: Vec3, eps = 1e-4): boolean {
-  const ab: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
-  const ap: Vec3 = [p[0] - a[0], p[1] - a[1], p[2] - a[2]]
-  const lenSq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]
-  if (lenSq < eps * eps) {
-    return Math.sqrt(ap[0] * ap[0] + ap[1] * ap[1] + ap[2] * ap[2]) < eps
-  }
-  const t = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / lenSq
-  if (t < -eps || t > 1 + eps) return false
-  const proj: Vec3 = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]
-  const dx = p[0] - proj[0], dy = p[1] - proj[1], dz = p[2] - proj[2]
-  return Math.sqrt(dx * dx + dy * dy + dz * dz) < eps
-}
-
 // ─── Model Query Helpers ──────────────────────────────────────────────────────
 
-export function getVertexPos(model: SceneModel, id: string): Vec3 {
+/** Any container exposing a vertex dict — the root SceneModel or a
+ *  ComponentDefinition's definition-local geometry. */
+export interface VertexSource {
+  vertices: Record<string, Vertex>
+}
+
+export function getVertexPos(model: VertexSource, id: string): Vec3 {
   const v = model.vertices[id]
   if (!v) throw new Error(`Vertex ${id} not found`)
   return [v.x, v.y, v.z]
@@ -514,7 +729,7 @@ export function getConnectedVertices(model: SceneModel, vertexId: string): strin
   return edges.map(e => (e.v1 === vertexId ? e.v2 : e.v1))
 }
 
-export function getFaceVertexPositions(model: SceneModel, face: Face): Vec3[] {
+export function getFaceVertexPositions(model: VertexSource, face: Face): Vec3[] {
   return face.vertices.map(id => getVertexPos(model, id))
 }
 

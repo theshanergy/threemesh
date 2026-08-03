@@ -3,13 +3,19 @@
  */
 
 import * as THREE from 'three'
-import type { RenderStyle } from '@/types'
+import type { RenderStyle, Vec3 } from '@/types'
 import { CameraController } from './CameraController'
 import { SceneSync } from './SceneSync'
 
 // SketchUp-style two-tone horizon colors, matched to the dark UI theme.
+// These are the DEFAULTS — the Styles panel (P3.8) overrides them live via
+// setSkyColor/setGroundColor (uiStore.styleSettings drives the setters).
 const SKY_COLOR = 0x0e0e11 // Matches --color-app-bg
 const GROUND_COLOR = 0x161618 // Matches --color-panel-bg
+
+// Distance of the repositionable sun light from the origin (P3.8 sun sliders).
+const SUN_DISTANCE = 110
+const DEG = Math.PI / 180
 
 // Axis tube dimensions
 const AXIS_LENGTH = 4900 // reaches to near the far plane (10000)
@@ -30,13 +36,31 @@ export class ViewportRenderer {
 	axisGroup: THREE.Group | null = null
 	groundPlane: THREE.Mesh | null = null
 
+	/**
+	 * Called once per rendered frame after the WebGL draw. Used by the
+	 * annotation label overlay (P2.6) so labels re-project on every camera
+	 * change without any React involvement.
+	 */
+	onAfterRender: (() => void) | null = null
+
 	private _useOrtho = false
 	private _animFrameId: number | null = null
+	// P4.1 on-demand rendering: render only when something changed. The rAF
+	// loop keeps running (cheap idle tick) but skips renderer.render + the
+	// annotation overlay redraw while clean. Scene mutations funnel through
+	// SceneSync.onDirty / markDirty(); camera motion (orbit, tweens, walk
+	// tool, ortho mirror) is detected by comparing the active camera's world
+	// + projection matrices against the last rendered state, which covers
+	// every camera-driving code path without instrumenting each one.
+	private _renderNeeded = true
+	private _lastCamState = new Float64Array(33)
 	private _width = 0
 	private _height = 0
 	private _disposed = false
 	private _bgMat: THREE.ShaderMaterial | null = null
 	private _invProjView = new THREE.Matrix4()
+	// Current sky color (P3.8) — fog color follows it so the horizon blends.
+	private _skyColor = new THREE.Color(SKY_COLOR)
 
 	constructor(canvas: HTMLCanvasElement) {
 		this.canvas = canvas
@@ -49,6 +73,8 @@ export class ViewportRenderer {
 		this.renderer.outputColorSpace = THREE.SRGBColorSpace
 		this.renderer.toneMapping = THREE.ACESFilmicToneMapping
 		this.renderer.toneMappingExposure = 1.0
+		// Section cuts (P2.5) use per-material clippingPlanes.
+		this.renderer.localClippingEnabled = true
 
 		// Scene
 		this.scene = new THREE.Scene()
@@ -64,6 +90,7 @@ export class ViewportRenderer {
 		// Controllers
 		this.cameraController = new CameraController(this.camera, canvas, this.scene)
 		this.sceneSync = new SceneSync(this.scene)
+		this.sceneSync.onDirty = () => this.markDirty()
 
 		this.setupHelpers()
 		this.startRenderLoop()
@@ -104,6 +131,9 @@ export class ViewportRenderer {
       `,
 			depthTest: false,
 			depthWrite: false,
+			// ShaderMaterial defaults fog to false — verified: the horizon quad is
+			// never affected by scene fog (P3.8). Kept explicit for clarity.
+			fog: false,
 		})
 		const bgMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bgMat)
 		bgMesh.name = 'horizonBackground'
@@ -170,7 +200,8 @@ export class ViewportRenderer {
 		const makeTube = (color: number, opacity: number, depthTest: boolean, order: number): THREE.Mesh => {
 			const mesh = new THREE.Mesh(
 				new THREE.CylinderGeometry(AXIS_RADIUS, AXIS_RADIUS, 1, 8, 1),
-				new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest, depthWrite: false }),
+				// fog: false — helper axes must stay crisp when scene fog is on (P3.8).
+				new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest, depthWrite: false, fog: false }),
 			)
 			mesh.renderOrder = order
 			mesh.frustumCulled = false
@@ -199,7 +230,9 @@ export class ViewportRenderer {
 		this.scene.add(this.axisGroup)
 
 		// Invisible plane that receives shadows from scene geometry.
-		const groundPlane = new THREE.Mesh(new THREE.PlaneGeometry(1000, 1000), new THREE.ShadowMaterial({ opacity: 0.2 }))
+		// fog: false — a fogged ShadowMaterial would tint shadows toward the fog
+		// color at distance (P3.8).
+		const groundPlane = new THREE.Mesh(new THREE.PlaneGeometry(1000, 1000), new THREE.ShadowMaterial({ opacity: 0.2, fog: false }))
 		groundPlane.name = 'groundPlane'
 		groundPlane.rotation.x = -Math.PI / 2
 		groundPlane.receiveShadow = true
@@ -210,7 +243,16 @@ export class ViewportRenderer {
 
 	// ─── Resize ──────────────────────────────────────────────────────────────────
 
+	/** P4.1 — request a render on the next rAF tick. */
+	markDirty(): void {
+		this._renderNeeded = true
+	}
+
 	resize(width: number, height: number): void {
+		// A hidden or not-yet-laid-out container reports 0×0; resizing then would
+		// set camera.aspect = 0/0 = NaN and permanently poison the projection matrix.
+		if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+		this.markDirty()
 		this._width = width
 		this._height = height
 		this.renderer.setSize(width, height, false)
@@ -277,12 +319,34 @@ export class ViewportRenderer {
 
 	setShowAxes(show: boolean): void {
 		if (this.axisGroup) this.axisGroup.visible = show
+		this.markDirty()
+	}
+
+	/**
+	 * Move/orient the axes helper to the model's custom drawing axes (P2.10).
+	 * Pass null (or the world default) to restore the identity transform.
+	 * The tubes are built along local +X/+Y/+Z, so a basis rotation maps
+	 * red→xDir, green→yDir, blue→zDir.
+	 */
+	setAxesTransform(axes: { origin: Vec3; xDir: Vec3; yDir: Vec3; zDir: Vec3 } | null): void {
+		if (!this.axisGroup) return
+		this.markDirty()
+		if (!axes) {
+			this.axisGroup.position.set(0, 0, 0)
+			this.axisGroup.quaternion.identity()
+			return
+		}
+		this.axisGroup.position.set(axes.origin[0], axes.origin[1], axes.origin[2])
+		const basis = new THREE.Matrix4().makeBasis(
+			new THREE.Vector3(...axes.xDir),
+			new THREE.Vector3(...axes.yDir),
+			new THREE.Vector3(...axes.zDir),
+		)
+		this.axisGroup.quaternion.setFromRotationMatrix(basis)
 	}
 	setShowGrid(show: boolean): void {
 		if (this.groundColorPlane) this.groundColorPlane.visible = show
-	}
-	setShowGroundPlane(show: boolean): void {
-		if (this.groundPlane) this.groundPlane.visible = show
+		this.markDirty()
 	}
 	setRenderStyle(style: RenderStyle): void {
 		this.sceneSync.setRenderStyle(style)
@@ -292,15 +356,96 @@ export class ViewportRenderer {
 		this.sceneSync.setEdgesVisible(show)
 	}
 
+	/** View → Hidden Geometry (P2.11): dashed soft/hidden edges. */
+	setHiddenGeometry(show: boolean): void {
+		this.sceneSync.setHiddenGeometry(show)
+	}
+
+	/** View → Section Planes: show/hide all section plane widgets. */
+	setShowSectionPlanes(show: boolean): void {
+		this.sceneSync.setSectionPlanesVisible(show)
+	}
+
+	/** View → Section Cuts: enable/disable the active section cut globally. */
+	setSectionCuts(enabled: boolean): void {
+		this.sceneSync.setSectionCutsEnabled(enabled)
+	}
+
 	setShowSky(show: boolean): void {
 		const bg = this.scene.getObjectByName('horizonBackground')
 		if (bg) bg.visible = show
+		this.markDirty()
 	}
 
 	setShadows(enabled: boolean): void {
+		this.markDirty()
 		this.renderer.shadowMap.enabled = enabled
 		const sun = this.scene.getObjectByName('sun') as THREE.DirectionalLight
 		if (sun) sun.castShadow = enabled
+	}
+
+	// ─── Display style setters (P3.8 Styles panel) ───────────────────────────────
+
+	/** Sky color: horizon shader uniform + renderer clear color + fog color. */
+	setSkyColor(hex: string): void {
+		this.markDirty()
+		this._skyColor.set(hex)
+		if (this._bgMat) (this._bgMat.uniforms.skyColor.value as THREE.Color).copy(this._skyColor)
+		this.renderer.setClearColor(this._skyColor, 1)
+		// Fog is sky-matched so the horizon blends seamlessly.
+		if (this.scene.fog instanceof THREE.FogExp2) this.scene.fog.color.copy(this._skyColor)
+	}
+
+	/** Ground color: horizon shader uniform + ground color plane material. */
+	setGroundColor(hex: string): void {
+		this.markDirty()
+		if (this._bgMat) (this._bgMat.uniforms.groundColor.value as THREE.Color).set(hex)
+		if (this.groundColorPlane) (this.groundColorPlane.material as THREE.MeshBasicMaterial).color.set(hex)
+	}
+
+	/**
+	 * Scene fog (THREE.FogExp2), color-matched to the current sky color. The
+	 * horizon quad (ShaderMaterial, fog: false) and helper/overlay materials
+	 * (fog: false) are unaffected; only real scene geometry fogs. three.js
+	 * tracks fog presence per material and recompiles automatically on the
+	 * null ↔ FogExp2 transition.
+	 */
+	setFog(enabled: boolean, density: number): void {
+		this.markDirty()
+		if (enabled) {
+			if (this.scene.fog instanceof THREE.FogExp2) {
+				this.scene.fog.density = density
+				this.scene.fog.color.copy(this._skyColor)
+			} else {
+				this.scene.fog = new THREE.FogExp2(this._skyColor.getHex(), density)
+			}
+		} else if (this.scene.fog) {
+			this.scene.fog = null
+		}
+	}
+
+	/**
+	 * Reposition the sun light (P3.8 sliders). Azimuth in degrees from +X
+	 * toward +Z (0–360), altitude in degrees above the horizon (5–90), at a
+	 * constant SUN_DISTANCE from the origin. The shadow camera is attached to
+	 * the light (target stays at the origin), so shadows follow automatically.
+	 */
+	setSunPosition(azimuthDeg: number, altitudeDeg: number): void {
+		const sun = this.scene.getObjectByName('sun') as THREE.DirectionalLight | null
+		if (!sun) return
+		this.markDirty()
+		const az = azimuthDeg * DEG
+		const alt = altitudeDeg * DEG
+		sun.position.set(
+			SUN_DISTANCE * Math.cos(alt) * Math.cos(az),
+			SUN_DISTANCE * Math.sin(alt),
+			SUN_DISTANCE * Math.cos(alt) * Math.sin(az),
+		)
+	}
+
+	/** Edge line color override (SceneSync edge material). */
+	setEdgeColor(hex: string): void {
+		this.sceneSync.setEdgeColor(hex)
 	}
 
 	// ─── Render loop ─────────────────────────────────────────────────────────────
@@ -309,20 +454,63 @@ export class ViewportRenderer {
 		const loop = () => {
 			if (this._disposed) return
 			this._animFrameId = requestAnimationFrame(loop)
+			// Self-heal if the layout size changed without a ResizeObserver delivery
+			// (e.g. the app mounted in a hidden container).
+			const cw = this.canvas.clientWidth
+			const ch = this.canvas.clientHeight
+			if ((cw !== this._width || ch !== this._height) && cw > 0 && ch > 0) {
+				this.resize(cw, ch)
+			}
 			this.cameraController.update()
 			if (this._useOrtho) this._syncOrthoFromPerspective()
 
+			// P4.1: detect camera motion (any source — user orbit/pan/zoom,
+			// scene tweens, walk/look-around tools) via matrix comparison.
+			const cam = this.activeCamera
+			cam.updateMatrixWorld()
+			if (this._cameraChanged(cam)) this._renderNeeded = true
+			if (!this._renderNeeded) return // idle tick — skip render + overlays
+			this._renderNeeded = false
+
 			// Keep horizon shader aligned to the current camera.
 			if (this._bgMat) {
-				const cam = this.activeCamera
-				cam.updateMatrixWorld()
 				this._invProjView.copy(cam.projectionMatrix).multiply(cam.matrixWorldInverse).invert()
 				this._bgMat.uniforms.invProjView.value.copy(this._invProjView)
 			}
 
 			this.renderer.render(this.scene, this.activeCamera)
+			this.onAfterRender?.()
 		}
 		this._animFrameId = requestAnimationFrame(loop)
+	}
+
+	/**
+	 * Compare the active camera's matrixWorld + projectionMatrix (+ which
+	 * camera is active) against the last rendered state. Updates the stored
+	 * state when changed.
+	 */
+	private _cameraChanged(cam: THREE.PerspectiveCamera | THREE.OrthographicCamera): boolean {
+		const st = this._lastCamState
+		const w = cam.matrixWorld.elements
+		const p = cam.projectionMatrix.elements
+		const flag = this._useOrtho ? 1 : 0
+		let changed = st[32] !== flag
+		if (!changed) {
+			for (let i = 0; i < 16; i++) {
+				if (st[i] !== w[i] || st[16 + i] !== p[i]) {
+					changed = true
+					break
+				}
+			}
+		}
+		if (changed) {
+			for (let i = 0; i < 16; i++) {
+				st[i] = w[i]
+				st[16 + i] = p[i]
+			}
+			st[32] = flag
+		}
+		return changed
 	}
 
 	stopRenderLoop(): void {

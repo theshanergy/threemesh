@@ -1,144 +1,319 @@
-import type { ToolId, Vec3 } from '@/types'
+import type { ToolId, Vec3, SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
+import type { ParsedMeasurement } from '@/utils/measurement'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
-import { vec3Distance, vec3Add, vec3Scale, vec3Normalize, vec3Sub, formatLength } from '@/utils/math3d'
-import { getOrCreateVertex, addEdge } from '@/core/GeometryModel'
+import { vec3Distance, vec3Dot, formatLength, rayPlaneIntersect } from '@/utils/math3d'
+import { commitChain } from '@/core/CommitGeometry'
+import {
+  drawingPlaneFromInference,
+  projectToDrawingPlane,
+  toPlaneCoords,
+  fromPlaneCoords,
+  type DrawingPlane,
+} from './drawingPlane'
 
 const SEGMENTS = 16
+const TWO_PI = Math.PI * 2
 
+/** Wrap an angle into [0, 2π). */
+function wrapAngle(a: number): number {
+  return ((a % TWO_PI) + TWO_PI) % TWO_PI
+}
+
+/**
+ * ArcTool — SketchUp's "2 Point Arc": click start, click end (chord),
+ * then drag/click the bulge. The drawing plane is locked in on the first
+ * click (face plane when clicking a face, ground plane otherwise) and all
+ * arc math happens in that plane's 2D (u, v) coordinates.
+ */
 export class ArcTool extends BaseTool {
   readonly id: ToolId = 'arc'
-  readonly name = 'Arc'
+  readonly name = '2 Point Arc'
   readonly cursor = 'crosshair'
-  readonly statusText = 'Arc: Click to set start point.'
+  readonly statusText = '2 Point Arc: Click to set start point.'
 
   private phase: 'start' | 'end' | 'bulge' = 'start'
   private startPoint: Vec3 | null = null
   private endPoint: Vec3 | null = null
+  private plane: DrawingPlane | null = null
+  /** Sign of the last previewed sagitta — which side of the chord bulges. */
+  private lastSagittaSign = 1
+  /** Params retained after a commit so a typed radius can re-apply it. */
+  private lastCommit: {
+    plane: DrawingPlane
+    start: Vec3
+    end: Vec3
+    sagittaSign: number
+    historyIndex: number
+  } | null = null
 
   deactivate(): void {
     super.deactivate()
+    this.reset()
+    this.lastCommit = null
+  }
+
+  private reset(): void {
     this.phase = 'start'
     this.startPoint = null
     this.endPoint = null
+    this.plane = null
+    this.lastSagittaSign = 1
+    this.axisLock = 'none'
+  }
+
+  /**
+   * Intersect the mouse ray with the locked drawing plane. Used in the
+   * bulge phase, where SketchUp does not re-infer onto other geometry —
+   * the bulge point is constrained to the chord's perpendicular anyway.
+   */
+  private bulgeCursorOnPlane(x: number, y: number): Vec3 | null {
+    if (!this.plane) return null
+    const { width, height } = this.ctx.getCanvasSize()
+    const ray = this.getRay(x, y, width, height)
+    const hit = rayPlaneIntersect(ray, {
+      normal: this.plane.normal,
+      constant: -vec3Dot(this.plane.normal, this.plane.origin),
+    })
+    return hit ?? null
   }
 
   onMouseMove(e: MouseEvent): void {
     const pos = this.getCanvasPos(e)
-    const inference = this.computeInferenceAt(pos.x, pos.y)
-    if (inference.type === 'none') return
 
-    const current = inference.position
-    this.ctx.sceneSync.clearTemp()
-    this.ctx.inferenceRenderer.clear()
+    if (this.phase === 'bulge' && this.startPoint && this.endPoint && this.plane) {
+      const cursor = this.bulgeCursorOnPlane(pos.x, pos.y)
+      if (!cursor) return
+      this.ctx.sceneSync.clearTemp()
+      this.ctx.inferenceRenderer.clear()
 
-    if (this.phase === 'end' && this.startPoint) {
-      this.ctx.sceneSync.addTempLine(this.startPoint, current, 0x888888)
-      this.ctx.sceneSync.addTempPoint(this.startPoint, 0x00cc44)
-      useToolStore.getState().setMeasurement(formatLength(vec3Distance(this.startPoint, current)))
-    } else if (this.phase === 'bulge' && this.startPoint && this.endPoint) {
-      const arcPoints = this.computeArc(this.startPoint, this.endPoint, current)
-      for (let i = 0; i < arcPoints.length - 1; i++) {
-        this.ctx.sceneSync.addTempLine(arcPoints[i], arcPoints[i + 1])
+      const arc = this.computeArc(this.plane, this.startPoint, this.endPoint, cursor)
+      if (Math.abs(arc.sagitta) > 1e-6) this.lastSagittaSign = Math.sign(arc.sagitta)
+      for (let i = 0; i < arc.points.length - 1; i++) {
+        this.ctx.sceneSync.addTempLine(arc.points[i], arc.points[i + 1])
       }
       this.ctx.sceneSync.addTempPoint(this.startPoint, 0x00cc44)
       this.ctx.sceneSync.addTempPoint(this.endPoint, 0x00cc44)
+      useToolStore.getState().setMeasurement(arc.radius > 0 ? `r: ${formatLength(arc.radius)}` : '', true)
+      return
     }
 
-    this.ctx.inferenceRenderer.render(inference, pos.x, pos.y)
+    const inference = this.computeInferenceAt(pos.x, pos.y, this.startPoint ?? undefined)
+    if (inference.type === 'none') return
+
+    this.ctx.sceneSync.clearTemp()
+    this.ctx.inferenceRenderer.clear()
+
+    if (this.phase === 'end' && this.startPoint && this.plane) {
+      const current = projectToDrawingPlane(this.plane, inference.position)
+      this.ctx.sceneSync.addTempLine(this.startPoint, current, 0x888888)
+      this.ctx.sceneSync.addTempPoint(this.startPoint, 0x00cc44)
+      useToolStore.getState().setMeasurement(formatLength(vec3Distance(this.startPoint, current)), true)
+    }
+
+    this.ctx.inferenceRenderer.render(inference, pos.x, pos.y, this.startPoint ?? undefined)
   }
 
   onMouseDown(e: MouseEvent): void {
     if (e.button !== 0) return
     const pos = this.getCanvasPos(e)
-    const inference = this.computeInferenceAt(pos.x, pos.y)
-    if (inference.type === 'none') return
 
-    const p = inference.position
-
-    if (this.phase === 'start') {
-      this.startPoint = p
-      this.phase = 'end'
-      useToolStore.getState().setStatusText('Arc: Click to set end point.')
-    } else if (this.phase === 'end') {
-      this.endPoint = p
-      this.phase = 'bulge'
-      useToolStore.getState().setStatusText('Arc: Click to set arc bulge.')
-    } else if (this.phase === 'bulge' && this.startPoint && this.endPoint) {
-      const arcPoints = this.computeArc(this.startPoint, this.endPoint, p)
-      this.commitArc(arcPoints)
-      this.phase = 'start'
-      this.startPoint = null
-      this.endPoint = null
+    if (this.phase === 'bulge') {
+      if (!this.startPoint || !this.endPoint || !this.plane) return
+      const cursor = this.bulgeCursorOnPlane(pos.x, pos.y)
+      if (!cursor) return
+      const arc = this.computeArc(this.plane, this.startPoint, this.endPoint, cursor)
+      if (Math.abs(arc.sagitta) > 1e-6) this.lastSagittaSign = Math.sign(arc.sagitta)
+      this.commitArc(arc.points)
+      this.reset()
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
+      return
+    }
+
+    const inference = this.computeInferenceAt(pos.x, pos.y, this.startPoint ?? undefined)
+    if (inference.type === 'none') return
+
+    if (this.phase === 'start') {
+      this.startPoint = inference.position
+      this.plane = drawingPlaneFromInference(inference, this.getEditModel())
+      this.phase = 'end'
+      useToolStore.getState().setStatusText('2 Point Arc: Click to set end point.')
+    } else if (this.phase === 'end' && this.startPoint && this.plane) {
+      const end = projectToDrawingPlane(this.plane, inference.position)
+      if (vec3Distance(this.startPoint, end) < 1e-4) return
+      this.endPoint = end
+      this.phase = 'bulge'
+      useToolStore.getState().setStatusText('2 Point Arc: Click to set arc bulge.')
     }
   }
 
-  private computeArc(start: Vec3, end: Vec3, bulgePoint: Vec3): Vec3[] {
-    // Compute arc through start, end with bulge defined by a mid-point
-    const midLine: Vec3 = [
-      (start[0] + end[0]) / 2,
-      (start[1] + end[1]) / 2,
-      (start[2] + end[2]) / 2,
-    ]
+  /**
+   * Compute the arc through start and end whose apex is the bulge cursor's
+   * perpendicular offset from the chord (SketchUp semantics: the bulge
+   * point slides along the chord's perpendicular bisector).
+   *
+   * In plane coords with chord midpoint M, half-chord h and unit chord
+   * perpendicular n̂, a signed sagitta s puts the apex at A = M + s·n̂.
+   * The circle through S, E and A has its center on the bisector at
+   * C = M + d·n̂ with |C−S|² = |C−A|²:
+   *   h² + d² = (s − d)²  →  d = (s² − h²) / (2s),  r = (h² + s²) / (2|s|)
+   */
+  private computeArc(plane: DrawingPlane, start: Vec3, end: Vec3, bulgeCursor: Vec3): { points: Vec3[]; radius: number; sagitta: number } {
+    const [su, sv] = toPlaneCoords(plane, start)
+    const [eu, ev] = toPlaneCoords(plane, end)
+    const [bu, bv] = toPlaneCoords(plane, projectToDrawingPlane(plane, bulgeCursor))
 
-    const chordDir = vec3Normalize(vec3Sub(end, start))
-    const perpDir: Vec3 = [-chordDir[2], chordDir[1], chordDir[0]]
+    // Chord midpoint, half-length and unit tangent/perpendicular (2D).
+    const mu = (su + eu) / 2
+    const mv = (sv + ev) / 2
+    const chordLen = Math.hypot(eu - su, ev - sv)
+    const h = chordLen / 2
+    const tu = (eu - su) / chordLen
+    const tv = (ev - sv) / chordLen
+    const nu = -tv
+    const nv = tu
 
-    const bulgeDist = vec3Sub(bulgePoint, midLine)
-    const bulge = vec3Scale(perpDir, (bulgeDist[0] * perpDir[0] + bulgeDist[2] * perpDir[2]))
+    // Signed sagitta: perpendicular component of the bulge cursor only.
+    const s = (bu - mu) * nu + (bv - mv) * nv
 
-    const center = vec3Add(midLine, bulge)
-    const radius = vec3Distance(center, start)
+    if (Math.abs(s) < 1e-6 || h < 1e-6) {
+      // No bulge (or degenerate chord) — straight segment.
+      return { points: [start, end], radius: 0, sagitta: 0 }
+    }
 
-    const startAngle = Math.atan2(start[2] - center[2], start[0] - center[0])
-    const endAngle = Math.atan2(end[2] - center[2], end[0] - center[0])
+    const d = (s * s - h * h) / (2 * s)
+    const r = (h * h + s * s) / (2 * Math.abs(s))
+    const cu = mu + d * nu
+    const cv = mv + d * nv
+
+    // Apex the arc must pass through.
+    const au = mu + s * nu
+    const av = mv + s * nv
+
+    // Sweep from start to end, in the direction that passes the apex.
+    const a0 = Math.atan2(sv - cv, su - cu)
+    const a1 = Math.atan2(ev - cv, eu - cu)
+    const aApex = Math.atan2(av - cv, au - cu)
+    const sweepCCW = wrapAngle(a1 - a0)
+    const apexOffset = wrapAngle(aApex - a0)
+    const sweep = apexOffset <= sweepCCW ? sweepCCW : sweepCCW - TWO_PI
 
     const points: Vec3[] = []
     for (let i = 0; i <= SEGMENTS; i++) {
-      const t = i / SEGMENTS
-      const angle = startAngle + (endAngle - startAngle) * t
-      points.push([
-        center[0] + Math.cos(angle) * radius,
-        start[1],
-        center[2] + Math.sin(angle) * radius,
-      ])
+      const angle = a0 + sweep * (i / SEGMENTS)
+      points.push(fromPlaneCoords(plane, cu + Math.cos(angle) * r, cv + Math.sin(angle) * r))
     }
+    // Snap endpoints exactly onto the clicked points.
+    points[0] = start
+    points[SEGMENTS] = end
 
-    return points
+    return { points, radius: r, sagitta: s }
+  }
+
+  /**
+   * LineTool-style per-segment integration via the shared commitChain:
+   * split existing edges at every new vertex, dedupe against existing
+   * edges, run face detection per added segment so an arc closing a
+   * region forms a face.
+   */
+  private static buildArcModel(model: SceneModel, points: Vec3[]): SceneModel | null {
+    const res = commitChain(model, points, { soft: true })
+    return res.changed ? res.model : null
   }
 
   private commitArc(points: Vec3[]): void {
     const store = useSceneStore.getState()
+    let committed = false
+    this.applyEdit(model => {
+      const m = ArcTool.buildArcModel(model, points)
+      if (!m) return model
+      committed = true
+      return m
+    })
+    if (!committed) return
     store.pushToHistory('Draw Arc')
 
-    let m = store.model
-    const vertexIds: string[] = []
-
-    for (const p of points) {
-      const [newModel, vid] = getOrCreateVertex(m, p)
-      m = newModel
-      vertexIds.push(vid)
+    // Retain params so a typed radius can re-apply this commit
+    if (this.plane && this.startPoint && this.endPoint) {
+      this.lastCommit = {
+        plane: this.plane,
+        start: this.startPoint,
+        end: this.endPoint,
+        sagittaSign: this.lastSagittaSign,
+        historyIndex: useSceneStore.getState().historyIndex,
+      }
     }
 
-    for (let i = 0; i < vertexIds.length - 1; i++) {
-      const [newModel] = addEdge(m, vertexIds[i], vertexIds[i + 1], { soft: true })
-      m = newModel
-    }
-
-    store.applyModel(m)
     this.ctx.sceneSync.clearTemp()
+  }
+
+  /**
+   * Build arc points for an exact radius: the minor arc through start/end
+   * with sagitta s = r − sqrt(r² − h²) on the given side of the chord.
+   * Returns null if the radius is smaller than half the chord.
+   */
+  private arcPointsForRadius(plane: DrawingPlane, start: Vec3, end: Vec3, radius: number, sagittaSign: number): Vec3[] | null {
+    const [su, sv] = toPlaneCoords(plane, start)
+    const [eu, ev] = toPlaneCoords(plane, end)
+    const chordLen = Math.hypot(eu - su, ev - sv)
+    const h = chordLen / 2
+    if (h < 1e-6 || radius < h - 1e-9) return null
+
+    const s = (radius - Math.sqrt(Math.max(0, radius * radius - h * h))) * (sagittaSign < 0 ? -1 : 1)
+    if (Math.abs(s) < 1e-6) return null
+
+    // Apex on the chord's perpendicular bisector at the sagitta offset —
+    // feed it back through computeArc as the bulge cursor.
+    const mu = (su + eu) / 2
+    const mv = (sv + ev) / 2
+    const tu = (eu - su) / chordLen
+    const tv = (ev - sv) / chordLen
+    const apex = fromPlaneCoords(plane, mu + s * -tv, mv + s * tu)
+    return this.computeArc(plane, start, end, apex).points
+  }
+
+  applyMeasurement(parsed: ParsedMeasurement): boolean {
+    if (parsed.kind !== 'length') return false
+    // Negative radius flips the bulge to the other side of the chord
+    const radius = Math.abs(parsed.value)
+    const flip = parsed.value < 0 ? -1 : 1
+    if (radius < 1e-4) return false
+
+    // Bulge phase: commit the arc at the typed radius, keeping the side the
+    // cursor was bulging toward.
+    if (this.phase === 'bulge' && this.plane && this.startPoint && this.endPoint) {
+      const points = this.arcPointsForRadius(this.plane, this.startPoint, this.endPoint, radius, this.lastSagittaSign * flip)
+      if (!points) return false
+      this.commitArc(points)
+      this.reset()
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      useToolStore.getState().setStatusText(this.statusText)
+      return true
+    }
+
+    // Just committed: re-apply with the typed radius
+    if (this.lastCommit) {
+      const { plane, start, end, sagittaSign, historyIndex } = this.lastCommit
+      const points = this.arcPointsForRadius(plane, start, end, radius, sagittaSign * flip)
+      if (!points) return false
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Arc', base => ArcTool.buildArcModel(base, points))
+      if (!ok) return false
+      this.lastCommit = { plane, start, end, sagittaSign: sagittaSign * flip, historyIndex }
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      return true
+    }
+
+    return false
   }
 
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
-      this.phase = 'start'
-      this.startPoint = null
-      this.endPoint = null
+      this.reset()
       this.ctx.sceneSync.clearTemp()
+      this.ctx.inferenceRenderer.clear()
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
     }

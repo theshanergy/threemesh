@@ -1,49 +1,151 @@
-import React, { useState } from 'react'
-import { Plus, Camera } from 'lucide-react'
-import { PanelContainer } from './PanelContainer'
-import { getViewportRenderer } from '@/utils/globals'
+/**
+ * ScenesPanel — manages saved scenes stored in the model (model.scenes).
+ *
+ * Click a row to activate (animated camera transition), double-click the name
+ * to rename, up/down to reorder, refresh to re-capture ("Update Scene"), and
+ * per-scene include-toggles for which properties activation applies
+ * (camera / style / layers — SketchUp's "properties to save").
+ */
 
-interface SavedScene {
-	id: string
-	name: string
-	camera: {
-		position: [number, number, number]
-		target: [number, number, number]
-		up: [number, number, number]
-	}
-}
+import React, { useEffect, useRef, useState } from 'react'
+import { Plus, Camera, RefreshCw, Trash2, ChevronUp, ChevronDown } from 'lucide-react'
+import { PanelContainer } from './PanelContainer'
+import { useSceneStore } from '@/store/sceneStore'
+import { useUIStore } from '@/store/uiStore'
+import { addSceneFromCurrentView, updateSceneFromCurrentView, activateScene } from '@/core/scenes'
+import type { SceneRecord } from '@/types'
+
+const INCLUDE_TOGGLES: { key: 'includeCamera' | 'includeStyle' | 'includeLayers'; label: string }[] = [
+	{ key: 'includeCamera', label: 'Camera' },
+	{ key: 'includeStyle', label: 'Style' },
+	{ key: 'includeLayers', label: 'Layers' },
+]
 
 export const ScenesPanel: React.FC = () => {
-	const [scenes, setScenes] = useState<SavedScene[]>([])
-	const [activeScene, setActiveScene] = useState<string | null>(null)
+	const scenes = useSceneStore((s) => s.model.scenes)
+	const activeSceneId = useUIStore((s) => s.activeSceneId)
 
-	const addScene = () => {
-		const vr = getViewportRenderer()
-		if (!vr) return
+	const [renamingId, setRenamingId] = useState<string | null>(null)
+	const [renameValue, setRenameValue] = useState('')
+	const renameInputRef = useRef<HTMLInputElement>(null)
 
-		const { camera, cameraController } = vr
-		const id = `scene-${Date.now()}`
-		const savedScene: SavedScene = {
-			id,
-			name: `Scene ${scenes.length + 1}`,
-			camera: {
-				position: [camera.position.x, camera.position.y, camera.position.z],
-				target: [cameraController.target.x, cameraController.target.y, cameraController.target.z],
-				up: [camera.up.x, camera.up.y, camera.up.z],
-			},
-		}
-		setScenes((prev) => [...prev, savedScene])
+	useEffect(() => {
+		if (renamingId) renameInputRef.current?.select()
+	}, [renamingId])
+
+	const commitRename = () => {
+		if (renamingId) useSceneStore.getState().renameSceneAction(renamingId, renameValue)
+		setRenamingId(null)
 	}
 
-	const restoreScene = (scene: SavedScene) => {
-		const vr = getViewportRenderer()
-		if (!vr) return
+	const renderRow = (scene: SceneRecord, idx: number) => {
+		const isActive = scene.id === activeSceneId
+		const isRenaming = scene.id === renamingId
+		return (
+			<div
+				key={scene.id}
+				className={`border-b border-panel-border/50 last:border-0 transition-colors cursor-pointer
+					${isActive ? 'bg-accent-glass' : 'hover:bg-item-hover'}`}
+				onClick={() => activateScene(scene.id)}>
+				<div className='flex items-center gap-2.5 px-3 py-2'>
+					{/* Thumbnail */}
+					{scene.thumbnail ? (
+						<img
+							src={scene.thumbnail}
+							alt={scene.name}
+							className='w-16 h-10 object-cover rounded-sm border border-panel-border shrink-0'
+							draggable={false}
+						/>
+					) : (
+						<div className='w-16 h-10 flex items-center justify-center rounded-sm border border-panel-border bg-item-hover shrink-0'>
+							<Camera size={14} className='text-text-muted' strokeWidth={1.5} />
+						</div>
+					)}
 
-		setActiveScene(scene.id)
-		vr.camera.position.set(...scene.camera.position)
-		vr.camera.up.set(...scene.camera.up)
-		vr.cameraController.target.set(...scene.camera.target)
-		vr.camera.lookAt(vr.cameraController.target)
+					{/* Name (double-click to rename) */}
+					<div className='flex-1 min-w-0'>
+						{isRenaming ? (
+							<input
+								ref={renameInputRef}
+								autoFocus
+								value={renameValue}
+								onChange={(e) => setRenameValue(e.target.value)}
+								onBlur={commitRename}
+								onKeyDown={(e) => {
+									if (e.key === 'Enter') commitRename()
+									if (e.key === 'Escape') setRenamingId(null)
+								}}
+								onClick={(e) => e.stopPropagation()}
+								className='w-full text-xs bg-panel-bg border border-accent-main text-text-main rounded-sm px-1.5 py-0.5 focus:outline-none'
+							/>
+						) : (
+							<span
+								className={`block text-xs truncate ${isActive ? 'text-accent-main font-medium' : 'text-text-main'}`}
+								onDoubleClick={(e) => {
+									e.stopPropagation()
+									setRenamingId(scene.id)
+									setRenameValue(scene.name)
+								}}
+								title={`${scene.name} — double-click to rename`}>
+								{scene.name}
+							</span>
+						)}
+
+						{/* Include toggles (SketchUp "properties to save") */}
+						<div className='flex items-center gap-2.5 mt-1' onClick={(e) => e.stopPropagation()}>
+							{INCLUDE_TOGGLES.map(({ key, label }) => (
+								<label key={key} className='flex items-center gap-1 text-[10px] text-text-muted cursor-pointer hover:text-text-main transition-colors'>
+									<input
+										type='checkbox'
+										checked={scene[key]}
+										onChange={() =>
+											useSceneStore.getState().updateSceneAction(scene.id, { [key]: !scene[key] }, 'Scene Properties')
+										}
+										className='w-3 h-3 accent-current'
+									/>
+									{label}
+								</label>
+							))}
+						</div>
+					</div>
+
+					{/* Row actions */}
+					<div className='flex flex-col gap-0.5 shrink-0' onClick={(e) => e.stopPropagation()}>
+						<button
+							className='w-5 h-4 flex items-center justify-center text-text-muted hover:text-text-main disabled:opacity-30 transition-colors'
+							disabled={idx === 0}
+							onClick={() => useSceneStore.getState().reorderSceneAction(scene.id, idx - 1)}
+							title='Move up'>
+							<ChevronUp size={12} />
+						</button>
+						<button
+							className='w-5 h-4 flex items-center justify-center text-text-muted hover:text-text-main disabled:opacity-30 transition-colors'
+							disabled={idx === scenes.length - 1}
+							onClick={() => useSceneStore.getState().reorderSceneAction(scene.id, idx + 1)}
+							title='Move down'>
+							<ChevronDown size={12} />
+						</button>
+					</div>
+					<div className='flex flex-col gap-0.5 shrink-0' onClick={(e) => e.stopPropagation()}>
+						<button
+							className='w-5 h-4 flex items-center justify-center text-text-muted hover:text-accent-main transition-colors'
+							onClick={() => updateSceneFromCurrentView(scene.id)}
+							title='Update scene from current view'>
+							<RefreshCw size={11} />
+						</button>
+						<button
+							className='w-5 h-4 flex items-center justify-center text-text-muted hover:text-red-400 transition-colors'
+							onClick={() => {
+								useSceneStore.getState().removeSceneAction(scene.id)
+								if (useUIStore.getState().activeSceneId === scene.id) useUIStore.getState().setActiveScene(null)
+							}}
+							title='Delete scene'>
+							<Trash2 size={11} />
+						</button>
+					</div>
+				</div>
+			</div>
+		)
 	}
 
 	return (
@@ -54,27 +156,16 @@ export const ScenesPanel: React.FC = () => {
 					className='text-text-muted hover:text-text-main p-1 rounded-md hover:bg-item-active transition-colors'
 					onClick={(e) => {
 						e.stopPropagation()
-						addScene()
+						addSceneFromCurrentView()
 					}}
-					title='Add scene'>
+					title='Add scene from current view'>
 					<Plus size={14} />
 				</button>
 			}>
 			{scenes.length === 0 ? (
-				<div className='px-4 py-6 text-xs text-text-muted text-center italic'>No scenes. Click + to save a camera scene.</div>
+				<div className='px-4 py-6 text-xs text-text-muted text-center italic'>No scenes. Click + to save the current view.</div>
 			) : (
-				<div className='py-1'>
-					{scenes.map((scene) => (
-						<div
-							key={scene.id}
-							className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors text-xs border-b border-panel-border/50 last:border-0
-                ${activeScene === scene.id ? 'bg-accent-glass text-accent-main font-medium' : 'text-text-main hover:bg-item-hover'}`}
-							onClick={() => restoreScene(scene)}>
-							<Camera size={14} className={`shrink-0 ${activeScene === scene.id ? 'text-accent-main' : 'text-text-muted'}`} strokeWidth={1.5} />
-							<span>{scene.name}</span>
-						</div>
-					))}
-				</div>
+				<div className='py-0.5'>{scenes.map(renderRow)}</div>
 			)}
 		</PanelContainer>
 	)

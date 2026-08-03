@@ -6,6 +6,10 @@ export interface ContextMenuItem {
 	action: () => void
 	disabled?: boolean
 	separator?: boolean
+	/** Checkmark state (toggle items like Soften/Smooth). */
+	checked?: boolean
+	/** Nested items — rendered as a hover submenu (Select >, Flip Along >…). */
+	submenu?: ContextMenuItem[]
 }
 
 interface ContextMenuProps {
@@ -53,10 +57,47 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
 	}, [x, y])
 
 	return (
-		<div ref={ref} className='fixed z-100 min-w-48 bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl py-1.5' style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()}>
+		<div ref={ref} className='fixed z-100 min-w-48 bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl py-1.5' style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
 			{items.map((item, i) => {
 				if (item.separator) {
 					return <div key={i} className='h-px bg-panel-border my-1 mx-2' />
+				}
+				if (item.submenu) {
+					return (
+						<div key={i} className='relative group'>
+							<button
+								className={`
+                w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
+                ${item.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
+              `}>
+								<span>{item.label}</span>
+								<span className='text-text-muted text-xs'>▸</span>
+							</button>
+							{!item.disabled && (
+								<div className='absolute left-full top-0 -mt-1.5 min-w-44 hidden group-hover:block bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl py-1.5'>
+									{item.submenu.map((sub, j) => (
+										<button
+											key={j}
+											className={`
+                      w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
+                      ${sub.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
+                    `}
+											onClick={() => {
+												if (sub.disabled) return
+												sub.action()
+												onClose()
+											}}>
+											<span className='flex items-center gap-2'>
+												{sub.checked !== undefined && <span className='w-3 inline-flex justify-center'>{sub.checked ? '✓' : ''}</span>}
+												{sub.label}
+											</span>
+											{sub.shortcut && <span className='text-text-muted text-xs tracking-wider'>{sub.shortcut}</span>}
+										</button>
+									))}
+								</div>
+							)}
+						</div>
+					)
 				}
 				return (
 					<button
@@ -70,7 +111,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
 							item.action()
 							onClose()
 						}}>
-						<span>{item.label}</span>
+						<span className='flex items-center gap-2'>
+							{item.checked !== undefined && <span className='w-3 inline-flex justify-center'>{item.checked ? '✓' : ''}</span>}
+							{item.label}
+						</span>
 						{item.shortcut && <span className='text-text-muted text-xs tracking-wider'>{item.shortcut}</span>}
 					</button>
 				)

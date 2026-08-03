@@ -5,6 +5,7 @@ import { formatLength, vec3Dot, vec3Sub, vec3Scale, vec3Add, vec3Centroid } from
 import { getFaceVertexPositions } from '@/core/GeometryModel'
 import { pushPullFace } from '@/core/Operations'
 import { raycastModel, computeConstrainedSnap } from '@/core/InferenceEngine'
+import type { ParsedMeasurement } from '@/utils/measurement'
 
 interface PushPullState {
   hoveredFaceId: string | null
@@ -41,11 +42,28 @@ export class PushPullTool extends SnapshotBasedTool {
     startAxisDistance: 0,
   }
 
+  /** Last previewed push/pull distance — used to skip empty history entries. */
+  private lastDistance = 0
+
+  /** Params retained after a commit so a typed distance can re-apply it. */
+  private lastCommit: { faceId: string; sign: number; historyIndex: number } | null = null
+
   deactivate(): void {
+    this.lastCommit = null
+    // Switching tools mid-operation cancels (restores the snapshot) rather
+    // than silently committing a half-finished extrusion.
     if (this.state.isActive) {
-      this.commitOperation()
+      this.cancelOperation()
     }
     super.deactivate()
+  }
+
+  protected onEscape(): void {
+    if (this.state.isActive) {
+      this.cancelOperation()
+    } else {
+      super.onEscape()
+    }
   }
 
   onMouseMove(e: MouseEvent): void {
@@ -80,6 +98,7 @@ export class PushPullTool extends SnapshotBasedTool {
       // Apply push/pull from snapshot without clearing selection or history
       const faceId = this.state.activeFaceId!
       this.previewFromSnapshot(m => pushPullFace(m, faceId, distance).model)
+      this.lastDistance = distance
       useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)), true)
 
       // Render — clear first, then layer everything without intermediate clears
@@ -124,7 +143,7 @@ export class PushPullTool extends SnapshotBasedTool {
 
     // Hover detection (only when not active)
     const { width, height } = this.ctx.getCanvasSize()
-    const model = this.scene.model
+    const model = this.getEditModel()
     const ray = this.getRay(pos.x, pos.y, width, height)
     const hit = raycastModel(model, ray, this.ctx.camera, width, height, pos.x, pos.y)
 
@@ -155,14 +174,24 @@ export class PushPullTool extends SnapshotBasedTool {
       return
     }
 
+    const pos = this.getCanvasPos(e)
+
+    // Hover is only set by mousemove — if the user clicks without moving the
+    // mouse first, raycast the face under the cursor directly.
+    if (!this.state.hoveredFaceId) {
+      const { width, height } = this.ctx.getCanvasSize()
+      const ray = this.getRay(pos.x, pos.y, width, height)
+      const hit = raycastModel(this.getEditModel(), ray, this.ctx.camera, width, height, pos.x, pos.y)
+      if (hit && hit.type === 'face') this.state.hoveredFaceId = hit.id
+    }
     if (!this.state.hoveredFaceId) return
 
-    const pos = this.getCanvasPos(e)
     this.activateFace(this.state.hoveredFaceId, pos.x, pos.y)
     // Will determine hold-drag vs click on mouseup
   }
 
   onMouseUp(e: MouseEvent): void {
+    if (e.button !== 0) return
     if (!this.state.isActive || this.state.isClickMode) return
 
     const pos = this.getCanvasPos(e)
@@ -181,7 +210,7 @@ export class PushPullTool extends SnapshotBasedTool {
   }
 
   private activateFace(faceId: string, mouseX: number, mouseY: number): void {
-    const model = this.scene.model
+    const model = this.getEditModel()
     const face = model.faces[faceId]
 
     // Compute the face centroid and normal
@@ -210,16 +239,43 @@ export class PushPullTool extends SnapshotBasedTool {
     const { width, height } = this.ctx.getCanvasSize()
     const ray = this.getRay(mouseX, mouseY, width, height)
     this.state.startAxisDistance = this.projectOntoNormalAxis(ray)
+    this.lastDistance = 0
 
-    this.scene.pushToHistory('Push/Pull')
     useToolStore.getState().setStatusText('Push/Pull: Drag to set distance.')
   }
 
   private commitOperation(): void {
+    // Only record history if the face was actually pushed/pulled
+    if (Math.abs(this.lastDistance) > 1e-6) {
+      this.scene.pushToHistory('Push/Pull')
+      // Retain params so a typed distance can re-apply this commit. The
+      // pre-op model (history[index-1]) still contains the original face id.
+      this.lastCommit = {
+        faceId: this.state.activeFaceId!,
+        sign: Math.sign(this.lastDistance) || 1,
+        historyIndex: this.scene.historyIndex,
+      }
+    } else {
+      this.restoreSnapshot()
+    }
+    this.resetState()
+  }
+
+  /** Abort an in-progress push/pull: restore the pre-operation model. */
+  private cancelOperation(): void {
+    this.restoreSnapshot()
+    this.resetState()
+  }
+
+  /** Reset all operation state, temp visuals, and status/measurement text. */
+  private resetState(): void {
+    this.lastDistance = 0
+
     this.state.isActive = false
     this.state.isClickMode = false
     this.state.activeFaceId = null
     this.state.activeFaceVertexIds = new Set()
+    this.state.hoveredFaceId = null
     this.state.faceOrigin = null
     this.state.faceNormal = null
     this.clearSnapshot()
@@ -228,6 +284,39 @@ export class PushPullTool extends SnapshotBasedTool {
     useToolStore.getState().setStatusText(this.statusText)
     this.ctx.sceneSync.clearTemp()
     this.ctx.inferenceRenderer.clear()
+  }
+
+  applyMeasurement(parsed: ParsedMeasurement): boolean {
+    if (parsed.kind !== 'length') return false
+    const value = parsed.value
+    if (Math.abs(value) < 1e-6) return false
+
+    // Mid-operation: distance along the current drag direction — positive
+    // continues the direction already dragged, negative reverses it.
+    if (this.state.isActive && this.state.activeFaceId && this.modelSnapshot) {
+      const sign = Math.sign(this.lastDistance) || 1
+      const distance = sign * value
+      const faceId = this.state.activeFaceId
+      this.previewFromSnapshot(m => pushPullFace(m, faceId, distance).model)
+      this.lastDistance = distance
+      this.commitOperation()
+      useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
+      return true
+    }
+
+    // Just committed: re-apply the extrusion with the exact typed distance
+    if (this.lastCommit) {
+      const { faceId, sign, historyIndex } = this.lastCommit
+      const distance = sign * value
+      const ok = this.reapplyLastCommit(historyIndex, 'Push/Pull', base =>
+        base.faces[faceId] ? pushPullFace(base, faceId, distance).model : null,
+      )
+      if (!ok) return false
+      useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
+      return true
+    }
+
+    return false
   }
 
   /**

@@ -3,44 +3,34 @@ import type { ToolId } from '@/types'
 
 export interface ToolState {
   activeTool: ToolId
-  previousTool: ToolId
   cursorType: string
   statusText: string
   measurementText: string
   measurementEditable: boolean
-  inferenceText: string
+  /** Live VCB typing buffer. Non-empty = user is typing a measurement. */
+  measurementBuffer: string
+  /** Bumped to trigger a brief "invalid input" flash on the VCB field. */
+  measurementFlash: number
 
   setActiveTool(id: ToolId): void
-  setPreviousTool(id: ToolId): void
   setCursor(cursor: string): void
   setStatusText(text: string): void
   setMeasurement(text: string, editable?: boolean): void
-  setInferenceText(text: string): void
-
-  // Tool-specific temporary state (keyed by tool id)
-  toolData: Record<string, unknown>
-  setToolData(toolId: ToolId, data: unknown): void
-  getToolData<T>(toolId: ToolId): T | undefined
-  clearToolData(toolId: ToolId): void
+  setMeasurementBuffer(text: string): void
+  flashMeasurement(): void
 }
 
 export const useToolStore = create<ToolState>((set, get) => ({
   activeTool: 'select',
-  previousTool: 'select',
   cursorType: 'default',
   statusText: 'Select objects with the Select tool.',
   measurementText: '',
   measurementEditable: false,
-  inferenceText: '',
-  toolData: {},
+  measurementBuffer: '',
+  measurementFlash: 0,
 
   setActiveTool(id) {
-    const state = get()
-    set({ previousTool: state.activeTool, activeTool: id, toolData: {} })
-  },
-
-  setPreviousTool(id) {
-    set({ previousTool: id })
+    set({ activeTool: id, measurementBuffer: '' })
   },
 
   setCursor(cursor) {
@@ -57,22 +47,11 @@ export const useToolStore = create<ToolState>((set, get) => ({
     set({ measurementText: text, measurementEditable: editable })
   },
 
-  setInferenceText(text) {
-    set({ inferenceText: text })
+  setMeasurementBuffer(text) {
+    set({ measurementBuffer: text })
   },
 
-  setToolData(toolId, data) {
-    set(state => ({ toolData: { ...state.toolData, [toolId]: data } }))
-  },
-
-  getToolData<T>(toolId: ToolId): T | undefined {
-    return get().toolData[toolId] as T | undefined
-  },
-
-  clearToolData(toolId) {
-    set(state => {
-      const { [toolId]: _, ...rest } = state.toolData
-      return { toolData: rest }
-    })
+  flashMeasurement() {
+    set(state => ({ measurementFlash: state.measurementFlash + 1 }))
   },
 }))

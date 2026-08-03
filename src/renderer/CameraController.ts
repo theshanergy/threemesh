@@ -5,19 +5,25 @@
  * - Middle drag:       Orbit
  * - Shift+Middle drag: Pan
  * - Scroll:            Zoom (dolly toward cursor)
+ * - Two-finger touch:  Pan (midpoint) + pinch zoom (P4.3, via touchPinchPan)
  * - Double-click:      Zoom to point
  * - Right-click:       Context menu
+ *
+ * P4.3: all bindings are POINTER events (pointerdown/move/up/cancel) — the
+ * old MouseEvent bindings are gone. Synthetic test harnesses must dispatch
+ * PointerEvents ('pointermove' etc.); MouseEvent('mousemove') no longer
+ * reaches the controller.
  */
 
 import * as THREE from 'three'
 
-type MouseButton = 0 | 1 | 2
-
 // Names of scene objects that are decorative helpers and should never
-// contribute to bounding-box calculations (e.g. zoom extents).
+// contribute to bounding-box calculations (e.g. zoom extents). Must match the
+// actual object names set in ViewportRenderer/SceneSync ('temp' holds
+// transient tool previews, which shouldn't skew zoom extents either).
 const SCENE_HELPER_NAMES = new Set([
-	'sky', 'grid', 'axes', 'groundPlane', 'groundColorPlane',
-	'horizonBackground', 'ambient', 'sun', 'fill',
+	'axes', 'groundPlane', 'groundColorPlane',
+	'horizonBackground', 'ambient', 'sun', 'fill', 'sectionPlanes', 'temp',
 ])
 
 export class CameraController {
@@ -33,6 +39,10 @@ export class CameraController {
 	private isPanning = false
 	private lastMouseX = 0
 	private lastMouseY = 0
+	// Pointer that started the current orbit/pan drag. When set, only that
+	// pointer's moves drive the drag — a second touch landing mid-drag must
+	// not jerk the deltas. null accepts any pointer (programmatic starts).
+	private navPointerId: number | null = null
 
 	// Orbit lock — enabled for axis-aligned views (top, front, etc.)
 	isLocked = false
@@ -43,7 +53,32 @@ export class CameraController {
 	minDistance = 0.1
 	maxDistance = 5000
 
+	/**
+	 * Called whenever the USER moves the camera (orbit/pan/zoom/named view) —
+	 * not during programmatic tweens. Used to clear the active-scene highlight.
+	 */
+	onUserCameraMove: (() => void) | null = null
+
+	// Scene-transition tween state. Preallocated vectors keep update() (called
+	// every frame by the render loop) allocation-free.
+	private _tweenActive = false
+	private _tweenStart = 0
+	private _tweenDuration = 0
+	private readonly _tweenFromPos = new THREE.Vector3()
+	private readonly _tweenToPos = new THREE.Vector3()
+	private readonly _tweenFromTarget = new THREE.Vector3()
+	private readonly _tweenToTarget = new THREE.Vector3()
+	private readonly _tweenFromUp = new THREE.Vector3()
+	private readonly _tweenToUp = new THREE.Vector3()
+
 	private _boundHandlers: Map<string, EventListener> = new Map()
+
+	// P4.4c NaN watchdog — snapshot taken before each camera mutation so a
+	// non-finite result can be rolled back instead of poisoning the camera.
+	private readonly _guardPos = new THREE.Vector3()
+	private readonly _guardTarget = new THREE.Vector3()
+	private readonly _guardUp = new THREE.Vector3()
+	private static _nanWarned = false
 
 	constructor(camera: THREE.PerspectiveCamera, canvas: HTMLCanvasElement, scene: THREE.Scene) {
 		this.camera = camera
@@ -53,28 +88,24 @@ export class CameraController {
 	}
 
 	private bindEvents(): void {
-		const onMouseDown = (e: MouseEvent) => this.onMouseDown(e)
-		const onMouseMove = (e: MouseEvent) => this.onMouseMove(e)
-		const onMouseUp = (e: MouseEvent) => this.onMouseUp(e)
+		// Navigation STARTS are handled by ToolManager (startOrbit/startPan) —
+		// only move/up/cancel and wheel are bound here.
+		const onPointerMove = (e: PointerEvent) => this.onPointerMove(e)
+		const onPointerUp = (e: PointerEvent) => this.onPointerUp(e)
 		const onWheel = (e: WheelEvent) => this.onWheel(e)
-		this.canvas.addEventListener('mousedown', onMouseDown)
-		window.addEventListener('mousemove', onMouseMove)
-		window.addEventListener('mouseup', onMouseUp)
+		window.addEventListener('pointermove', onPointerMove)
+		window.addEventListener('pointerup', onPointerUp)
+		window.addEventListener('pointercancel', onPointerUp)
 		this.canvas.addEventListener('wheel', onWheel, { passive: false })
 
-		this._boundHandlers.set('mousedown', onMouseDown as EventListener)
-		this._boundHandlers.set('mousemove', onMouseMove as EventListener)
-		this._boundHandlers.set('mouseup', onMouseUp as EventListener)
+		this._boundHandlers.set('pointermove', onPointerMove as EventListener)
+		this._boundHandlers.set('pointerup', onPointerUp as EventListener)
 		this._boundHandlers.set('wheel', onWheel as EventListener)
 	}
 
-	onMouseDown(_e: MouseEvent): void {
-		// Navigation is handled by ToolManager — this is now a no-op.
-		// Use startOrbit() / startPan() for programmatic control.
-	}
-
-	onMouseMove(e: MouseEvent): void {
+	onPointerMove(e: PointerEvent): void {
 		if (!this.isOrbiting && !this.isPanning) return
+		if (this.navPointerId !== null && e.pointerId !== this.navPointerId) return
 
 		const dx = e.clientX - this.lastMouseX
 		const dy = e.clientY - this.lastMouseY
@@ -88,17 +119,30 @@ export class CameraController {
 		}
 	}
 
-	onMouseUp(_e: MouseEvent): void {
+	onPointerUp(e: PointerEvent): void {
+		if (this.navPointerId !== null && e.pointerId !== this.navPointerId) return
+		this.navPointerId = null
 		this.isOrbiting = false
 		this.isPanning = false
 	}
 
 	onWheel(e: WheelEvent): void {
 		e.preventDefault()
+		this.zoomToward(e.clientX, e.clientY, e.deltaY > 0 ? 1 + this.zoomSpeed : 1 - this.zoomSpeed)
+	}
 
+	/**
+	 * Dolly the camera toward the point under (clientX, clientY) in client
+	 * coordinates. factor multiplies the camera-to-point distance: < 1 zooms
+	 * in, > 1 zooms out. Shared by wheel zoom and pinch zoom (P4.3).
+	 */
+	zoomToward(clientX: number, clientY: number, factor: number): void {
 		const rect = this.canvas.getBoundingClientRect()
-		const mx = e.clientX - rect.left
-		const my = e.clientY - rect.top
+		if (!(rect.width > 0) || !(rect.height > 0) || !Number.isFinite(factor)) return
+		this.notifyUserMove()
+		this.beginGuard()
+		const mx = clientX - rect.left
+		const my = clientY - rect.top
 
 		// Ray from camera through mouse position
 		const ndcX = (mx / rect.width) * 2 - 1
@@ -116,9 +160,8 @@ export class CameraController {
 
 		const direction = zoomTarget.clone().sub(this.camera.position)
 		const distance = direction.length()
-		const zoomAmount = e.deltaY > 0 ? 1 + this.zoomSpeed : 1 - this.zoomSpeed
 
-		const newDistance = Math.max(this.minDistance, Math.min(this.maxDistance, distance * zoomAmount))
+		const newDistance = Math.max(this.minDistance, Math.min(this.maxDistance, distance * factor))
 		const dirNorm = direction.normalize()
 
 		this.camera.position.copy(zoomTarget.clone().sub(dirNorm.clone().multiplyScalar(newDistance)))
@@ -129,26 +172,54 @@ export class CameraController {
 		const cameraDir = new THREE.Vector3()
 		this.camera.getWorldDirection(cameraDir)
 		this.target.copy(this.camera.position).addScaledVector(cameraDir, prevTargetDistance)
+		this.endGuard('zoomToward')
 	}
 
-	startOrbit(x: number, y: number): void {
+	startOrbit(x: number, y: number, pointerId: number | null = null): void {
 		if (this.isLocked) return
 		this.isOrbiting = true
 		this.isPanning = false
 		this.lastMouseX = x
 		this.lastMouseY = y
+		this.navPointerId = pointerId
 	}
 
-	startPan(x: number, y: number): void {
+	startPan(x: number, y: number, pointerId: number | null = null): void {
 		this.isPanning = true
 		this.isOrbiting = false
 		this.lastMouseX = x
 		this.lastMouseY = y
+		this.navPointerId = pointerId
 	}
 
 	stopNavigation(): void {
 		this.isOrbiting = false
 		this.isPanning = false
+		this.navPointerId = null
+	}
+
+	/**
+	 * P4.3 two-finger touch gesture: translation of the finger MIDPOINT pans,
+	 * pinch DISTANCE ratio dollies toward the midpoint (the wheel-zoom-toward-
+	 * cursor math via zoomToward). Both apply simultaneously — no pan/zoom
+	 * mode classifier.
+	 *
+	 * ANNOTATED DECISION (deviation from SketchUp Web, which maps two-finger
+	 * drag to ORBIT): two fingers here always pan+zoom; orbiting on touch is
+	 * done with one finger via the Orbit tool. To switch to SketchUp Web's
+	 * mapping, replace the pan() call below with orbit(dx, dy) and drop the
+	 * midpoint pan. Twist-to-rotate is skipped entirely.
+	 */
+	touchPinchPan(prevMidX: number, prevMidY: number, prevDist: number, midX: number, midY: number, dist: number): void {
+		const dx = midX - prevMidX
+		const dy = midY - prevMidY
+		if (dx !== 0 || dy !== 0) this.pan(dx, dy)
+		// Ignore degenerate finger distances (overlapping touches) and
+		// sub-pixel noise so the camera never gets a wild dolly factor.
+		if (prevDist > 4 && dist > 4) {
+			const factor = prevDist / dist
+			if (Math.abs(factor - 1) > 1e-4) this.zoomToward(midX, midY, factor)
+		}
 	}
 
 	lockOrbit(): void {
@@ -162,6 +233,8 @@ export class CameraController {
 
 	orbit(dx: number, dy: number): void {
 		if (this.isLocked) return
+		this.notifyUserMove()
+		this.beginGuard()
 		const spherical = new THREE.Spherical()
 		const offset = this.camera.position.clone().sub(this.target)
 		spherical.setFromVector3(offset)
@@ -174,13 +247,20 @@ export class CameraController {
 		offset.setFromSpherical(spherical)
 		this.camera.position.copy(this.target).add(offset)
 		this.camera.lookAt(this.target)
+		this.endGuard('orbit')
 	}
 
 	pan(dx: number, dy: number): void {
+		// P4.4c: a hidden/not-yet-laid-out canvas reports clientHeight 0 — the
+		// division below would NaN-poison the camera position and target.
+		const height = this.canvas.clientHeight
+		if (!Number.isFinite(height) || height <= 0) return
+		this.notifyUserMove()
+		this.beginGuard()
 		// Scale so 1px mouse movement = 1px world movement at the target distance.
 		const distance = this.camera.position.distanceTo(this.target)
 		const fovRad = THREE.MathUtils.degToRad(this.camera.fov)
-		const worldPerPixel = (2 * distance * Math.tan(fovRad / 2)) / this.canvas.clientHeight
+		const worldPerPixel = (2 * distance * Math.tan(fovRad / 2)) / height
 
 		const forward = new THREE.Vector3()
 		this.camera.getWorldDirection(forward)
@@ -190,26 +270,13 @@ export class CameraController {
 		const panOffset = right.multiplyScalar(-dx * worldPerPixel).add(up.multiplyScalar(dy * worldPerPixel))
 		this.camera.position.add(panOffset)
 		this.target.add(panOffset)
-	}
-
-	zoom(factor: number): void {
-		const direction = this.target.clone().sub(this.camera.position)
-		const distance = direction.length()
-		const newDistance = Math.max(this.minDistance, Math.min(this.maxDistance, distance * factor))
-		this.camera.position.copy(this.target.clone().sub(direction.normalize().multiplyScalar(newDistance)))
-	}
-
-	lookAt(point: THREE.Vector3): void {
-		const distance = this.camera.position.distanceTo(point)
-		const direction = this.camera.position.clone().sub(point).normalize()
-		this.target.copy(point)
-		this.camera.position.copy(point.clone().add(direction.multiplyScalar(distance)))
-		this.camera.lookAt(this.target)
+		this.endGuard('pan')
 	}
 
 	// ── Standard Views ──────────────────────────────────────────────────────────
 
 	setView(name: 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right' | 'isometric', distance = 20): void {
+		this.notifyUserMove()
 		const t = this.target
 		switch (name) {
 			case 'top':      this.camera.position.set(t.x,            t.y + distance, t.z           ); break
@@ -229,6 +296,7 @@ export class CameraController {
 	}
 
 	zoomExtents(bbox: { min: THREE.Vector3; max: THREE.Vector3 } | null): void {
+		this.notifyUserMove()
 		const resolved = bbox ?? this.computeSceneBounds()
 		if (!resolved) { this.setView('isometric', 20); return }
 
@@ -271,14 +339,114 @@ export class CameraController {
 		return box.isEmpty() ? null : { min: box.min, max: box.max }
 	}
 
+	// ── Scene transition tween ──────────────────────────────────────────────────
+
+	/**
+	 * Smoothly fly the camera to a new position/target/up. Driven by update()
+	 * from the render loop. Calling again mid-tween retargets smoothly (the
+	 * current interpolated state becomes the new start).
+	 */
+	tweenTo(
+		position: [number, number, number],
+		target: [number, number, number],
+		up: [number, number, number],
+		duration = 800,
+	): void {
+		this._tweenFromPos.copy(this.camera.position)
+		this._tweenFromTarget.copy(this.target)
+		this._tweenFromUp.copy(this.camera.up)
+		this._tweenToPos.set(position[0], position[1], position[2])
+		this._tweenToTarget.set(target[0], target[1], target[2])
+		this._tweenToUp.set(up[0], up[1], up[2]).normalize()
+		if (this._tweenToUp.lengthSq() < 1e-8) this._tweenToUp.set(0, 1, 0)
+		this._tweenStart = performance.now()
+		this._tweenDuration = Math.max(1, duration)
+		this._tweenActive = true
+	}
+
+	get isTweening(): boolean {
+		return this._tweenActive
+	}
+
+	cancelTween(): void {
+		this._tweenActive = false
+	}
+
+	/**
+	 * Camera tools that drive the camera directly (Walk / Look Around /
+	 * Position Camera / Zoom Window) report their moves here so an in-flight
+	 * tween is cancelled and the active-scene highlight clears, exactly like
+	 * a manual orbit/pan/zoom.
+	 */
+	notifyExternalMove(): void {
+		this.notifyUserMove()
+	}
+
+	/** Any manual camera move cancels an in-flight tween and notifies listeners. */
+	private notifyUserMove(): void {
+		this._tweenActive = false
+		this.onUserCameraMove?.()
+	}
+
+	// ── P4.4c NaN watchdog ──────────────────────────────────────────────────────
+
+	/** Snapshot the camera state before a mutation so it can be rolled back. */
+	private beginGuard(): void {
+		this._guardPos.copy(this.camera.position)
+		this._guardTarget.copy(this.target)
+		this._guardUp.copy(this.camera.up)
+	}
+
+	/**
+	 * Belt-and-braces: if a camera mutation produced a non-finite position,
+	 * target or up vector (degenerate layout, bad input, math blow-up), roll it
+	 * back instead of poisoning the camera. Returns true when the state is OK.
+	 */
+	private endGuard(label: string): boolean {
+		const p = this.camera.position
+		const t = this.target
+		const u = this.camera.up
+		// NaN/Infinity propagate through the sum — one finite check covers all 9.
+		if (Number.isFinite(p.x + p.y + p.z + t.x + t.y + t.z + u.x + u.y + u.z)) return true
+		if (!CameraController._nanWarned) {
+			CameraController._nanWarned = true
+			console.warn(`CameraController: non-finite camera state from ${label} — update aborted.`)
+		}
+		p.copy(this._guardPos)
+		t.copy(this._guardTarget)
+		u.copy(this._guardUp)
+		this.camera.lookAt(this.target)
+		return false
+	}
+
 	update(): void {
-		// Called every frame — nothing needed for now (damping could be added here)
+		// Called every frame by the render loop — advances the scene tween.
+		if (!this._tweenActive) return
+		this.beginGuard()
+		const t = Math.min(1, (performance.now() - this._tweenStart) / this._tweenDuration)
+		const e = t * t * (3 - 2 * t) // smoothstep ease in-out
+		this.camera.position.lerpVectors(this._tweenFromPos, this._tweenToPos, e)
+		this.target.lerpVectors(this._tweenFromTarget, this._tweenToTarget, e)
+		this.camera.up.lerpVectors(this._tweenFromUp, this._tweenToUp, e).normalize()
+		this.camera.lookAt(this.target)
+		if (!this.endGuard('tween')) {
+			// A non-finite tween endpoint can never recover — abort the tween.
+			this._tweenActive = false
+			return
+		}
+		if (t >= 1) {
+			this._tweenActive = false
+			this.camera.position.copy(this._tweenToPos)
+			this.target.copy(this._tweenToTarget)
+			this.camera.up.copy(this._tweenToUp)
+			this.camera.lookAt(this.target)
+		}
 	}
 
 	dispose(): void {
-		this.canvas.removeEventListener('mousedown', this._boundHandlers.get('mousedown')!)
-		window.removeEventListener('mousemove', this._boundHandlers.get('mousemove')!)
-		window.removeEventListener('mouseup', this._boundHandlers.get('mouseup')!)
+		window.removeEventListener('pointermove', this._boundHandlers.get('pointermove')!)
+		window.removeEventListener('pointerup', this._boundHandlers.get('pointerup')!)
+		window.removeEventListener('pointercancel', this._boundHandlers.get('pointerup')!)
 		this.canvas.removeEventListener('wheel', this._boundHandlers.get('wheel')!)
 		this._boundHandlers.clear()
 	}

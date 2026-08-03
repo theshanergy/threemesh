@@ -3,17 +3,22 @@
  * Called after any edge addition to check if new faces should be created.
  */
 
-import type { SceneModel, Vec3 } from '@/types'
+import type { SceneModel } from '@/types'
 import {
   addEdge,
   addFace,
   findEdge,
-  getEdgesForVertex,
   getFacesForVertexPair,
   getVertexPos,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
-import { arePointsCoplanar, polygonArea, polygonNormal } from '@/utils/math3d'
+import { arePointsCoplanar, polygonArea } from '@/utils/math3d'
+import { canonicalCycleKey, findFaceIdByCycle, getVertexEdgesIndex } from './SpatialIndex'
+
+// Re-export: canonicalCycleKey historically lived here (CommitGeometry and
+// others import it from FaceDetection); the implementation moved to
+// SpatialIndex so GeometryModel's addFace can use it without an import cycle.
+export { canonicalCycleKey }
 
 // ─── Main Entry Point ─────────────────────────────────────────────────────────
 
@@ -34,11 +39,14 @@ export function detectFacesAfterEdge(
   // Sort smallest cycles first (prefer smaller faces)
   cycles.sort((a, b) => cycleArea(model, a) - cycleArea(model, b))
 
+  // P4.2: isCycleEnclosed's findEdge is now O(1) (pair map) and
+  // cycleAlreadyHasFace goes through the identity-cached face cycle-key map
+  // instead of scanning every face per cycle.
   for (const cycle of cycles) {
     const points = cycle.map(id => getVertexPos(updatedModel, id))
     if (!arePointsCoplanar(points)) continue
     if (!isCycleEnclosed(updatedModel, cycle)) continue
-    if (cycleAlreadyHasFace(updatedModel, cycle)) continue
+    if (findFaceIdByCycle(updatedModel.faces, cycle) !== null) continue
 
     const [newModel] = addFace(updatedModel, cycle)
     updatedModel = newModel
@@ -47,11 +55,45 @@ export function detectFacesAfterEdge(
   return updatedModel
 }
 
+/**
+ * Check if a cycle is actually enclosed (all edges exist in the model).
+ */
+function isCycleEnclosed(model: SceneModel, cycle: string[]): boolean {
+  for (let i = 0; i < cycle.length; i++) {
+    const a = cycle[i]
+    const b = cycle[(i + 1) % cycle.length]
+    if (!findEdge(model, a, b)) return false
+  }
+  return true
+}
+
 // ─── Cycle Finding ────────────────────────────────────────────────────────────
+
+/**
+ * Global DFS node-expansion budget per detection call (P4.2). Pathological
+ * meshes (dense grids with huge cycle spaces) degrade gracefully — the search
+ * stops and returns whatever complete cycles it found so far instead of
+ * hanging; typical models never come close to the budget.
+ */
+const CYCLE_SEARCH_BUDGET = 20000
+
+/**
+ * Cap on raw cycles collected per search (P4.2). On pathological dense
+ * meshes the (pre-existing) exhaustive enumeration would return thousands of
+ * coplanar covering cycles and detectFacesAfterEdge would stack a face for
+ * each; breadth-first order means the SMALLEST cycles are collected first,
+ * so the cap keeps the useful faces and drops the degenerate tail. Normal
+ * models produce a handful of cycles and never hit it.
+ */
+const MAX_CYCLES_PER_SEARCH = 64
 
 /**
  * Find all simple cycles in the edge graph that contain the edge (v1, v2).
  * Uses DFS. Returns cycles as ordered vertex ID arrays.
+ *
+ * P4.2: the vertex→neighbors adjacency map is built ONCE per call (the old
+ * getEdgesForVertex was an O(E) scan per DFS node), and expansion is capped
+ * by CYCLE_SEARCH_BUDGET.
  */
 function findCyclesContainingEdge(
   model: SceneModel,
@@ -61,17 +103,46 @@ function findCyclesContainingEdge(
 ): string[][] {
   const cycles: string[][] = []
 
-  // DFS: find paths from v2 back to v1 that don't re-traverse the (v1,v2) edge.
-  // The cycle vertex list will be [v1, v2, ...intermediates], so a found cycle
-  // of length N means N vertices total (v1 included).
-  function dfs(path: string[], visited: Set<string>): void {
-    // path already includes v1 at index 0 and v2 at index 1
-    if (path.length >= maxCycleLen) return
+  // Adjacency from the identity-cached vertex→edge-ids index (edge-dict
+  // insertion order, so per-vertex neighbor order matches the legacy
+  // getEdgesForVertex filter order exactly). Stale edge ids from a shared
+  // branched index resolve to missing records and are skipped.
+  const adjacency = getVertexEdgesIndex(model.edges)
+  const neighborsOf = (vertexId: string): string[] => {
+    const edgeIds = adjacency.get(vertexId)
+    if (!edgeIds) return []
+    const out: string[] = []
+    for (const eid of edgeIds) {
+      const e = model.edges[eid]
+      if (!e || (e.v1 !== vertexId && e.v2 !== vertexId)) continue // stale
+      out.push(e.v1 === vertexId ? e.v2 : e.v1)
+    }
+    return out
+  }
 
+  let budget = CYCLE_SEARCH_BUDGET
+
+  // Breadth-first simple-path enumeration from v2 back to v1 (not
+  // re-traversing the (v1,v2) edge). Enumerates the same simple-path set the
+  // old recursive DFS did when the budget is not exhausted — the found-cycle
+  // SET is identical (order differs, but callers dedupe by canonical key and
+  // sort by area, so results are unchanged). Breadth-first matters when the
+  // budget IS hit on dense meshes: the shortest cycles (the ones that become
+  // faces) are found before the budget burns on deep wandering paths, so
+  // degradation keeps small faces working instead of finding nothing.
+  // Each queue entry is a simple path [v1, v2, ...]; a found cycle of length
+  // N means N vertices total (v1 included).
+  const queue: string[][] = [[v1, v2]]
+  let head = 0
+  while (head < queue.length) {
+    if (--budget <= 0 || cycles.length >= MAX_CYCLES_PER_SEARCH) break
+    const path = queue[head++]
+    if (path.length >= maxCycleLen) continue
     const current = path[path.length - 1]
-    const neighbors = getConnectedVerticesExcept(model, current)
+    // Path-local visited set (simple paths only).
+    const visited = new Set(path)
 
-    for (const neighbor of neighbors) {
+    for (const neighbor of neighborsOf(current)) {
       // Skip back along the new edge (v2→v1 direct return)
       if (neighbor === v1 && current === v2) continue
 
@@ -81,31 +152,15 @@ function findCyclesContainingEdge(
         continue
       }
 
-      if (neighbor === v1) continue  // too short to form a face
+      if (neighbor === v1) continue // too short to form a face
       if (visited.has(neighbor)) continue
 
-      visited.add(neighbor)
-      path.push(neighbor)
-      dfs(path, visited)
-      path.pop()
-      visited.delete(neighbor)
+      queue.push([...path, neighbor])
     }
   }
 
-  // Start DFS with v1 already in path so cycles include v1
-  const visited = new Set<string>([v1, v2])
-  dfs([v1, v2], visited)
-
   // Deduplicate cycles (same cycle in different rotation/reflection)
   return deduplicateCycles(cycles)
-}
-
-function getConnectedVerticesExcept(
-  model: SceneModel,
-  vertexId: string,
-): string[] {
-  const edges = getEdgesForVertex(model, vertexId)
-  return edges.map(e => (e.v1 === vertexId ? e.v2 : e.v1))
 }
 
 function deduplicateCycles(cycles: string[][]): string[][] {
@@ -123,45 +178,12 @@ function deduplicateCycles(cycles: string[][]): string[][] {
   return result
 }
 
-function canonicalCycleKey(cycle: string[]): string {
-  // Find all rotations and reflections, take lexicographically smallest
-  const variants: string[] = []
-  for (let i = 0; i < cycle.length; i++) {
-    const rotated = [...cycle.slice(i), ...cycle.slice(0, i)]
-    variants.push(rotated.join(','))
-    variants.push([...rotated].reverse().join(','))
-  }
-  return variants.sort()[0]
-}
 
 // ─── Face Validation ─────────────────────────────────────────────────────────
 
 function cycleArea(model: SceneModel, cycle: string[]): number {
   const points = cycle.map(id => getVertexPos(model, id))
   return polygonArea(points)
-}
-
-/**
- * Check if a cycle is actually enclosed (all edges exist in the model).
- */
-function isCycleEnclosed(model: SceneModel, cycle: string[]): boolean {
-  for (let i = 0; i < cycle.length; i++) {
-    const a = cycle[i]
-    const b = cycle[(i + 1) % cycle.length]
-    if (!findEdge(model, a, b)) return false
-  }
-  return true
-}
-
-/**
- * Check if any existing face exactly matches this cycle.
- */
-function cycleAlreadyHasFace(model: SceneModel, cycle: string[]): boolean {
-  const key = canonicalCycleKey(cycle)
-  return Object.values(model.faces).some(face => {
-    const faceKey = canonicalCycleKey(face.vertices)
-    return faceKey === key
-  })
 }
 
 // ─── Face Subdivision ────────────────────────────────────────────────────────
@@ -248,32 +270,31 @@ export function detectFaceSubdivision(
   let m = splitAllEdgesAtVertex(model, v1)
   m = splitAllEdgesAtVertex(m, v2)
 
-  // Now scan faces for subdivision candidates.  Because splitting mutates
-  // face IDs, we snapshot the current set of ids before iterating.
-  let changed = true
-  while (changed) {
-    changed = false
-    const candidateIds = Object.keys(m.faces)
-    for (const faceId of candidateIds) {
-      const face = m.faces[faceId]
-      if (!face) continue
+  // Now scan faces for subdivision candidates. P4.2: a SINGLE pass over the
+  // snapshot of face ids suffices — the old restart-after-each-split loop was
+  // O(F²) for nothing. Both halves produced by splitFaceWithEdge(face, v1, v2)
+  // contain v1 and v2 ADJACENT (joined by the new chord edge), so a freshly
+  // created face can never be a subdivision candidate for the same (v1, v2)
+  // pair; and splitting one face never removes any other, so every surviving
+  // pre-existing candidate is still visited exactly once.
+  const candidateIds = Object.keys(m.faces)
+  for (const faceId of candidateIds) {
+    const face = m.faces[faceId]
+    if (!face) continue
 
-      const hasV1 = face.vertices.includes(v1)
-      const hasV2 = face.vertices.includes(v2)
-      if (!hasV1 || !hasV2) continue
+    const hasV1 = face.vertices.includes(v1)
+    const hasV2 = face.vertices.includes(v2)
+    if (!hasV1 || !hasV2) continue
 
-      // Check they're not adjacent (that would just be a face edge)
-      const idx1 = face.vertices.indexOf(v1)
-      const idx2 = face.vertices.indexOf(v2)
-      const n = face.vertices.length
-      const fwd = (idx2 - idx1 + n) % n
-      const bwd = (idx1 - idx2 + n) % n
-      if (fwd <= 1 || bwd <= 1) continue
+    // Check they're not adjacent (that would just be a face edge)
+    const idx1 = face.vertices.indexOf(v1)
+    const idx2 = face.vertices.indexOf(v2)
+    const n = face.vertices.length
+    const fwd = (idx2 - idx1 + n) % n
+    const bwd = (idx1 - idx2 + n) % n
+    if (fwd <= 1 || bwd <= 1) continue
 
-      m = splitFaceWithEdge(m, face.id, v1, v2)
-      changed = true
-      break   // face set mutated — restart scan
-    }
+    m = splitFaceWithEdge(m, face.id, v1, v2)
   }
 
   return m

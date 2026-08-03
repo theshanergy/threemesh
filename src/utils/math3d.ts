@@ -1,5 +1,6 @@
 import * as THREE from 'three'
-import type { Vec3 } from '@/types'
+import type { ModelUnits, Vec3 } from '@/types'
+import { getCurrentUnits, UNIT_TO_INCHES } from '@/utils/units'
 
 // ─── Basic Vector Operations ─────────────────────────────────────────────────
 
@@ -128,6 +129,15 @@ export function rayPlaneIntersect(ray: Ray, plane: Plane): Vec3 | null {
   return vec3Add(ray.origin, vec3Scale(ray.direction, t))
 }
 
+/**
+ * How far an orthographic pick-ray origin is pushed back behind the camera's
+ * near plane. Ortho rays are conceptually infinite lines; pushing the origin
+ * back keeps every `t >= 0` intersection test working even when the
+ * unprojected near-plane point sits past the target plane (e.g. below the
+ * ground in a zoomed-in top view).
+ */
+const ORTHO_RAY_PUSHBACK = 100000
+
 export function rayFromCamera(
   ndcX: number,
   ndcY: number,
@@ -135,14 +145,21 @@ export function rayFromCamera(
 ): Ray {
   const origin = new THREE.Vector3()
   const direction = new THREE.Vector3()
-  const vec = new THREE.Vector3(ndcX, ndcY, 0.5)
-  vec.unproject(camera)
   if (camera instanceof THREE.PerspectiveCamera) {
+    const vec = new THREE.Vector3(ndcX, ndcY, 0.5)
+    vec.unproject(camera)
     origin.setFromMatrixPosition(camera.matrixWorld)
     direction.subVectors(vec, origin).normalize()
   } else {
-    origin.copy(vec)
+    // Orthographic: unproject on the NEAR plane (ndcZ = -1) so the origin is
+    // on the camera side of the scene, then push it back along the view
+    // direction by a large margin. Unprojecting mid-frustum (the old ndcZ=0.5)
+    // put the origin past the ground plane in top views, so every t>=0 plane
+    // test failed and ground picking returned nothing.
+    const vec = new THREE.Vector3(ndcX, ndcY, -1)
+    vec.unproject(camera)
     direction.set(0, 0, -1).transformDirection(camera.matrixWorld)
+    origin.copy(vec).addScaledVector(direction, -ORTHO_RAY_PUSHBACK)
   }
   return { origin: fromThree(origin), direction: fromThree(direction) }
 }
@@ -155,16 +172,18 @@ export function screenToNDC(x: number, y: number, width: number, height: number)
 
 export function polygonArea(points: Vec3[]): number {
   if (points.length < 3) return 0
-  let area = 0
+  // Newell's method: accumulate the cross-product (vector area), then take
+  // half its magnitude. Correct for planar polygons in any orientation.
+  let ax = 0, ay = 0, az = 0
   const n = points.length
   for (let i = 0; i < n; i++) {
     const a = points[i]
     const b = points[(i + 1) % n]
-    area += a[0] * b[1] - b[0] * a[1]
-    area += a[1] * b[2] - b[1] * a[2]
-    area += a[2] * b[0] - b[2] * a[0]
+    ax += a[1] * b[2] - b[1] * a[2]
+    ay += a[2] * b[0] - b[2] * a[0]
+    az += a[0] * b[1] - b[0] * a[1]
   }
-  return Math.abs(area) / 2
+  return Math.sqrt(ax * ax + ay * ay + az * az) / 2
 }
 
 export function polygonCentroid(points: Vec3[]): Vec3 {
@@ -256,24 +275,87 @@ export function distancePointToSegment(point: Vec3, segA: Vec3, segB: Vec3): num
   return vec3Distance(point, closestPointOnSegment(point, segA, segB))
 }
 
+/**
+ * Closest point on segment [segA, segB] to a ray (origin + t·direction, t ≥ 0).
+ * Correct for elevated segments regardless of any ground-plane intersection.
+ */
+export function closestPointOnSegmentToRay(ray: Ray, segA: Vec3, segB: Vec3): Vec3 {
+  const d1 = ray.direction
+  const d2 = vec3Sub(segB, segA)
+  const r = vec3Sub(ray.origin, segA)
+
+  const e = vec3Dot(d2, d2)
+  if (e < 1e-10) return segA // degenerate segment
+
+  const a = vec3Dot(d1, d1)
+  const b = vec3Dot(d1, d2)
+  const c = vec3Dot(d1, r)
+  const f = vec3Dot(d2, r)
+  const denom = a * e - b * b
+
+  // Parameter along the ray for the closest approach of the two lines,
+  // clamped so the point stays on the ray (t ≥ 0).
+  let t = denom > 1e-10 ? (b * f - c * e) / denom : 0
+  if (t < 0) t = 0
+
+  // Corresponding parameter along the segment, clamped to [0, 1].
+  const s = Math.max(0, Math.min(1, (f + t * b) / e))
+  return vec3Add(segA, vec3Scale(d2, s))
+}
+
 export function midpoint(a: Vec3, b: Vec3): Vec3 {
   return vec3Lerp(a, b, 0.5)
 }
 
-export function formatLength(value: number, unit = 'in'): string {
-  if (unit === 'in') {
-    if (Math.abs(value) < 0.001) return `0"`
+/** Fixed-precision number with trailing zeros (and a dangling dot) trimmed. */
+function trimFixed(value: number, precision: number): string {
+  const s = value.toFixed(precision)
+  return s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s
+}
+
+/**
+ * Format a world length (inches) in the given units — default: the active
+ * model's units from the registry (P3.7), so every existing call site
+ * follows the Model Info setting automatically.
+ */
+export function formatLength(value: number, units: ModelUnits = getCurrentUnits()): string {
+  const { lengthUnit, precision } = units
+  if (lengthUnit === 'ftin') {
+    // SketchUp-style composite feet & inches.
+    if (Math.abs(value) < 0.5 * Math.pow(10, -precision)) return `0"`
     const feet = Math.floor(Math.abs(value) / 12)
     const inches = Math.abs(value) % 12
     const sign = value < 0 ? '-' : ''
+    const inchStr = trimFixed(inches, precision)
     if (feet > 0) {
-      return inches === 0 ? `${sign}${feet}'` : `${sign}${feet}' ${inches.toFixed(3)}"`
+      // Rounding may carry inches up to 12 (e.g. 11.999" @ p=2 → "12") —
+      // fold the carry into feet.
+      if (parseFloat(inchStr) >= 12) return `${sign}${feet + 1}'`
+      return parseFloat(inchStr) === 0 ? `${sign}${feet}'` : `${sign}${feet}' ${inchStr}"`
     }
-    return `${sign}${inches.toFixed(3)}"`
+    if (parseFloat(inchStr) >= 12) return `${sign}1'`
+    return `${sign}${inchStr}"`
   }
-  if (unit === 'mm') return `${(value * 25.4).toFixed(1)}mm`
-  if (unit === 'm') return `${(value * 0.0254).toFixed(3)}m`
-  return `${value.toFixed(3)}${unit}`
+  const converted = value / UNIT_TO_INCHES[lengthUnit]
+  const suffix = lengthUnit === 'in' ? '"' : lengthUnit === 'ft' ? "'" : lengthUnit
+  return `${trimFixed(converted, precision)}${suffix}`
+}
+
+/**
+ * Format a world area (square inches) in the given units — default: the
+ * active model's units from the registry (P3.7). Imperial promotes to ft²
+ * at ≥ 1 ft²; metric formats in the display unit squared.
+ */
+export function formatArea(value: number, units: ModelUnits = getCurrentUnits()): string {
+  const { system, lengthUnit, precision } = units
+  if (system === 'imperial') {
+    if (Math.abs(value) < 0.001) return `0 in²`
+    const sqFeet = value / 144
+    if (lengthUnit === 'ft' || Math.abs(sqFeet) >= 1) return `${trimFixed(sqFeet, precision)} ft²`
+    return `${trimFixed(value, precision)} in²`
+  }
+  const factor = UNIT_TO_INCHES[lengthUnit as Exclude<typeof lengthUnit, 'ftin'>]
+  return `${trimFixed(value / (factor * factor), precision)} ${lengthUnit}²`
 }
 
 export function formatAngle(radians: number): string {
@@ -347,6 +429,44 @@ export const AXIS_NEG_Z: Vec3 = [0, 0, -1]
 export const COLOR_AXIS_X = 0xff2200
 export const COLOR_AXIS_Y = 0x00aa00
 export const COLOR_AXIS_Z = 0x0055ff
+
+/**
+ * Build SketchUp-style in-plane axes for a plane with the given normal.
+ * - Non-vertical plane: xAxis = world X projected into the plane
+ *   (falls back to world Z × normal when degenerate).
+ * - Vertical plane: xAxis = horizontal direction in the plane (normal × worldUp).
+ * In both cases yAxis = normal × xAxis, so xAxis × yAxis = normal — a CCW
+ * loop in (xAxis, yAxis) coordinates yields a face normal matching the plane.
+ */
+export function buildPlaneAxes(normal: Vec3): { xAxis: Vec3; yAxis: Vec3 } {
+  const n = vec3Normalize(normal)
+  let xAxis: Vec3
+  if (Math.abs(n[1]) < 1e-6) {
+    // Vertical plane
+    xAxis = vec3Normalize(vec3Cross(n, AXIS_Y))
+  } else {
+    const projected = vec3Sub(AXIS_X, vec3Scale(n, vec3Dot(AXIS_X, n)))
+    xAxis = vec3Length(projected) > 1e-6 ? vec3Normalize(projected) : vec3Normalize(vec3Cross(AXIS_Z, n))
+  }
+  const yAxis = vec3Cross(n, xAxis)
+  return { xAxis, yAxis }
+}
+
+/**
+ * SketchUp-like default texture mapping: planar-project face vertices into
+ * the face's plane basis (buildPlaneAxes) and divide by the texture scale
+ * (world units per repeat). Returns a flat [u0,v0,u1,v1,...] array.
+ */
+export function planarFaceUVs(positions: Vec3[], normal: Vec3, scaleU: number, scaleV: number): Float32Array {
+  const { xAxis, yAxis } = buildPlaneAxes(normal)
+  const uvs = new Float32Array(positions.length * 2)
+  for (let i = 0; i < positions.length; i++) {
+    const [x, y, z] = positions[i]
+    uvs[i * 2] = (x * xAxis[0] + y * xAxis[1] + z * xAxis[2]) / scaleU
+    uvs[i * 2 + 1] = (x * yAxis[0] + y * yAxis[1] + z * yAxis[2]) / scaleV
+  }
+  return uvs
+}
 
 export function projectOntoAxis(point: Vec3, axisOrigin: Vec3, axisDir: Vec3): Vec3 {
   const t = vec3Dot(vec3Sub(point, axisOrigin), axisDir)

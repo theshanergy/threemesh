@@ -7,6 +7,7 @@
 import type { SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
 import { cloneModel } from '@/core/GeometryModel'
+import { withEditContext } from '@/core/EditContext'
 
 export abstract class SnapshotBasedTool extends BaseTool {
   protected modelSnapshot: SceneModel | null = null
@@ -18,11 +19,13 @@ export abstract class SnapshotBasedTool extends BaseTool {
 
   /**
    * Apply a transform to the snapshot and push the result to the store
-   * without clearing selection or history.
+   * without clearing selection or history. The transform runs against the
+   * open edit context (identity passthrough at root).
    */
   protected previewFromSnapshot(transform: (model: SceneModel) => SceneModel): void {
     if (!this.modelSnapshot) return
-    this.scene.applyModel(transform(this.modelSnapshot))
+    const path = this.scene.editingPath
+    this.scene.applyModel(withEditContext(this.modelSnapshot, path, transform))
   }
 
   /** Restore the snapshot on cancel (Escape). */

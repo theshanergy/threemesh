@@ -3,20 +3,35 @@ import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { vec3Distance, formatLength } from '@/utils/math3d'
-import { getOrCreateVertex, addEdge, addFace } from '@/core/GeometryModel'
+import { commitLoop } from '@/core/CommitGeometry'
+import { drawingPlaneFromInference, projectToDrawingPlane, planeRingPoints, type DrawingPlane } from './drawingPlane'
+import type { ParsedMeasurement } from '@/utils/measurement'
+
+/** Params retained after a commit so typed values can re-apply it. */
+interface PolygonCommit {
+  plane: DrawingPlane
+  center: Vec3
+  radius: number
+  historyIndex: number
+}
 
 export class PolygonTool extends BaseTool {
   readonly id: ToolId = 'polygon'
   readonly name = 'Polygon'
   readonly cursor = 'crosshair'
-  readonly statusText = 'Polygon: Click to set center. (Default: 6 sides)'
+  readonly statusText = 'Polygon: Click to set center. (Default: 6 sides — type Ns to change)'
 
+  /** Persistent side-count default — `Ns` in the VCB updates it. */
   private sides = 6
   private center: Vec3 | null = null
+  private plane: DrawingPlane | null = null
+  private lastCommit: PolygonCommit | null = null
 
   deactivate(): void {
     super.deactivate()
     this.center = null
+    this.plane = null
+    this.lastCommit = null
   }
 
   onMouseMove(e: MouseEvent): void {
@@ -28,9 +43,10 @@ export class PolygonTool extends BaseTool {
     this.ctx.sceneSync.clearTemp()
     this.ctx.inferenceRenderer.clear()
 
-    if (this.center) {
-      const radius = vec3Distance(this.center, current)
-      const points = this.getPolygonPoints(this.center, radius, this.sides)
+    if (this.center && this.plane) {
+      const projected = projectToDrawingPlane(this.plane, current)
+      const radius = vec3Distance(this.center, projected)
+      const points = planeRingPoints(this.plane, this.center, radius, this.sides)
       for (let i = 0; i < points.length; i++) {
         this.ctx.sceneSync.addTempLine(points[i], points[(i + 1) % points.length])
       }
@@ -50,41 +66,31 @@ export class PolygonTool extends BaseTool {
 
     if (!this.center) {
       this.center = inference.position
+      this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       useToolStore.getState().setStatusText(`Polygon: Click to set radius. (${this.sides} sides)`)
-    } else {
-      const radius = vec3Distance(this.center, inference.position)
-      if (radius > 1e-4) this.commitPolygon(this.center, radius)
+    } else if (this.plane) {
+      const projected = projectToDrawingPlane(this.plane, inference.position)
+      const radius = vec3Distance(this.center, projected)
+      if (radius > 1e-4) this.commitPolygon(this.plane, this.center, radius)
       this.center = null
+      this.plane = null
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
     }
   }
 
-  private getPolygonPoints(center: Vec3, radius: number, sides: number): Vec3[] {
-    return Array.from({ length: sides }, (_, i) => {
-      const angle = (i / sides) * Math.PI * 2
-      return [center[0] + Math.cos(angle) * radius, center[1], center[2] + Math.sin(angle) * radius] as Vec3
-    })
-  }
-
-  private commitPolygon(center: Vec3, radius: number): void {
+  private commitPolygon(plane: DrawingPlane, center: Vec3, radius: number): void {
     const store = useSceneStore.getState()
-    store.pushToHistory('Draw Polygon')
-    const points = this.getPolygonPoints(center, radius, this.sides)
+    const points = planeRingPoints(plane, center, radius, this.sides)
 
-    let m = store.model
-    const ids: string[] = []
-    for (const p of points) {
-      const [nm, id] = getOrCreateVertex(m, p)
-      m = nm; ids.push(id)
-    }
-    for (let i = 0; i < ids.length; i++) {
-      const [nm] = addEdge(m, ids[i], ids[(i + 1) % ids.length], { soft: true })
-      m = nm
-    }
-    const [nm] = addFace(m, ids)
-    m = nm
-    store.applyModel(m)
+    // Integrate with existing geometry: split crossed edges, dedupe edges,
+    // subdivide/create faces via face detection. Polygon edges stay soft.
+    this.applyEdit(m => commitLoop(m, points, { soft: true }).model)
+    store.pushToHistory('Draw Polygon')
+
+    // Retain params so a typed radius / side count can re-apply
+    this.lastCommit = { plane, center, radius, historyIndex: useSceneStore.getState().historyIndex }
+
     this.ctx.sceneSync.clearTemp()
   }
 
@@ -92,9 +98,58 @@ export class PolygonTool extends BaseTool {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
       this.center = null
+      this.plane = null
       this.ctx.sceneSync.clearTemp()
       useToolStore.getState().setMeasurement('')
       useToolStore.getState().setStatusText(this.statusText)
     }
+  }
+
+  applyMeasurement(parsed: ParsedMeasurement): boolean {
+    // `Ns` — set side count (persistent tool default)
+    if (parsed.kind === 'segments') {
+      if (parsed.n < 3) return false
+      this.sides = parsed.n
+      // Mid-operation: the preview picks up the new count on next mousemove
+      if (this.center) {
+        useToolStore.getState().setStatusText(`Polygon: Click to set radius. (${this.sides} sides)`)
+        return true
+      }
+      // Just committed: rebuild the polygon with the new side count
+      if (this.lastCommit) {
+        const { plane, center, radius, historyIndex } = this.lastCommit
+        const points = planeRingPoints(plane, center, radius, this.sides)
+        const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { soft: true }).model)
+        if (!ok) return false
+      }
+      return true
+    }
+
+    if (parsed.kind !== 'length') return false
+    const radius = parsed.value
+    if (radius < 1e-4) return false
+
+    // Mid-operation: center placed — commit at the typed radius
+    if (this.center && this.plane) {
+      this.commitPolygon(this.plane, this.center, radius)
+      this.center = null
+      this.plane = null
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      useToolStore.getState().setStatusText(this.statusText)
+      return true
+    }
+
+    // Just committed: re-apply with the typed radius
+    if (this.lastCommit) {
+      const { plane, center, historyIndex } = this.lastCommit
+      const points = planeRingPoints(plane, center, radius, this.sides)
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { soft: true }).model)
+      if (!ok) return false
+      this.lastCommit = { plane, center, radius, historyIndex }
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      return true
+    }
+
+    return false
   }
 }

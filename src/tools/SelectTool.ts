@@ -2,7 +2,13 @@ import type { ToolId, Vec3 } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
-import { raycastModelAll, type RaycastHit } from '@/core/InferenceEngine'
+import { useUIStore } from '@/store/uiStore'
+import { raycastModelAll, collectSelectableIds, isEntitySelectable, type RaycastHit } from '@/core/InferenceEngine'
+import { getInstanceWorldVertexPositions } from '@/core/GroupOperations'
+import { raycastSectionPlanes, toggleSectionPlaneActive, type SectionPlaneHit } from '@/core/SectionPlanes'
+import { annotationLabelText, getAnnotations, hitTestAnnotations, setDimensionText, updateAnnotation, type AnnotationHit } from '@/core/Annotations'
+import { formatLength, vec3Distance } from '@/utils/math3d'
+import { showPromptDialog } from '@/store/dialogStore'
 
 export class SelectTool extends BaseTool {
   readonly id: ToolId = 'select'
@@ -105,8 +111,40 @@ export class SelectTool extends BaseTool {
     this.ctx.inferenceRenderer.clear()
   }
 
+  /**
+   * Section plane widget picking (root context only, widgets visible). A
+   * widget hit wins over face/instance hits only when it is CLOSER along the
+   * pick ray; edge/vertex hits always keep priority (the quad is huge).
+   */
+  private pickSectionPlane(ray: { origin: Vec3; direction: Vec3 }, against: RaycastHit | null): SectionPlaneHit | null {
+    const store = useSceneStore.getState()
+    if (store.editingPath.length > 0) return null
+    if (useUIStore.getState().viewOptions.sectionPlanes === false) return null
+    const spHit = raycastSectionPlanes(store.model, ray)
+    if (!spHit) return null
+    if (!against) return spHit
+    if (against.type === 'edge' || against.type === 'vertex') return null
+    return spHit.distance < against.distance ? spHit : null
+  }
+
+  /**
+   * Annotation picking (root context only) — screen-space hit on the label
+   * pill or the dimension/leader lines. Label hits outrank everything (labels
+   * draw on top of the scene); line hits lose to thin edge/vertex picks,
+   * mirroring the guide priority rules.
+   */
+  private pickAnnotation(x: number, y: number, width: number, height: number, against: RaycastHit | null): AnnotationHit | null {
+    const store = useSceneStore.getState()
+    if (store.editingPath.length > 0) return null
+    const annHit = hitTestAnnotations(store.model, this.ctx.camera, width, height, x, y)
+    if (!annHit) return null
+    if (annHit.part === 'label') return annHit
+    if (against && (against.type === 'edge' || against.type === 'vertex')) return null
+    return annHit
+  }
+
   private doClickSelect(x: number, y: number, additive: boolean, width: number, height: number): RaycastHit | null {
-    const model = useSceneStore.getState().model
+    const model = this.getEditModel()
     const ray = this.getRay(x, y, width, height)
     const allHits = raycastModelAll(model, ray, this.ctx.camera, width, height, x, y)
 
@@ -117,6 +155,51 @@ export class SelectTool extends BaseTool {
     // start at -1 so the first cycle advances to 0.
     const hit = allHits[0] ?? null
     this.cycleIndex = hit?.type === 'face' ? 0 : -1
+
+    // Annotation under the cursor → select it (dimension/text, P2.6).
+    const annHit = this.pickAnnotation(x, y, width, height, hit)
+    if (annHit) {
+      this.cycleHits = []
+      this.cycleIndex = -1
+      if (additive) {
+        const { selection } = useSceneStore.getState()
+        if (selection.ids.includes(annHit.id)) {
+          useSceneStore.getState().removeFromSelection([annHit.id])
+        } else {
+          useSceneStore.getState().addToSelection([annHit.id])
+        }
+      } else {
+        useSceneStore.getState().setSelection([annHit.id])
+      }
+      const ann = getAnnotations(useSceneStore.getState().model)[annHit.id]
+      useToolStore.getState().setStatusText(
+        ann?.kind === 'dimension'
+          ? 'Dimension selected. Double-click to edit its text, Move to reposition, Delete to remove.'
+          : 'Text selected. Double-click to edit, Move to reposition, Delete to remove.',
+      )
+      return null
+    }
+
+    // Section plane widget in front of the winning hit → select the plane.
+    const spHit = this.pickSectionPlane(ray, hit)
+    if (spHit) {
+      this.cycleHits = []
+      this.cycleIndex = -1
+      if (additive) {
+        const { selection } = useSceneStore.getState()
+        if (selection.ids.includes(spHit.id)) {
+          useSceneStore.getState().removeFromSelection([spHit.id])
+        } else {
+          useSceneStore.getState().addToSelection([spHit.id])
+        }
+      } else {
+        useSceneStore.getState().setSelection([spHit.id])
+      }
+      useToolStore.getState().setStatusText(
+        'Section plane selected. Move/Rotate to reposition, double-click to toggle the cut, Delete to remove.',
+      )
+      return null
+    }
 
     if (!hit) {
       if (!additive) useSceneStore.getState().clearSelection()
@@ -176,14 +259,48 @@ export class SelectTool extends BaseTool {
 
   private doDoubleClickSelect(width: number, height: number): void {
     // Use the hit from the preceding single click; re-raycast only if unavailable
-    const { model } = useSceneStore.getState()
+    const model = this.getEditModel()
+    const ray = this.getRay(this.lastClickX, this.lastClickY, width, height)
     const hit = this.lastHit ?? (raycastModelAll(
-      model, this.getRay(this.lastClickX, this.lastClickY, width, height),
+      model, ray,
       this.ctx.camera, width, height, this.lastClickX, this.lastClickY,
     )[0] ?? null)
 
+    // Double-click on an annotation → prompt-edit its text (P2.6).
+    const annHit = this.pickAnnotation(this.lastClickX, this.lastClickY, width, height, hit)
+    if (annHit) {
+      this.editAnnotationText(annHit.id)
+      return
+    }
+
+    // Double-click on a section plane widget toggles its cut (SketchUp parity).
+    const spHit = this.pickSectionPlane(ray, hit)
+    if (spHit) {
+      const store = useSceneStore.getState()
+      const wasActive = !!store.model.sectionPlanes?.[spHit.id]?.active
+      store.applyModel(toggleSectionPlaneActive(store.model, spHit.id))
+      store.setSelection([spHit.id])
+      store.pushToHistory(wasActive ? 'Deactivate Section Cut' : 'Activate Section Cut')
+      useToolStore.getState().setStatusText(wasActive ? 'Section cut deactivated.' : 'Section cut activated.')
+      return
+    }
+
     if (!hit) {
-      useSceneStore.getState().clearSelection()
+      // Double-click on empty space closes the innermost edit context.
+      const store = useSceneStore.getState()
+      if (store.editingPath.length > 0) {
+        store.closeEditContext()
+        this.updateStatusForSelection()
+      } else {
+        store.clearSelection()
+      }
+      return
+    }
+
+    // Instances: double-click opens the instance for edit-in-place.
+    if (hit.type === 'instance') {
+      useSceneStore.getState().openEditContext(hit.id)
+      this.updateStatusForSelection()
       return
     }
 
@@ -203,6 +320,53 @@ export class SelectTool extends BaseTool {
     this.updateStatusForSelection()
   }
 
+  /**
+   * Dialog-edit an annotation's text (P3.10 modal prompt). Dimensions: empty
+   * input clears the override (back to the measured length); Cancel leaves it
+   * untouched. The model is re-read after the dialog resolves so a concurrent
+   * undo/delete can't apply the edit to a stale annotation.
+   */
+  private editAnnotationText(id: string): void {
+    const ann = getAnnotations(useSceneStore.getState().model)[id]
+    if (!ann) return
+
+    if (ann.kind === 'dimension') {
+      const measured = formatLength(vec3Distance(ann.a, ann.b))
+      void showPromptDialog({
+        title: 'Edit Dimension Text',
+        label: `Empty = measured length (${measured})`,
+        initial: annotationLabelText(ann),
+        confirmLabel: 'Apply',
+      }).then(input => {
+        if (input === null) return
+        const store = useSceneStore.getState()
+        const current = getAnnotations(store.model)[id]
+        if (!current || current.kind !== 'dimension') return
+        const trimmed = input.trim()
+        const override = trimmed.length === 0 || trimmed === measured ? undefined : trimmed
+        if (override === current.text) return
+        store.applyModel(setDimensionText(store.model, id, override))
+        store.setSelection([id])
+        store.pushToHistory('Edit Dimension Text')
+      })
+    } else {
+      void showPromptDialog({
+        title: 'Edit Text',
+        label: 'Text',
+        initial: ann.text,
+        confirmLabel: 'Apply',
+      }).then(input => {
+        if (input === null || input.trim().length === 0) return
+        const store = useSceneStore.getState()
+        const current = getAnnotations(store.model)[id]
+        if (!current || current.kind !== 'text' || input.trim() === current.text) return
+        store.applyModel(updateAnnotation(store.model, id, { text: input.trim() }))
+        store.setSelection([id])
+        store.pushToHistory('Edit Text')
+      })
+    }
+  }
+
   /** Find the face that owns a hit entity (face → itself, edge/vertex → containing face). */
   private resolveFace(model: ReturnType<typeof useSceneStore.getState>['model'], hit: RaycastHit): string | null {
     if (hit.type === 'face') return hit.id
@@ -214,14 +378,25 @@ export class SelectTool extends BaseTool {
     return Object.values(model.faces).find(f => f.vertices.includes(hit.id))?.id ?? null
   }
 
+  /** Escape pops the innermost edit context (SketchUp behavior). */
+  protected onEscape(): void {
+    super.onEscape()
+    const store = useSceneStore.getState()
+    if (store.editingPath.length > 0) {
+      store.closeEditContext()
+      this.updateStatusForSelection()
+    }
+  }
+
   private selectAllEntities(): void {
-    const { model } = useSceneStore.getState()
-    useSceneStore.getState().setSelection([...Object.keys(model.faces), ...Object.keys(model.edges)])
+    // Skips hidden entities, invisible layers and LOCKED tags (P3.4).
+    const model = this.getEditModel()
+    useSceneStore.getState().setSelection(collectSelectableIds(model))
     this.updateStatusForSelection()
   }
 
   private doRubberBandSelect(x1: number, y1: number, x2: number, y2: number, additive: boolean): void {
-    const model = useSceneStore.getState().model
+    const model = this.getEditModel()
     const { width, height } = this.ctx.getCanvasSize()
 
     const minX = Math.min(x1, x2), maxX = Math.max(x1, x2)
@@ -229,8 +404,10 @@ export class SelectTool extends BaseTool {
 
     const selectedIds: string[] = []
 
-    // Check all faces
+    // Check all faces (hidden / invisible-layer / locked-tag entities are
+    // excluded from rubber-band selection — P3.4).
     for (const face of Object.values(model.faces)) {
+      if (!isEntitySelectable(model, face.id)) continue
       for (const vId of face.vertices) {
         const v = model.vertices[vId]
         if (!v) continue
@@ -244,6 +421,7 @@ export class SelectTool extends BaseTool {
 
     // Check edges
     for (const edge of Object.values(model.edges)) {
+      if (!isEntitySelectable(model, edge.id)) continue
       const v1 = model.vertices[edge.v1]
       const v2 = model.vertices[edge.v2]
       if (!v1 || !v2) continue
@@ -257,6 +435,18 @@ export class SelectTool extends BaseTool {
       }
     }
 
+    // Check component instances (all world-space vertices inside the band)
+    for (const instanceId of Object.keys(model.componentInstances)) {
+      if (!isEntitySelectable(model, instanceId)) continue
+      const positions = getInstanceWorldVertexPositions(model, instanceId)
+      if (positions.length === 0) continue
+      const fullyInside = positions.every(p => {
+        const s = this.worldToScreen(p, width, height)
+        return s[0] >= minX && s[0] <= maxX && s[1] >= minY && s[1] <= maxY
+      })
+      if (fullyInside) selectedIds.push(instanceId)
+    }
+
     if (additive) {
       useSceneStore.getState().addToSelection(selectedIds)
     } else {
@@ -267,7 +457,7 @@ export class SelectTool extends BaseTool {
   }
 
   private updateStatusForSelection(): void {
-    const { selection, model } = useSceneStore.getState()
+    const { selection } = useSceneStore.getState()
     const count = selection.ids.length
     if (count === 0) {
       useToolStore.getState().setStatusText(this.statusText)
@@ -275,24 +465,6 @@ export class SelectTool extends BaseTool {
       useToolStore.getState().setStatusText(
         `${count} entit${count === 1 ? 'y' : 'ies'} selected. Press Delete to remove.`,
       )
-    }
-  }
-
-  onKeyDown(e: KeyboardEvent): void {
-    super.onKeyDown(e)
-    const store = useSceneStore.getState()
-
-    if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (store.selection.ids.length > 0) {
-        store.pushToHistory('Delete')
-        store.removeEntitiesAction(store.selection.ids)
-        store.clearSelection()
-      }
-    }
-
-    if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
-      e.preventDefault()
-      this.selectAllEntities()
     }
   }
 }

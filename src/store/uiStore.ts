@@ -1,14 +1,33 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import type { RenderStyle, SceneCamera } from '@/types'
+import type { RenderStyle, SceneStyleState } from '@/types'
 
-export interface PanelState {
-	entityInfo: boolean
-	materials: boolean
-	tags: boolean
-	scenes: boolean
-	styles: boolean
-	outliner: boolean
+/**
+ * Default display style settings (P3.8 — Styles panel). The color defaults
+ * match the previous hardcoded ViewportRenderer/SceneSync constants; the sun
+ * defaults approximate the old fixed light position (50, 100, 50) at the
+ * SUN_DISTANCE used by the repositionable light.
+ */
+export const DEFAULT_STYLE_SETTINGS: SceneStyleState = {
+	edgeColor: '#4a4a52',
+	skyColor: '#0e0e11',
+	groundColor: '#161618',
+	fogEnabled: false,
+	fogDensity: 0.002,
+	sunAzimuth: 45,
+	sunAltitude: 55,
+}
+
+/**
+ * Right-hand panel state (P3.1): ONE source of truth for which tab is open
+ * and whether the panel is collapsed. Written by the tab strip, the Window
+ * menu and Edit → Soften/Smooth Edges; read by RightPanel and the Window
+ * menu checkmarks. (Replaces the old write-only `panels` flags and the
+ * P2.11 one-shot `rightPanelTab` request.)
+ */
+export interface RightPanelState {
+	activeTab: RightPanelTab
+	collapsed: boolean
 }
 
 export interface ViewOptions {
@@ -17,17 +36,35 @@ export interface ViewOptions {
 	groundPlane: boolean
 	skyBackground: boolean
 	edgesVisible: boolean
+	/** Show section plane WIDGETS (View → Section Planes). Default on. */
+	sectionPlanes: boolean
+	/** Enable the active section CUT globally (View → Section Cuts). Default on. */
+	sectionCuts: boolean
+	/**
+	 * View → Hidden Geometry (P2.11): render soft/hidden edges as dashed lines
+	 * and make them pickable/snappable again. Default off.
+	 */
+	hiddenGeometry: boolean
 }
 
+/** Tabs of the right-hand panel (mirrors RightPanel's tab strip). */
+export type RightPanelTab = 'info' | 'tags' | 'materials' | 'scenes' | 'outliner' | 'soften' | 'styles' | 'components'
+
 export interface UIState {
-	panels: PanelState
+	rightPanel: RightPanelState
 	viewOptions: ViewOptions
+	/** Display style settings (P3.8 Styles panel). Persisted; scenes may capture them. */
+	styleSettings: SceneStyleState
 	renderStyle: RenderStyle
 	cameraMode: 'perspective' | 'orthographic'
 	activeMenuId: string | null
-	isLoading: boolean
 	fileName: string
 	hasUnsavedChanges: boolean
+
+	// True when the debounced IndexedDB autosave failed (quota, validation,
+	// IDB error). Surfaced as an indicator in the header; cleared automatically
+	// when a later write succeeds. Not persisted.
+	autosaveFailed: boolean
 
 	// Camera view name
 	currentView: string
@@ -35,30 +72,49 @@ export interface UIState {
 	// Whether orbit is locked (axis-aligned orthographic views)
 	isOrbitLocked: boolean
 
-	togglePanel(key: keyof PanelState): void
-	setPanelOpen(key: keyof PanelState, open: boolean): void
+	// Active scene tab (transient, NOT persisted). Highlighted in the scene tab
+	// strip and Scenes panel; cleared when the user moves the camera manually.
+	activeSceneId: string | null
+
+	/** Model Info dialog visibility (P3.7, transient — not persisted). */
+	modelInfoOpen: boolean
+
+	/** Keyboard Shortcuts dialog visibility (P3.10, transient). */
+	shortcutsOpen: boolean
+
+	/** Instructor tool-help card visibility (P3.10). Persisted. */
+	instructorVisible: boolean
+
+	/** Switch the right panel's active tab (tab strip clicks). */
+	setRightPanelTab(tab: RightPanelTab): void
+	/** Collapse/expand the right panel. */
+	setRightPanelCollapsed(collapsed: boolean): void
+	/** Menu → panel: focus a tab AND expand the panel (Window menu items). */
+	openRightPanelTab(tab: RightPanelTab): void
 	setRenderStyle(style: RenderStyle): void
+	/** Merge partial style settings (P3.8 Styles panel writes; scene activation applies full snapshots). */
+	setStyleSettings(updates: Partial<SceneStyleState>): void
 	toggleViewOption(key: keyof ViewOptions): void
 	setViewOption(key: keyof ViewOptions, value: boolean): void
 	setCameraMode(mode: 'perspective' | 'orthographic'): void
 	setView(viewName: string, mode: 'perspective' | 'orthographic', locked: boolean): void
 	setActiveMenu(id: string | null): void
-	setLoading(loading: boolean): void
 	setFileName(name: string): void
 	markUnsaved(): void
 	markSaved(): void
+	setAutosaveFailed(failed: boolean): void
+	setActiveScene(id: string | null): void
+	setModelInfoOpen(open: boolean): void
+	setShortcutsOpen(open: boolean): void
+	toggleInstructor(): void
 }
 
 export const useUIStore = create<UIState>()(
 	persist(
 		(set, get) => ({
-			panels: {
-				entityInfo: true,
-				materials: false,
-				tags: true,
-				scenes: false,
-				styles: false,
-				outliner: false,
+			rightPanel: {
+				activeTab: 'info' as RightPanelTab,
+				collapsed: false,
 			},
 			viewOptions: {
 				shadows: false,
@@ -66,26 +122,42 @@ export const useUIStore = create<UIState>()(
 				groundPlane: true,
 				skyBackground: true,
 				edgesVisible: true,
+				sectionPlanes: true,
+				sectionCuts: true,
+				hiddenGeometry: false,
 			},
+			styleSettings: { ...DEFAULT_STYLE_SETTINGS },
 			renderStyle: 'shaded',
 			cameraMode: 'perspective',
 			activeMenuId: null,
-			isLoading: false,
 			fileName: 'Untitled',
 			hasUnsavedChanges: false,
+			autosaveFailed: false,
 			currentView: 'Isometric',
 			isOrbitLocked: false,
+			activeSceneId: null,
+			modelInfoOpen: false,
+			shortcutsOpen: false,
+			instructorVisible: true,
 
-			togglePanel(key) {
-				set((state) => ({ panels: { ...state.panels, [key]: !state.panels[key] } }))
+			setRightPanelTab(tab) {
+				set((state) => ({ rightPanel: { ...state.rightPanel, activeTab: tab } }))
 			},
 
-			setPanelOpen(key, open) {
-				set((state) => ({ panels: { ...state.panels, [key]: open } }))
+			setRightPanelCollapsed(collapsed) {
+				set((state) => ({ rightPanel: { ...state.rightPanel, collapsed } }))
+			},
+
+			openRightPanelTab(tab) {
+				set({ rightPanel: { activeTab: tab, collapsed: false } })
 			},
 
 			setRenderStyle(style) {
 				set({ renderStyle: style })
+			},
+
+			setStyleSettings(updates) {
+				set((state) => ({ styleSettings: { ...state.styleSettings, ...updates } }))
 			},
 
 			toggleViewOption(key) {
@@ -108,10 +180,6 @@ export const useUIStore = create<UIState>()(
 				set({ activeMenuId: id })
 			},
 
-			setLoading(loading) {
-				set({ isLoading: loading })
-			},
-
 			setFileName(name) {
 				set({ fileName: name })
 			},
@@ -123,14 +191,70 @@ export const useUIStore = create<UIState>()(
 			markSaved() {
 				set({ hasUnsavedChanges: false })
 			},
+
+			setAutosaveFailed(failed) {
+				if (get().autosaveFailed !== failed) set({ autosaveFailed: failed })
+			},
+
+			setActiveScene(id) {
+				// Guard avoids a store write per orbit/wheel tick when already clear.
+				if (get().activeSceneId !== id) set({ activeSceneId: id })
+			},
+
+			setModelInfoOpen(open) {
+				set({ modelInfoOpen: open })
+			},
+
+			setShortcutsOpen(open) {
+				set({ shortcutsOpen: open })
+			},
+
+			toggleInstructor() {
+				set((state) => ({ instructorVisible: !state.instructorVisible }))
+			},
 		}),
 		{
 			name: 'threemesh-ui',
+			// v2 adds viewOptions.sectionPlanes/sectionCuts (P2.5).
+			// v3 adds viewOptions.hiddenGeometry (P2.11, default OFF).
+			// v4 replaces the write-only `panels` flags with `rightPanel`
+			// (activeTab + collapsed, P3.1).
+			// v5 adds styleSettings (P3.8 Styles panel).
+			// v6 adds instructorVisible (P3.10 Instructor card, default ON).
+			// The migrate fills missing keys for older payloads.
+			version: 6,
+			migrate: (persisted) => {
+				const state = persisted as Pick<UIState, 'rightPanel' | 'viewOptions' | 'renderStyle' | 'cameraMode'> & {
+					panels?: unknown
+					styleSettings?: SceneStyleState
+					instructorVisible?: boolean
+				}
+				if (state?.viewOptions) {
+					// v1 payloads lack the two P2.5 keys — fill defaults (ON).
+					state.viewOptions.sectionPlanes = state.viewOptions.sectionPlanes ?? true
+					state.viewOptions.sectionCuts = state.viewOptions.sectionCuts ?? true
+					// v2 payloads lack the P2.11 key — default OFF.
+					state.viewOptions.hiddenGeometry = state.viewOptions.hiddenGeometry ?? false
+				}
+				if (state) {
+					// v3 payloads carry the dead `panels` dict — drop it, seed defaults.
+					delete state.panels
+					state.rightPanel = state.rightPanel ?? { activeTab: 'info', collapsed: false }
+					// v4 payloads lack styleSettings (P3.8) — fill defaults; partial
+					// payloads (future fields) merge over the defaults.
+					state.styleSettings = { ...DEFAULT_STYLE_SETTINGS, ...(state.styleSettings ?? {}) }
+					// v5 payloads lack instructorVisible (P3.10) — default ON.
+					state.instructorVisible = state.instructorVisible ?? true
+				}
+				return state as typeof state & { styleSettings: SceneStyleState; instructorVisible: boolean }
+			},
 			partialize: (state) => ({
-				panels: state.panels,
+				rightPanel: state.rightPanel,
 				viewOptions: state.viewOptions,
+				styleSettings: state.styleSettings,
 				renderStyle: state.renderStyle,
 				cameraMode: state.cameraMode,
+				instructorVisible: state.instructorVisible,
 			}),
 		},
 	),

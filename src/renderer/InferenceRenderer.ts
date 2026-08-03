@@ -7,10 +7,24 @@ import type { InferenceResult, Vec3 } from '@/types'
 import * as THREE from 'three'
 import { toThree } from '@/utils/math3d'
 
+// Concrete font stack matching the app's --font-family-sans (index.css) —
+// CSS var() references do not resolve inside canvas font strings (P4.4).
+const OVERLAY_FONT = '11px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+
 export class InferenceRenderer {
   private overlay: HTMLCanvasElement
   private ctx: CanvasRenderingContext2D
   private camera: THREE.Camera | null = null
+  // Canvas size in CSS pixels; the backing store is scaled by devicePixelRatio
+  // (P4.4 HiDPI) and a dpr-scaled transform keeps all drawing in CSS pixels.
+  private cssWidth = 0
+  private cssHeight = 0
+  private dpr = 1
+  private dprMedia: MediaQueryList | null = null
+  private readonly onDprChange = (): void => {
+    this.applySize()
+    this.watchDpr()
+  }
 
   constructor(container: HTMLElement) {
     this.overlay = document.createElement('canvas')
@@ -22,13 +36,35 @@ export class InferenceRenderer {
     container.appendChild(this.overlay)
 
     this.ctx = this.overlay.getContext('2d')!
+    this.watchDpr()
   }
 
   resize(width: number, height: number): void {
-    this.overlay.width = width
-    this.overlay.height = height
-    this.overlay.style.width = `${width}px`
-    this.overlay.style.height = `${height}px`
+    // 0×0 (hidden / not-yet-laid-out container) would wipe the backing store
+    // and make every subsequent draw a no-op — skip, like ViewportRenderer.
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+    this.cssWidth = width
+    this.cssHeight = height
+    this.applySize()
+  }
+
+  /** (Re)apply the CSS size × devicePixelRatio to the canvas backing store. */
+  private applySize(): void {
+    if (this.cssWidth <= 0 || this.cssHeight <= 0) return
+    this.dpr = window.devicePixelRatio || 1
+    this.overlay.width = Math.round(this.cssWidth * this.dpr)
+    this.overlay.height = Math.round(this.cssHeight * this.dpr)
+    this.overlay.style.width = `${this.cssWidth}px`
+    this.overlay.style.height = `${this.cssHeight}px`
+    // Draw in CSS pixel coordinates on the HiDPI backing store.
+    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+  }
+
+  /** Re-arm a matchMedia listener that fires when devicePixelRatio changes. */
+  private watchDpr(): void {
+    this.dprMedia?.removeEventListener('change', this.onDprChange)
+    this.dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+    this.dprMedia.addEventListener('change', this.onDprChange)
   }
 
   setCamera(camera: THREE.Camera): void {
@@ -36,13 +72,13 @@ export class InferenceRenderer {
   }
 
   clear(): void {
-    this.ctx.clearRect(0, 0, this.overlay.width, this.overlay.height)
+    this.ctx.clearRect(0, 0, this.cssWidth, this.cssHeight)
   }
 
   render(
     inference: InferenceResult | null,
-    mouseX: number,
-    mouseY: number,
+    _mouseX: number,
+    _mouseY: number,
     startPoint?: Vec3,
     autoClear = true,
   ): void {
@@ -54,8 +90,14 @@ export class InferenceRenderer {
 
     const { ctx } = this
 
-    // Draw axis lock line from start point
-    if (inference.type === 'onAxis' && startPoint) {
+    // Draw the inference line from the start point: axis-colored for axis
+    // locks/alignments, magenta for parallel/perpendicular (SketchUp).
+    // A locked inference (Shift / axis keys) renders thicker.
+    const directional =
+      inference.type === 'onAxis' ||
+      inference.type === 'parallel' ||
+      inference.type === 'perpendicular'
+    if (directional && startPoint) {
       const startScreen = this.worldToScreen(startPoint)
       if (startScreen) {
         const axisColors: Record<string, string> = {
@@ -63,10 +105,13 @@ export class InferenceRenderer {
           green: '#00aa44',
           blue: '#2244cc',
         }
-        const color = axisColors[inference.axisColor ?? 'blue'] ?? '#2244cc'
+        const color =
+          inference.type === 'onAxis'
+            ? axisColors[inference.axisColor ?? 'blue'] ?? '#2244cc'
+            : '#cc00cc'
         ctx.beginPath()
         ctx.strokeStyle = color
-        ctx.lineWidth = 1.5
+        ctx.lineWidth = inference.locked ? 3 : 1.5
         ctx.setLineDash([6, 4])
         ctx.moveTo(startScreen[0], startScreen[1])
         ctx.lineTo(snappedScreen[0], snappedScreen[1])
@@ -116,8 +161,8 @@ export class InferenceRenderer {
       onFace: '#2244cc',
       onAxis: '#8800cc',
       intersection: '#ddaa00',
-      parallel: '#ddaa00',
-      perpendicular: '#ddaa00',
+      parallel: '#cc00cc',
+      perpendicular: '#cc00cc',
     }
 
     const color = dotColors[inference.type] ?? '#00cc44'
@@ -159,7 +204,7 @@ export class InferenceRenderer {
         const tx = snappedScreen[0] + 12
         const ty = snappedScreen[1] - 8
 
-        ctx.font = '11px var(--font-family-sans)'
+        ctx.font = OVERLAY_FONT
         const metrics = ctx.measureText(label)
         const padding = 5
 
@@ -220,8 +265,8 @@ export class InferenceRenderer {
   private worldToScreen(pos: Vec3): [number, number] | null {
     if (!this.camera) return null
     const vec = toThree(pos).project(this.camera)
-    const x = ((vec.x + 1) / 2) * this.overlay.width
-    const y = ((-vec.y + 1) / 2) * this.overlay.height
+    const x = ((vec.x + 1) / 2) * this.cssWidth
+    const y = ((-vec.y + 1) / 2) * this.cssHeight
     return [x, y]
   }
 
@@ -233,11 +278,15 @@ export class InferenceRenderer {
       case 'onFace': return 'On Face'
       case 'onAxis': return 'On Axis'
       case 'intersection': return 'Intersection'
+      case 'parallel': return 'Parallel'
+      case 'perpendicular': return 'Perpendicular'
       default: return ''
     }
   }
 
   dispose(): void {
+    this.dprMedia?.removeEventListener('change', this.onDprChange)
+    this.dprMedia = null
     this.overlay.remove()
   }
 }

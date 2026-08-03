@@ -1,7 +1,6 @@
 import type { ToolId } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
-import { useToolStore } from '@/store/toolStore'
 import { raycastModel } from '@/core/InferenceEngine'
 import { getFaceVertexPositions } from '@/core/GeometryModel'
 
@@ -17,7 +16,7 @@ export class PaintTool extends BaseTool {
   activate(ctx: Parameters<BaseTool['activate']>[0]): void {
     super.activate(ctx)
     // Use first available material
-    const model = useSceneStore.getState().model
+    const model = this.getEditModel()
     const matIds = Object.keys(model.materials)
     this.activeMaterialId = matIds[0] ?? null
   }
@@ -29,7 +28,7 @@ export class PaintTool extends BaseTool {
   onMouseMove(e: MouseEvent): void {
     const pos = this.getCanvasPos(e)
     const { width, height } = this.ctx.getCanvasSize()
-    const model = useSceneStore.getState().model
+    const model = this.getEditModel()
 
     const ray = this.getRay(pos.x, pos.y, width, height)
     const hit = raycastModel(model, ray, this.ctx.camera, width, height, pos.x, pos.y)
@@ -50,7 +49,7 @@ export class PaintTool extends BaseTool {
     if (e.button !== 0 || !this.hoveredFaceId || !this.activeMaterialId) return
 
     const store = useSceneStore.getState()
-    store.pushToHistory('Paint')
     store.setFaceMaterialAction(this.hoveredFaceId, this.activeMaterialId)
+    store.pushToHistory('Paint')
   }
 }
