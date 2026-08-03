@@ -87,15 +87,25 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 				// P4.3: pointer events so press-and-hold works with touch too
 				// (compat mousedown only fires AFTER a tap ends, so a touch
 				// hold would never start the timer with mouse handlers).
-				onPointerDown={() => {
+				onPointerDown={(e) => {
+					// Primary button/touch only — a right-button hold must not
+					// arm suppressClick (its flyout path is onContextMenu).
+					if (e.button !== 0) return
 					clearHold()
 					holdTimer.current = window.setTimeout(openFlyout, 350)
 				}}
 				onPointerUp={clearHold}
 				onPointerLeave={clearHold}
 				onPointerCancel={clearHold}
-				// Suppress the browser's own touch long-press context menu.
-				onContextMenu={(e) => e.preventDefault()}
+				// Right-click opens the variant selector (and suppresses the
+				// browser context menu — also covers touch long-press). No
+				// suppressClick here: contextmenu fires no click event, so the
+				// flag would linger and swallow the NEXT left click.
+				onContextMenu={(e) => {
+					e.preventDefault()
+					clearHold()
+					setOpen(true)
+				}}
 				onClick={() => {
 					if (suppressClick.current) {
 						suppressClick.current = false
@@ -113,6 +123,7 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 				<span
 					onPointerDown={(e) => {
 						e.stopPropagation()
+						if (e.button !== 0) return
 						openFlyout()
 					}}
 					className='absolute bottom-[3px] right-[3px] w-0 h-0 border-l-[5px] border-l-transparent border-b-[5px] border-b-current opacity-50'
@@ -303,7 +314,11 @@ export const Toolbar: React.FC = () => {
 	]
 
 	return (
-		<div className='flex flex-col items-center gap-1 py-3 px-1.5 bg-panel-bg border-r border-panel-border z-40 shadow-glass'>
+		<div
+			// No browser context menu anywhere on the toolbar: flyout slots
+			// open their variant row on right-click; plain buttons do nothing.
+			onContextMenu={(e) => e.preventDefault()}
+			className='flex flex-col items-center gap-1 py-3 px-1.5 bg-panel-bg border-r border-panel-border z-40 shadow-glass'>
 			{tools.map((tool, i) => {
 				if (tool === 'divider') return <Divider key={i} />
 				if ('variants' in tool) {

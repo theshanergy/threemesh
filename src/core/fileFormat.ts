@@ -130,6 +130,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 			smooth: e.smooth === true,
 			layerId: typeof e.layerId === 'string' ? e.layerId : '',
 			hidden: e.hidden === true,
+			...(e.curve === true ? { curve: true } : {}),
 		}
 	}
 

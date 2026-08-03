@@ -76,14 +76,15 @@ export function pushPullFace(
 
   // P2.11 (SketchUp parity): extruding a curve keeps the surface smooth.
   // Boundary edge i of the source face (originalVerts[i] → [i+1]) passes its
-  // soft/smooth flags to the corresponding new top edge, and the VERTICAL
-  // side edge at vertex i becomes soft+smooth when BOTH boundary edges
-  // meeting at that vertex are curve-like (soft or smooth) — so cylinder
-  // walls smooth while corners where an arc meets a straight edge stay hard.
+  // soft/smooth/curve flags to the corresponding new top edge, and the
+  // VERTICAL side edge at vertex i becomes soft+smooth when BOTH boundary
+  // edges meeting at that vertex are curve-like (drawn curve segment, soft
+  // or smooth) — so cylinder walls smooth while corners where an arc meets
+  // a straight edge stay hard.
   const srcEdges: (Edge | undefined)[] = originalVerts.map((v1, i) =>
     findEdge(model, v1, originalVerts[(i + 1) % n]),
   )
-  const isCurve = (e: Edge | undefined): boolean => !!e && (e.soft || e.smooth)
+  const isCurve = (e: Edge | undefined): boolean => !!e && (e.soft || e.smooth || !!e.curve)
   const verticalSmooth = (i: number): boolean =>
     isCurve(srcEdges[(i - 1 + n) % n]) && isCurve(srcEdges[i])
 
@@ -103,6 +104,7 @@ export function pushPullFace(
       layerId: face.layerId,
       soft: srcEdges[i]?.soft ?? false,
       smooth: srcEdges[i]?.smooth ?? false,
+      curve: srcEdges[i]?.curve ?? false,
     })
     m = newModel
   }
@@ -403,6 +405,7 @@ function copySelectionTransformed(
     const [nm, nid] = addEdge(m, v1, v2, {
       soft: e.soft,
       smooth: e.smooth,
+      curve: e.curve,
       layerId: e.layerId,
       hidden: e.hidden,
     })

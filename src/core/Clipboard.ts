@@ -180,6 +180,7 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
     const [nm, nid] = addEdge(m, v1, v2, {
       soft: e.soft,
       smooth: e.smooth,
+      curve: e.curve,
       layerId: e.layerId,
       hidden: e.hidden,
     })

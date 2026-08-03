@@ -322,6 +322,7 @@ export function explodeInstance(model: SceneModel, instanceId: string): ExplodeR
     const [m2, eid] = addEdge(m, v1, v2, {
       soft: e.soft,
       smooth: e.smooth,
+      curve: e.curve,
       layerId: e.layerId,
       hidden: e.hidden,
     })

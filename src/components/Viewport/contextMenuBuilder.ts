@@ -107,10 +107,33 @@ export function resolveContextHit(opts: {
 
 function selectAndReturn(hit: ContextHit): ContextHit {
   const store = useSceneStore.getState()
-  if (hit.id && !store.selection.ids.includes(hit.id)) {
+  if (hit.id && !store.selection.ids.includes(hit.id) && !isVertexOfSelection(store, hit)) {
     store.setSelection([hit.id])
   }
   return hit
+}
+
+/**
+ * A vertex pick on a multi-entity selection counts as "inside the selection"
+ * when a selected edge or face uses that vertex. Select All never includes
+ * vertices (collectSelectableIds is faces+edges), so without this a
+ * right-click near a corner of fully-selected geometry would clobber the
+ * whole selection with one vertex — and swap Make Group out of the menu.
+ */
+function isVertexOfSelection(
+  store: ReturnType<typeof useSceneStore.getState>,
+  hit: ContextHit,
+): boolean {
+  const vertexId = hit.id
+  if (hit.kind !== 'vertex' || !vertexId || store.selection.ids.length < 2) return false
+  const focus = getFocusModel(store.model, store.editingPath)
+  if (!focus.vertices[vertexId]) return false
+  return store.selection.ids.some(id => {
+    const e = focus.edges[id]
+    if (e) return e.v1 === vertexId || e.v2 === vertexId
+    const f = focus.faces[id]
+    return !!f && f.vertices.includes(vertexId)
+  })
 }
 
 // ─── Item Helpers ────────────────────────────────────────────────────────────

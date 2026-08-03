@@ -219,7 +219,11 @@ export class ArcTool extends BaseTool {
    * region forms a face.
    */
   private static buildArcModel(model: SceneModel, points: Vec3[]): SceneModel | null {
-    const res = commitChain(model, points, { soft: true })
+    // curve (NOT soft): arc segments must render/pick as normal edges — the
+    // renderer hides soft edges, so a standalone soft arc would be invisible.
+    // The curve flag keeps SketchUp's smooth-wall behavior when a face
+    // bounded by the arc is pushed/pulled.
+    const res = commitChain(model, points, { curve: true })
     return res.changed ? res.model : null
   }
 

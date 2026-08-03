@@ -10,6 +10,7 @@ import {
   findEdge,
   getFacesForVertexPair,
   getVertexPos,
+  removeFace,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
 import { arePointsCoplanar, polygonArea } from '@/utils/math3d'
@@ -306,6 +307,12 @@ export function detectFaceSubdivision(
  * Full face detection pass after adding edge (v1, v2).
  * 1. Check for face subdivision (splits existing faces crossed by the new edge)
  * 2. Check for new loop faces (fills closed planar loops)
+ * 3. Drop pre-existing faces exactly partitioned by the faces created here
+ *    (an open chain — arc/freehand/multi-click line — whose intermediate
+ *    vertices are interior to a host face never triggers subdivision; its
+ *    closing segment makes cycle detection fill BOTH regions, and without
+ *    this cleanup the original full-size host face would survive underneath
+ *    and z-fight its own subdivision).
  */
 export function runFaceDetection(
   model: SceneModel,
@@ -340,6 +347,70 @@ export function runFaceDetection(
 
   if (!edgeCoveredBySubdivision) {
     m = detectFacesAfterEdge(m, v1, v2)
+  }
+
+  // Step 3: remove any pre-existing face that the faces created by THIS
+  // pass exactly tile (strict coplanarity/boundary/area conditions — see
+  // removePartitionedFaces). Subdivision removes its host itself; this
+  // covers the cycle-detection path, where the two region faces of a chord
+  // chain are created while the host face survives.
+  const newFaceIds = Object.keys(m.faces).filter(id => !facesBeforeSplit.has(id))
+  m = removePartitionedFaces(m, facesBeforeSplit, newFaceIds)
+
+  return m
+}
+
+/**
+ * Remove pre-existing faces that are exactly tiled by newly created faces.
+ * This happens when a drawn loop or chain touches a host face's boundary:
+ * cycle detection creates both the enclosed region's face and the remainder
+ * region, but the original full-size host face survives underneath (visible
+ * as z-fighting). Conditions are deliberately strict — coplanarity, boundary
+ * coverage, and area equality — so nothing is removed unless the new faces
+ * fully replace it.
+ */
+export function removePartitionedFaces(
+  model: SceneModel,
+  preExistingIds: Set<string>,
+  newFaceIds: string[],
+): SceneModel {
+  let m = model
+  const newFaces = newFaceIds.map(id => m.faces[id]).filter(Boolean)
+  // A partition needs at least two pieces (region face + remainder).
+  if (newFaces.length < 2) return m
+
+  // P4.2: cheap necessary-condition prefilter — a tiled face's every vertex
+  // must appear in some new face, so any face with an unshared vertex is
+  // skipped before the per-vertex position/coplanarity work below.
+  const allNewVertexSet = new Set(newFaces.flatMap(nf => nf.vertices))
+
+  for (const fid of preExistingIds) {
+    const face = m.faces[fid]
+    if (!face) continue
+    if (!face.vertices.every(v => allNewVertexSet.has(v))) continue
+
+    const facePoints = face.vertices.map(id => getVertexPos(m, id))
+
+    // Only new faces coplanar with this face can tile it.
+    const coplanarNew = newFaces.filter(nf =>
+      arePointsCoplanar([...facePoints, ...nf.vertices.map(id => getVertexPos(m, id))]),
+    )
+    if (coplanarNew.length < 2) continue
+
+    // The new faces must reach the old boundary everywhere: every vertex
+    // of the old face appears in one of the new faces.
+    const newVertexSet = new Set(coplanarNew.flatMap(nf => nf.vertices))
+    if (!face.vertices.every(v => newVertexSet.has(v))) continue
+
+    // The new faces must exactly tile the old area.
+    const faceArea = polygonArea(facePoints)
+    const sumArea = coplanarNew.reduce(
+      (sum, nf) => sum + polygonArea(nf.vertices.map(id => getVertexPos(m, id))),
+      0,
+    )
+    if (Math.abs(sumArea - faceArea) > Math.max(1e-6, faceArea * 1e-4)) continue
+
+    m = removeFace(m, fid)
   }
 
   return m

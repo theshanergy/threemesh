@@ -25,19 +25,19 @@ import {
   addFace,
   findEdge,
   getOrCreateVerticesBatch,
-  getVertexPos,
-  removeFace,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
-import { runFaceDetection } from './FaceDetection'
+import { removePartitionedFaces, runFaceDetection } from './FaceDetection'
 import { findFaceIdByCycle } from './SpatialIndex'
-import { arePointsCoplanar, polygonArea } from '@/utils/math3d'
 
 export interface CommitLoopOptions {
   /** Soft flag applied to newly created loop edges (circle/polygon segments). */
   soft?: boolean
   /** Smooth flag applied to newly created loop edges. */
   smooth?: boolean
+  /** Curve flag (arc/circle/polygon perimeter segments) — visible edges
+   *  that extrusion treats as curve-like (see Edge.curve). */
+  curve?: boolean
   /** Layer for new entities. Defaults to the model's active layer. */
   layerId?: string
 }
@@ -105,6 +105,7 @@ export function commitLoop(
     const [nm, eid] = addEdge(m, a, b, {
       soft: opts.soft ?? false,
       smooth: opts.smooth ?? false,
+      curve: opts.curve ?? false,
       layerId: opts.layerId,
     })
     m = nm
@@ -179,6 +180,7 @@ export function commitChain(
     const [nm] = addEdge(m, a, b, {
       soft: opts.soft ?? false,
       smooth: opts.smooth ?? false,
+      curve: opts.curve ?? false,
       layerId: opts.layerId,
     })
     m = nm
@@ -194,59 +196,4 @@ export function commitChain(
  *  P4.2: O(1) amortized via the identity-cached face cycle-key map. */
 function findFaceForCycle(model: SceneModel, cycle: string[]): string | null {
   return findFaceIdByCycle(model.faces, cycle)
-}
-
-/**
- * Remove pre-existing faces that are exactly tiled by the faces created in
- * this commit. This happens when a loop touches a host face's boundary:
- * cycle detection creates both the loop's face and the remainder region,
- * but the original full-size host face survives underneath. Conditions are
- * deliberately strict — coplanarity, boundary coverage, and area equality —
- * so nothing is removed unless the new faces fully replace it.
- */
-function removePartitionedFaces(
-  model: SceneModel,
-  preExistingIds: Set<string>,
-  newFaceIds: string[],
-): SceneModel {
-  let m = model
-  const newFaces = newFaceIds.map(id => m.faces[id]).filter(Boolean)
-  // A partition needs at least two pieces (loop face + remainder).
-  if (newFaces.length < 2) return m
-
-  // P4.2: cheap necessary-condition prefilter — a tiled face's every vertex
-  // must appear in some new face, so any face with an unshared vertex is
-  // skipped before the per-vertex position/coplanarity work below.
-  const allNewVertexSet = new Set(newFaces.flatMap(nf => nf.vertices))
-
-  for (const fid of preExistingIds) {
-    const face = m.faces[fid]
-    if (!face) continue
-    if (!face.vertices.every(v => allNewVertexSet.has(v))) continue
-
-    const facePoints = face.vertices.map(id => getVertexPos(m, id))
-
-    // Only new faces coplanar with this face can tile it.
-    const coplanarNew = newFaces.filter(nf =>
-      arePointsCoplanar([...facePoints, ...nf.vertices.map(id => getVertexPos(m, id))]),
-    )
-    if (coplanarNew.length < 2) continue
-
-    // The new faces must reach the old boundary everywhere: every vertex
-    // of the old face appears in one of the new faces.
-    const newVertexSet = new Set(coplanarNew.flatMap(nf => nf.vertices))
-    if (!face.vertices.every(v => newVertexSet.has(v))) continue
-
-    // The new faces must exactly tile the old area.
-    const faceArea = polygonArea(facePoints)
-    const sumArea = coplanarNew.reduce(
-      (sum, nf) => sum + polygonArea(nf.vertices.map(id => getVertexPos(m, id))),
-      0,
-    )
-    if (Math.abs(sumArea - faceArea) > Math.max(1e-6, faceArea * 1e-4)) continue
-
-    m = removeFace(m, fid)
-  }
-
-  return m
 }

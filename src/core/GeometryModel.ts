@@ -213,6 +213,7 @@ export function addEdge(
     smooth: opts.smooth ?? false,
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
+    ...(opts.curve ? { curve: true } : {}),
   }
   const edges = { ...model.edges, [id]: edge }
   if (isSpatialIndexingEnabled()) {
@@ -608,10 +609,10 @@ export function splitEdgeAtVertex(
   const { [edgeId]: _removed, ...edges } = model.edges
   let m: SceneModel = { ...model, edges }
 
-  // Add two replacement half-edges (inherit soft/smooth/layer)
-  const [m1] = addEdge(m, v1, midVertexId, { soft: edge.soft, smooth: edge.smooth, layerId: edge.layerId })
+  // Add two replacement half-edges (inherit soft/smooth/curve/layer)
+  const [m1] = addEdge(m, v1, midVertexId, { soft: edge.soft, smooth: edge.smooth, curve: edge.curve, layerId: edge.layerId })
   m = m1
-  const [m2] = addEdge(m, midVertexId, v2, { soft: edge.soft, smooth: edge.smooth, layerId: edge.layerId })
+  const [m2] = addEdge(m, midVertexId, v2, { soft: edge.soft, smooth: edge.smooth, curve: edge.curve, layerId: edge.layerId })
   m = m2
 
   // Update faces: wherever consecutive vertices (v1,v2) or (v2,v1) appear,

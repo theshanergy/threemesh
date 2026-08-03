@@ -84,8 +84,9 @@ export class PolygonTool extends BaseTool {
     const points = planeRingPoints(plane, center, radius, this.sides)
 
     // Integrate with existing geometry: split crossed edges, dedupe edges,
-    // subdivide/create faces via face detection. Polygon edges stay soft.
-    this.applyEdit(m => commitLoop(m, points, { soft: true }).model)
+    // subdivide/create faces via face detection. Perimeter edges are curve
+    // segments (visible, but extrude with smooth walls).
+    this.applyEdit(m => commitLoop(m, points, { curve: true }).model)
     store.pushToHistory('Draw Polygon')
 
     // Retain params so a typed radius / side count can re-apply
@@ -119,7 +120,7 @@ export class PolygonTool extends BaseTool {
       if (this.lastCommit) {
         const { plane, center, radius, historyIndex } = this.lastCommit
         const points = planeRingPoints(plane, center, radius, this.sides)
-        const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { soft: true }).model)
+        const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { curve: true }).model)
         if (!ok) return false
       }
       return true
@@ -143,7 +144,7 @@ export class PolygonTool extends BaseTool {
     if (this.lastCommit) {
       const { plane, center, historyIndex } = this.lastCommit
       const points = planeRingPoints(plane, center, radius, this.sides)
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { soft: true }).model)
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Polygon', base => commitLoop(base, points, { curve: true }).model)
       if (!ok) return false
       this.lastCommit = { plane, center, radius, historyIndex }
       useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)

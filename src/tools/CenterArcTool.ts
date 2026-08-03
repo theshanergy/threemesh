@@ -217,7 +217,9 @@ export class CenterArcTool extends BaseTool {
     if (this.pie) {
       return commitLoop(model, [params.center, ...points]).model
     }
-    const res = commitChain(model, points, { soft: true })
+    // curve (NOT soft): see ArcTool.buildArcModel — soft edges render
+    // invisible, curve edges stay visible but extrude with smooth walls.
+    const res = commitChain(model, points, { curve: true })
     return res.changed ? res.model : null
   }
 

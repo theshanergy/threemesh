@@ -25,6 +25,7 @@ import {
   cloneModel,
 } from '@/core/GeometryModel'
 import { runFaceDetection } from '@/core/FaceDetection'
+import { clearInferenceMemory } from '@/core/InferenceEngine'
 import { updateEdges, softenEdgesByAngle } from '@/core/SoftenEdges'
 import { moveSelection, rotateSelection, scaleSelection, pushPullFace } from '@/core/Operations'
 import { makeGroup, makeComponent, explodeInstance, duplicateInstance } from '@/core/GroupOperations'
@@ -769,6 +770,10 @@ export const useSceneStore = create<SceneState>()(
     },
 
     loadModel(model) {
+      // Hover-encouraged inference anchors reference the OLD model's
+      // geometry — a From-Point snap against a replaced model would infer
+      // from phantom positions.
+      clearInferenceMemory()
       set({
         model,
         selection: { ids: [], mode: 'entity' },
@@ -789,6 +794,7 @@ export const useSceneStore = create<SceneState>()(
     },
 
     resetModel() {
+      clearInferenceMemory() // see loadModel — anchors point at deleted geometry
       const model = createEmptyModel()
       set({
         model,

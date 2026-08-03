@@ -12,6 +12,7 @@ import { copySelectionToClipboard, cutSelection, pasteClipboard, hasClipboardCon
 import { hideSelection, unhideAll, unhideLast, hasLastHidden, hasHiddenEntities } from '@/core/Visibility'
 import { collectSelectableIds } from '@/core/InferenceEngine'
 import { showPromptDialog } from '@/store/dialogStore'
+import { useSafeTriangle } from '@/hooks/useSafeTriangle'
 
 interface MenuItem {
 	label?: string
@@ -23,60 +24,83 @@ interface MenuItem {
 	checked?: boolean
 }
 
-interface MenuItemProps {
-	item: MenuItem
+interface MenuListProps {
+	items: MenuItem[]
 	onClose: () => void
 }
 
-const MenuItemComp: React.FC<MenuItemProps> = ({ item, onClose }) => {
-	if (item.separator) return <div className='h-px bg-panel-border my-1 mx-2' />
-
-	// Submenu item — opens a nested dropdown to the right on hover
-	if (item.submenu) {
-		return (
-			<div className='relative group'>
-				<button
-					className={`
-	        w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
-	        ${item.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
-	      `}>
-					<span className='flex items-center gap-2'>
-						<span className='w-4 inline-flex justify-center' />
-						{item.label}
-					</span>
-					<span className='text-text-muted text-xs'>▸</span>
-				</button>
-				{!item.disabled && (
-					<div className='absolute left-full top-0 -mt-1.5 min-w-48 hidden group-hover:block bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl py-1.5'>
-						{item.submenu.map((sub, i) => (
-							<MenuItemComp key={i} item={sub} onClose={onClose} />
-						))}
-					</div>
-				)}
-			</div>
-		)
-	}
-
-	const handleClick = () => {
-		if (item.disabled) return
-		item.action?.()
-		onClose()
-	}
+/**
+ * One level of menu items. Flyout submenus are controlled (not CSS hover)
+ * through useSafeTriangle, so diagonal pointer travel toward an open submenu
+ * doesn't get hijacked by the sibling items it crosses. Nested levels recurse
+ * with their own hook instance.
+ */
+const MenuList: React.FC<MenuListProps> = ({ items, onClose }) => {
+	const { active, requestChange, openNow, cancelPending, onPointerMove, submenuRef } = useSafeTriangle<number>()
 
 	return (
-		<button
-			className={`
-        w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
-        ${item.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
-        ${item.checked ? 'font-medium text-accent-main' : ''}
-      `}
-			onClick={handleClick}>
-			<span className='flex items-center gap-2'>
-				<span className='w-4 inline-flex justify-center'>{item.checked ? '✓' : ''}</span>
-				{item.label}
-			</span>
-			{item.shortcut && <span className='text-text-muted text-xs tracking-wider'>{item.shortcut}</span>}
-		</button>
+		<div onPointerMove={onPointerMove}>
+			{items.map((item, i) => {
+				if (item.separator) return <div key={i} className='h-px bg-panel-border my-1 mx-2' />
+
+				// Submenu item — opens a nested dropdown to the right on hover
+				if (item.submenu) {
+					const isSubOpen = active === i && !item.disabled
+					return (
+						<div key={i} className='relative'>
+							<button
+								className={`
+			        w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
+			        ${item.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
+			        ${isSubOpen ? 'bg-item-hover' : ''}
+			      `}
+								onPointerEnter={(e) => requestChange(item.disabled ? null : i, e)}
+								onClick={() => {
+									if (!item.disabled) openNow(i)
+								}}>
+								<span className='flex items-center gap-2'>
+									<span className='w-4 inline-flex justify-center' />
+									{item.label}
+								</span>
+								<span className='text-text-muted text-xs'>▸</span>
+							</button>
+							{isSubOpen && (
+								<div
+									ref={submenuRef}
+									onPointerEnter={cancelPending}
+									className='absolute left-full top-0 -mt-1.5 min-w-48 bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl py-1.5'>
+									<MenuList items={item.submenu} onClose={onClose} />
+								</div>
+							)}
+						</div>
+					)
+				}
+
+				const handleClick = () => {
+					if (item.disabled) return
+					item.action?.()
+					onClose()
+				}
+
+				return (
+					<button
+						key={i}
+						className={`
+	        w-full text-left px-4 py-1.5 text-sm flex items-center justify-between gap-4 transition-colors
+	        ${item.disabled ? 'text-text-muted cursor-default' : 'text-text-main hover:bg-item-hover cursor-pointer'}
+	        ${item.checked ? 'font-medium text-accent-main' : ''}
+	      `}
+						onPointerEnter={(e) => requestChange(null, e)}
+						onClick={handleClick}>
+						<span className='flex items-center gap-2'>
+							<span className='w-4 inline-flex justify-center'>{item.checked ? '✓' : ''}</span>
+							{item.label}
+						</span>
+						{item.shortcut && <span className='text-text-muted text-xs tracking-wider'>{item.shortcut}</span>}
+					</button>
+				)
+			})}
+		</div>
 	)
 }
 
@@ -86,17 +110,19 @@ interface DropdownMenuProps {
 	isOpen: boolean
 	onOpen: () => void
 	onClose: () => void
+	/** Hover while another menu is open — standard menubar hover-switching. */
+	onHoverSwitch: () => void
 }
 
-const DropdownMenu: React.FC<DropdownMenuProps> = ({ label, items, isOpen, onOpen, onClose }) => {
+const DropdownMenu: React.FC<DropdownMenuProps> = ({ label, items, isOpen, onOpen, onClose, onHoverSwitch }) => {
 	const ref = useRef<HTMLDivElement>(null)
 
 	useEffect(() => {
-		const handleOutsideClick = (e: MouseEvent) => {
+		const handleOutsideClick = (e: PointerEvent) => {
 			if (ref.current && !ref.current.contains(e.target as Node)) onClose()
 		}
-		if (isOpen) document.addEventListener('mousedown', handleOutsideClick)
-		return () => document.removeEventListener('mousedown', handleOutsideClick)
+		if (isOpen) document.addEventListener('pointerdown', handleOutsideClick)
+		return () => document.removeEventListener('pointerdown', handleOutsideClick)
 	}, [isOpen, onClose])
 
 	return (
@@ -104,14 +130,18 @@ const DropdownMenu: React.FC<DropdownMenuProps> = ({ label, items, isOpen, onOpe
 			<button
 				className={`px-3 py-1.5 text-sm rounded-md transition-all duration-200
           ${isOpen ? 'bg-item-active text-text-main shadow-sm' : 'text-text-muted hover:bg-item-hover hover:text-text-main'}`}
-				onClick={isOpen ? onClose : onOpen}>
+				onClick={isOpen ? onClose : onOpen}
+				onPointerEnter={(e) => {
+					// Hover only opens while some menu is already open (handled by
+					// the parent). Touch taps go through onClick instead, otherwise
+					// the enter fired by the tap would open and the click re-close.
+					if (!isOpen && e.pointerType !== 'touch') onHoverSwitch()
+				}}>
 				{label}
 			</button>
 			{isOpen && (
 				<div className='absolute top-full left-0 mt-1 min-w-56 bg-panel-glass backdrop-blur-md border border-panel-border rounded-lg shadow-xl z-50 py-1.5'>
-					{items.map((item, i) => (
-						<MenuItemComp key={i} item={item} onClose={onClose} />
-					))}
+					<MenuList items={items} onClose={onClose} />
 				</div>
 			)}
 		</div>
@@ -228,6 +258,20 @@ export const MenuBar: React.FC = () => {
 	const zoomExtents = useCallback(() => {
 		getViewportRenderer()?.cameraController.zoomExtents(null)
 	}, [])
+
+	// Escape closes the open menu — capture phase + stopPropagation so the
+	// global tool-shortcut handler (Viewport) doesn't also act on the key
+	// while the menu owns it (same ownership rule as ContextMenu / modals).
+	useEffect(() => {
+		if (openMenu === null) return
+		const handleKeyDown = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return
+			e.stopPropagation()
+			setOpenMenu(null)
+		}
+		window.addEventListener('keydown', handleKeyDown, true)
+		return () => window.removeEventListener('keydown', handleKeyDown, true)
+	}, [openMenu])
 
 	// Warn before leaving the page with unsaved changes
 	useEffect(() => {
@@ -492,6 +536,9 @@ export const MenuBar: React.FC = () => {
 					isOpen={openMenu === menu.id}
 					onOpen={() => setOpenMenu(menu.id)}
 					onClose={() => setOpenMenu(null)}
+					// First menu opens on click; while any menu is open, hovering a
+					// different top-level button switches instantly.
+					onHoverSwitch={() => setOpenMenu((cur) => (cur === null ? cur : menu.id))}
 				/>
 			))}
 

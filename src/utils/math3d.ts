@@ -104,9 +104,41 @@ export function pointToPlaneDistance(point: Vec3, plane: Plane): number {
 
 export function arePointsCoplanar(points: Vec3[], eps = 1e-4): boolean {
   if (points.length <= 3) return true
-  const plane = planeFromPoints(points.slice(0, 3))
-  if (!plane) return false
-  return points.every(p => Math.abs(pointToPlaneDistance(p, plane)) < eps)
+
+  // Build the test plane from a ROBUST basis, not points[0..2]: once split
+  // vertices are inserted into a face loop, the first three points are often
+  // collinear (all on one boundary edge), which would degenerate the plane
+  // and wrongly report "not coplanar" for a perfectly flat loop.
+  const p0 = points[0]
+
+  // Farthest point from p0 spans the longest available baseline.
+  let p1 = p0
+  let bestD = 0
+  for (const p of points) {
+    const d = vec3Dot(vec3Sub(p, p0), vec3Sub(p, p0))
+    if (d > bestD) {
+      bestD = d
+      p1 = p
+    }
+  }
+  if (bestD < 1e-20) return true // all points coincident
+
+  // Point with the largest deviation from the p0→p1 line.
+  const base = vec3Sub(p1, p0)
+  let normal: Vec3 = [0, 0, 0]
+  let bestCross = 0
+  for (const p of points) {
+    const c = vec3Cross(base, vec3Sub(p, p0))
+    const len = vec3Dot(c, c)
+    if (len > bestCross) {
+      bestCross = len
+      normal = c
+    }
+  }
+  if (bestCross < 1e-20) return true // all points collinear
+
+  const n = vec3Normalize(normal)
+  return points.every(p => Math.abs(vec3Dot(n, vec3Sub(p, p0))) < eps)
 }
 
 export function projectPointOntoPlane(point: Vec3, plane: Plane): Vec3 {

@@ -15,6 +15,14 @@ export interface Edge {
 	smooth: boolean
 	layerId: string
 	hidden: boolean
+	/**
+	 * Segment of a drawn curve (arc/circle/polygon perimeter). Curve edges
+	 * render and pick like normal edges — unlike `soft`, which hides the
+	 * line — but extrusion treats them as curve-like, so the vertical side
+	 * edges of a pushed/pulled curve-bounded face become soft+smooth
+	 * (SketchUp curve semantics). Optional: absent means false.
+	 */
+	curve?: boolean
 }
 
 export interface Face {

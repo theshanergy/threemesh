@@ -87,9 +87,10 @@ export class CircleTool extends BaseTool {
     const store = useSceneStore.getState()
 
     // Integrate with existing geometry: split crossed edges, dedupe edges,
-    // subdivide/create faces via face detection. Circle edges stay soft.
+    // subdivide/create faces via face detection. Perimeter edges are curve
+    // segments (visible, but extrude with smooth walls).
     const points = planeRingPoints(plane, center, radius, this.segments)
-    this.applyEdit(m => commitLoop(m, points, { soft: true }).model)
+    this.applyEdit(m => commitLoop(m, points, { curve: true }).model)
     store.pushToHistory('Draw Circle')
 
     // Retain params so a typed radius / segment count can re-apply
@@ -120,7 +121,7 @@ export class CircleTool extends BaseTool {
       if (this.lastCommit) {
         const { plane, center, radius, historyIndex } = this.lastCommit
         const points = planeRingPoints(plane, center, radius, this.segments)
-        const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { soft: true }).model)
+        const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
         if (!ok) return false
       }
       return true
@@ -144,7 +145,7 @@ export class CircleTool extends BaseTool {
     if (this.lastCommit) {
       const { plane, center, historyIndex } = this.lastCommit
       const points = planeRingPoints(plane, center, radius, this.segments)
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { soft: true }).model)
+      const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
       if (!ok) return false
       this.lastCommit = { plane, center, radius, historyIndex }
       useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
