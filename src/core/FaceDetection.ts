@@ -13,7 +13,9 @@ import {
   removeFace,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
-import { arePointsCoplanar, polygonArea } from '@/utils/math3d'
+import { arePointsCoplanar, pointInPlanarPolygon, polygonArea, polygonCentroid } from '@/utils/math3d'
+import type { Vec3 } from '@/types'
+import { attachIslandFace, resolveLoopPositions } from './FaceGeometry'
 import { canonicalCycleKey, findFaceIdByCycle, getVertexEdgesIndex } from './SpatialIndex'
 
 // Re-export: canonicalCycleKey historically lived here (CommitGeometry and
@@ -48,12 +50,42 @@ export function detectFacesAfterEdge(
     if (!arePointsCoplanar(points)) continue
     if (!isCycleEnclosed(updatedModel, cycle)) continue
     if (findFaceIdByCycle(updatedModel.faces, cycle) !== null) continue
+    // P0.4 hole support: a cycle that would partially re-tile a HOLED face
+    // (chord-chain across it) is skipped — see cycleBlockedByHoledHost.
+    if (cycleBlockedByHoledHost(updatedModel, cycle, points)) continue
 
     const [newModel] = addFace(updatedModel, cycle)
     updatedModel = newModel
   }
 
   return updatedModel
+}
+
+/**
+ * True when the cycle shares at least one vertex with a coplanar face that
+ * HAS hole loops and lies inside that face's outer boundary. Such a cycle is
+ * a partial re-tiling of the holed face (a chord/chain split): the split
+ * path refuses holed faces when a hole would be crossed (splitFaceWithEdge),
+ * and creating the covering cycle faces here would stack solid faces over
+ * the holes — so those cycles are skipped too. Annotated limitation: the
+ * chain-closed region on a holed face stays un-subdivided (loose edges).
+ * Island cycles (no shared vertices) are unaffected.
+ */
+function cycleBlockedByHoledHost(model: SceneModel, cycle: string[], points: Vec3[]): boolean {
+  const cycleSet = new Set(cycle)
+  const centroid = polygonCentroid(points)
+  for (const host of Object.values(model.faces)) {
+    if (!host.holes || host.holes.length === 0) continue
+    const shares =
+      host.vertices.some(v => cycleSet.has(v)) ||
+      host.holes.some(loop => loop.some(v => cycleSet.has(v)))
+    if (!shares) continue
+    const hostPts = resolveLoopPositions(model, host.vertices)
+    if (!hostPts) continue
+    if (!arePointsCoplanar([...hostPts, ...points])) continue
+    if (pointInPlanarPolygon(centroid, hostPts, host.normal as Vec3)) return true
+  }
+  return false
 }
 
 /**
@@ -214,13 +246,6 @@ export function splitFaceWithEdge(
   const bwd = (idx1 - idx2 + n) % n
   if (fwd <= 1 || bwd <= 1) return model
 
-  // Ensure the splitting edge exists in the model
-  let updatedModel = model
-  if (!findEdge(updatedModel, splitV1, splitV2)) {
-    const [m] = addEdge(updatedModel, splitV1, splitV2, { layerId: face.layerId })
-    updatedModel = m
-  }
-
   // Split the vertex loop into two new loops
   let i1 = idx1, i2 = idx2
   if (i1 > i2) [i1, i2] = [i2, i1]
@@ -228,17 +253,45 @@ export function splitFaceWithEdge(
   const loop1 = verts.slice(i1, i2 + 1)
   const loop2 = [...verts.slice(i2), ...verts.slice(0, i1 + 1)]
 
+  // P0.4 hole support: distribute each hole loop to the half that fully
+  // contains it. A chord that would CROSS a hole (the hole is not fully
+  // inside either half) refuses the whole split and keeps the face intact —
+  // splitting the outer loop while a hole straddles the chord would produce
+  // solid faces covering the hole (annotated limitation).
+  const holes1: string[][] = []
+  const holes2: string[][] = []
+  if (face.holes && face.holes.length > 0) {
+    const pts1 = resolveLoopPositions(model, loop1)
+    const pts2 = resolveLoopPositions(model, loop2)
+    if (!pts1 || !pts2) return model
+    const normal = face.normal as Vec3
+    for (const hole of face.holes) {
+      const holePts = resolveLoopPositions(model, hole)
+      if (!holePts) continue // broken loop — drop it with the split
+      if (holePts.every(p => pointInPlanarPolygon(p, pts1, normal))) holes1.push(hole)
+      else if (holePts.every(p => pointInPlanarPolygon(p, pts2, normal))) holes2.push(hole)
+      else return model // chord crosses the hole — refuse the split
+    }
+  }
+
+  // Ensure the splitting edge exists in the model
+  let updatedModel = model
+  if (!findEdge(updatedModel, splitV1, splitV2)) {
+    const [m] = addEdge(updatedModel, splitV1, splitV2, { layerId: face.layerId })
+    updatedModel = m
+  }
+
   // Remove old face
   const { [faceId]: _, ...faces } = updatedModel.faces
   updatedModel = { ...updatedModel, faces }
 
-  // Add two new faces
+  // Add two new faces (each carrying the holes it contains)
   if (loop1.length >= 3) {
-    const [m1] = addFace(updatedModel, loop1, { materialId: face.materialId, layerId: face.layerId })
+    const [m1] = addFace(updatedModel, loop1, { materialId: face.materialId, layerId: face.layerId, holes: holes1 })
     updatedModel = m1
   }
   if (loop2.length >= 3) {
-    const [m2] = addFace(updatedModel, loop2, { materialId: face.materialId, layerId: face.layerId })
+    const [m2] = addFace(updatedModel, loop2, { materialId: face.materialId, layerId: face.layerId, holes: holes2 })
     updatedModel = m2
   }
 
@@ -357,6 +410,17 @@ export function runFaceDetection(
   const newFaceIds = Object.keys(m.faces).filter(id => !facesBeforeSplit.has(id))
   m = removePartitionedFaces(m, facesBeforeSplit, newFaceIds)
 
+  // Step 4 (P0.4 hole support): a surviving new face that is a coplanar
+  // ISLAND strictly inside an existing face (no boundary contact) adds its
+  // loop as a HOLE of that host — the island face stays on top, the host
+  // stops covering the island region (SketchUp behavior, no z-fighting).
+  // Runs here so both the closed-loop tools (circle/rect via commitLoop) and
+  // open-chain tools that close a loop (arc pairs/lines/freehand via
+  // commitChain) get island handling.
+  for (const fid of newFaceIds) {
+    if (m.faces[fid]) m = attachIslandFace(m, fid).model
+  }
+
   return m
 }
 
@@ -387,6 +451,10 @@ export function removePartitionedFaces(
   for (const fid of preExistingIds) {
     const face = m.faces[fid]
     if (!face) continue
+    // P0.4 hole support: a HOLED face is never re-tiled — its area math
+    // excludes the holes and replacing it with solid tiles would cover them
+    // (splitFaceWithEdge handles holed splits; cycle re-tiling is blocked).
+    if (face.holes && face.holes.length > 0) continue
     if (!face.vertices.every(v => allNewVertexSet.has(v))) continue
 
     const facePoints = face.vertices.map(id => getVertexPos(m, id))

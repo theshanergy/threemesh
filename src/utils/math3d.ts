@@ -285,6 +285,68 @@ function isEar(a: Vec3, b: Vec3, c: Vec3, points: Vec3[], remaining: number[], n
   return true
 }
 
+/**
+ * Triangulate a planar polygon WITH hole loops (P0.4 island support).
+ * Projects outer + hole points into the plane basis (buildPlaneAxes) and runs
+ * THREE.ShapeUtils.triangulateShape (earcut — winding-agnostic for both the
+ * contour and the holes). Returns flat triangle indices into the CONCATENATED
+ * point array [outer..., hole0..., hole1..., ...]. Callers must pre-filter
+ * hole loops to length >= 3 so the concatenation offsets line up. Falls back
+ * to the legacy ear-clipper when there are no holes (identical output).
+ */
+export function triangulateWithHoles(outer: Vec3[], holes: Vec3[][], normal?: Vec3): number[] {
+  if (holes.length === 0) return triangulate(outer)
+  if (outer.length < 3) return []
+
+  const n = normal && vec3Length(normal) > 0.5 ? normal : polygonNormal(outer)
+  const { xAxis, yAxis } = buildPlaneAxes(n)
+  const origin = outer[0]
+  const to2D = (p: Vec3): THREE.Vector2 => {
+    const d = vec3Sub(p, origin)
+    return new THREE.Vector2(vec3Dot(d, xAxis), vec3Dot(d, yAxis))
+  }
+
+  const contour = outer.map(to2D)
+  const holes2D = holes.map(h => h.map(to2D))
+  try {
+    const tris = THREE.ShapeUtils.triangulateShape(contour, holes2D)
+    const indices: number[] = []
+    for (const t of tris) indices.push(t[0], t[1], t[2])
+    return indices
+  } catch {
+    // Degenerate input (self-intersecting hole, etc.) — render the outer
+    // loop solid rather than nothing.
+    return triangulate(outer)
+  }
+}
+
+/**
+ * Point-in-polygon by crossing parity for a planar polygon in 3D. The point
+ * is assumed to lie (approximately) on the polygon's plane; both are
+ * projected into the plane basis before the 2D parity test. Handles concave
+ * polygons. Points exactly ON the boundary are not guaranteed either way.
+ */
+export function pointInPlanarPolygon(point: Vec3, polygon: Vec3[], normal: Vec3): boolean {
+  if (polygon.length < 3) return false
+  const { xAxis, yAxis } = buildPlaneAxes(normal)
+  const origin = polygon[0]
+  const px = vec3Dot(vec3Sub(point, origin), xAxis)
+  const py = vec3Dot(vec3Sub(point, origin), yAxis)
+  let inside = false
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const di = vec3Sub(polygon[i], origin)
+    const dj = vec3Sub(polygon[j], origin)
+    const xi = vec3Dot(di, xAxis)
+    const yi = vec3Dot(di, yAxis)
+    const xj = vec3Dot(dj, xAxis)
+    const yj = vec3Dot(dj, yAxis)
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside
+    }
+  }
+  return inside
+}
+
 function pointInTriangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, normal: Vec3): boolean {
   const d1 = vec3Dot(vec3Cross(vec3Sub(b, a), vec3Sub(p, a)), normal)
   const d2 = vec3Dot(vec3Cross(vec3Sub(c, b), vec3Sub(p, b)), normal)

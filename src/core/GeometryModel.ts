@@ -178,7 +178,8 @@ export function removeVertex(model: SceneModel, id: string): SceneModel {
   const faces = Object.fromEntries(
     Object.entries(model.faces).filter(([, f]) => !f.vertices.includes(id)),
   )
-  return { ...model, vertices, edges, faces }
+  // Hole loops referencing the removed vertex heal back to solid (P0.4).
+  return pruneBrokenHoleLoops({ ...model, vertices, edges, faces })
 }
 
 export function moveVertex(model: SceneModel, id: string, newPos: Vec3): SceneModel {
@@ -249,7 +250,8 @@ export function removeEdge(model: SceneModel, id: string): SceneModel {
       return true
     }),
   )
-  return removeOrphanedVertices({ ...model, edges, faces })
+  // Hole loops referencing the removed edge heal back to solid (P0.4).
+  return removeOrphanedVertices(pruneBrokenHoleLoops({ ...model, edges, faces }))
 }
 
 export function findEdge(model: SceneModel, v1: string, v2: string): Edge | undefined {
@@ -295,6 +297,8 @@ export function addFace(
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
     reversed: opts.reversed ?? false,
+    // Hole loops (P0.4 island support) — copied defensively; empty = solid.
+    ...(opts.holes && opts.holes.length > 0 ? { holes: opts.holes.map(l => [...l]) } : {}),
   }
   const faces = { ...model.faces, [id]: face }
   // P4.2: keep a cached cycle-key map live across the addition.
@@ -502,7 +506,63 @@ export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
       return true
     }),
   )
-  return removeOrphanedVertices({ ...m, vertices, edges, faces })
+  // Hole loops whose boundary lost an edge/vertex heal back to solid (P0.4)
+  // BEFORE orphan cleanup, so their vertices don't survive on a stale loop.
+  return removeOrphanedVertices(pruneBrokenHoleLoops({ ...m, vertices, edges, faces }))
+}
+
+/**
+ * Drop hole loops whose ring is no longer intact — a hole boundary edge or
+ * vertex was removed, so the host face heals back to solid (SketchUp parity:
+ * deleting the island's boundary edge removes both the island face and the
+ * hole). The island FACE itself dies through the normal face-uses-removed-
+ * edge filters; this covers the hole record on the host. (P0.4)
+ */
+export function pruneBrokenHoleLoops(model: SceneModel): SceneModel {
+  let faces: Record<string, Face> | null = null
+  for (const face of Object.values(model.faces)) {
+    const holes = face.holes
+    if (!holes || holes.length === 0) continue
+    const kept = holes.filter(loop => {
+      if (loop.length < 3) return false
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i]
+        const b = loop[(i + 1) % loop.length]
+        if (!model.vertices[a]) return false
+        if (!findEdge(model, a, b)) return false
+      }
+      return true
+    })
+    if (kept.length === holes.length) continue
+    if (!faces) faces = { ...model.faces }
+    const { holes: _dropped, ...rest } = face
+    faces[face.id] = kept.length > 0 ? { ...rest, holes: kept } : (rest as Face)
+  }
+  return faces ? { ...model, faces } : model
+}
+
+/**
+ * Map a face's hole loops through a vertex-id map (copy/paste/group paths).
+ * Loops with any unmapped vertex are dropped — the hole's boundary geometry
+ * wasn't part of the transfer, so the copy heals solid. (P0.4)
+ */
+export function mapFaceHoles(face: Face, vidMap: Map<string, string>): string[][] | undefined {
+  if (!face.holes || face.holes.length === 0) return undefined
+  const out: string[][] = []
+  for (const loop of face.holes) {
+    const mapped: string[] = []
+    let ok = true
+    for (const vid of loop) {
+      const nid = vidMap.get(vid)
+      if (!nid) {
+        ok = false
+        break
+      }
+      mapped.push(nid)
+    }
+    if (ok && new Set(mapped).size >= 3) out.push(mapped)
+  }
+  return out.length > 0 ? out : undefined
 }
 
 /**
@@ -578,6 +638,11 @@ export function removeOrphanedVertices(model: SceneModel): SceneModel {
     for (const vid of face.vertices) {
       referencedVertexIds.add(vid)
     }
+    // Hole loop vertices count as referenced too (P0.4) — a live hole must
+    // never lose its ring vertices to orphan cleanup.
+    for (const loop of face.holes ?? []) {
+      for (const vid of loop) referencedVertexIds.add(vid)
+    }
   }
   const vertices = Object.fromEntries(
     Object.entries(model.vertices).filter(([id]) => referencedVertexIds.has(id)),
@@ -617,24 +682,45 @@ export function splitEdgeAtVertex(
 
   // Update faces: wherever consecutive vertices (v1,v2) or (v2,v1) appear,
   // insert midVertexId between them.  Build a fresh vertex list by scanning
-  // the entire loop so we never miss an occurrence.
-  const faces: Record<string, (typeof model.faces)[string]> = {}
-  for (const face of Object.values(m.faces)) {
-    const verts = face.vertices
-    const newVerts: string[] = []
+  // the entire loop so we never miss an occurrence. Hole loops (P0.4) get
+  // the same treatment so hole rings stay edge-consistent after splits.
+  const insertMid = (loop: string[]): string[] | null => {
+    const out: string[] = []
     let changed = false
-
-    for (let i = 0; i < verts.length; i++) {
-      const a = verts[i]
-      const b = verts[(i + 1) % verts.length]
-      newVerts.push(a)
+    for (let i = 0; i < loop.length; i++) {
+      const a = loop[i]
+      const b = loop[(i + 1) % loop.length]
+      out.push(a)
       if ((a === v1 && b === v2) || (a === v2 && b === v1)) {
-        newVerts.push(midVertexId)
+        out.push(midVertexId)
         changed = true
       }
     }
+    return changed ? out : null
+  }
 
-    faces[face.id] = changed ? { ...face, vertices: newVerts } : face
+  const faces: Record<string, (typeof model.faces)[string]> = {}
+  for (const face of Object.values(m.faces)) {
+    const newVerts = insertMid(face.vertices)
+    let newHoles: string[][] | null = null
+    if (face.holes && face.holes.length > 0) {
+      let holesChanged = false
+      const mapped = face.holes.map(loop => {
+        const split = insertMid(loop)
+        if (split) holesChanged = true
+        return split ?? loop
+      })
+      if (holesChanged) newHoles = mapped
+    }
+
+    faces[face.id] =
+      newVerts || newHoles
+        ? {
+            ...face,
+            vertices: newVerts ?? face.vertices,
+            ...(newHoles ? { holes: newHoles } : {}),
+          }
+        : face
   }
 
   return { ...m, faces }

@@ -39,14 +39,19 @@ export const COPLANAR_EPS = 0.001
  */
 export function buildEdgeFaceMap(geo: EdgeGeometrySource): Map<string, string[]> {
 	const map = new Map<string, string[]>()
-	for (const f of Object.values(geo.faces)) {
-		const verts = f.vertices
-		for (let i = 0; i < verts.length; i++) {
-			const k = edgeKey(verts[i], verts[(i + 1) % verts.length])
+	const addLoop = (faceId: string, loop: string[]): void => {
+		for (let i = 0; i < loop.length; i++) {
+			const k = edgeKey(loop[i], loop[(i + 1) % loop.length])
 			const arr = map.get(k)
-			if (arr) arr.push(f.id)
-			else map.set(k, [f.id])
+			if (arr) arr.push(faceId)
+			else map.set(k, [faceId])
 		}
+	}
+	for (const f of Object.values(geo.faces)) {
+		addLoop(f.id, f.vertices)
+		// Hole ring edges border the face too (P0.4) — doughnut caps count
+		// their hole boundaries for solid checks and smooth-shading unions.
+		for (const hole of f.holes ?? []) addLoop(f.id, hole)
 	}
 	return map
 }

@@ -22,7 +22,7 @@ import type { SceneModel, Vertex, Edge, Face, ComponentInstance, ComponentDefini
 import { genId } from '@/utils/id'
 import { useSceneStore } from '@/store/sceneStore'
 import { getFocusModel, withEditContext } from './EditContext'
-import { addEdge, addFace, findEdge, getOrCreateVertex } from './GeometryModel'
+import { addEdge, addFace, findEdge, getOrCreateVertex, mapFaceHoles } from './GeometryModel'
 import { getToolManager } from '@/utils/globals'
 
 /** Offset applied by a plain Paste so the copy is visibly distinct. */
@@ -83,13 +83,16 @@ export function copySelectionToClipboard(): boolean {
     else if (focus.vertices[id]) vertexIds.add(id)
     else if (focus.componentInstances[id]) instanceIds.add(id)
   }
-  // Faces bring bounding edges + vertices; edges bring endpoints.
+  // Faces bring bounding edges + vertices — outer boundary AND hole rings
+  // (P0.4), so a copied holed face keeps its hole; edges bring endpoints.
   for (const fid of faceIds) {
     const face = focus.faces[fid]
-    for (let i = 0; i < face.vertices.length; i++) {
-      vertexIds.add(face.vertices[i])
-      const e = findEdge(focus, face.vertices[i], face.vertices[(i + 1) % face.vertices.length])
-      if (e) edgeIds.add(e.id)
+    for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+      for (let i = 0; i < loop.length; i++) {
+        vertexIds.add(loop[i])
+        const e = findEdge(focus, loop[i], loop[(i + 1) % loop.length])
+        if (e) edgeIds.add(e.id)
+      }
     }
   }
   for (const eid of edgeIds) {
@@ -116,7 +119,11 @@ export function copySelectionToClipboard(): boolean {
   clipboard = {
     vertices: [...vertexIds].map(id => ({ ...focus.vertices[id] })),
     edges: [...edgeIds].map(id => ({ ...focus.edges[id] })).filter(e => e.id),
-    faces: [...faceIds].map(id => ({ ...focus.faces[id], vertices: [...focus.faces[id].vertices] })),
+    faces: [...faceIds].map(id => ({
+      ...focus.faces[id],
+      vertices: [...focus.faces[id].vertices],
+      ...(focus.faces[id].holes ? { holes: focus.faces[id].holes.map(l => [...l]) } : {}),
+    })),
     instances,
     definitions,
   }
@@ -166,7 +173,10 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
     referenced.add(e.v1)
     referenced.add(e.v2)
   }
-  for (const f of clip.faces) for (const vid of f.vertices) referenced.add(vid)
+  for (const f of clip.faces) {
+    for (const vid of f.vertices) referenced.add(vid)
+    for (const loop of f.holes ?? []) for (const vid of loop) referenced.add(vid)
+  }
   for (const v of clip.vertices) {
     const [nm, nid] = getOrCreateVertex(m, [v.x + delta[0], v.y + delta[1], v.z + delta[2]])
     m = nm
@@ -195,6 +205,7 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
       layerId: f.layerId,
       hidden: f.hidden,
       reversed: f.reversed,
+      holes: mapFaceHoles(f, vidMap), // P0.4 — holes survive paste
     })
     m = nm
     newIds.push(nid)

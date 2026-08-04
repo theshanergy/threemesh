@@ -17,6 +17,7 @@ import {
   getFaceVertexPositions,
   getFacesForVertexPair,
   moveVertices,
+  mapFaceHoles,
 } from './GeometryModel'
 import {
   vec3Add,
@@ -25,6 +26,8 @@ import {
   vec3Sub,
   vec3Dot,
   vec3Cross,
+  polygonNormal,
+  pointInPlanarPolygon,
 } from '@/utils/math3d'
 import {
   translateInstances,
@@ -130,11 +133,74 @@ export function pushPullFace(
     m = m3
   }
 
-  // Create new top face (reversed winding relative to original)
+  // P0.4 hole support: extrude every hole ring too (doughnut walls) and
+  // carry the holes onto the new top cap. Hole loop winding is arbitrary in
+  // the data model, so each ring is first normalized to the OUTER loop's
+  // winding (loop normal parallel to the face normal); hole walls then wind
+  // OPPOSITE the outer walls so their normals face into the cavity (outward
+  // from the solid material).
+  const holeLoops = (face.holes ?? []).filter(
+    loop => loop.length >= 3 && loop.every(v => !!model.vertices[v]),
+  )
+  const topHoleLoops: string[][] = []
+  for (const rawLoop of holeLoops) {
+    const rawPts = rawLoop.map(v => getVertexPos(model, v))
+    const sameWinding = vec3Dot(polygonNormal(rawPts), normal) > 0
+    const ring = sameWinding ? rawLoop : [...rawLoop].reverse()
+    const hn = ring.length
+
+    const srcHoleEdges: (Edge | undefined)[] = ring.map((v1, i) =>
+      findEdge(model, v1, ring[(i + 1) % hn]),
+    )
+    const holeVerticalSmooth = (i: number): boolean =>
+      isCurve(srcHoleEdges[(i - 1 + hn) % hn]) && isCurve(srcHoleEdges[i])
+
+    // Offset ring vertices
+    const topIds: string[] = []
+    for (const vid of ring) {
+      const p = vec3Add(getVertexPos(m, vid), offset)
+      const [nm, nid] = addVertex(m, p[0], p[1], p[2])
+      m = nm
+      topIds.push(nid)
+    }
+
+    // Top hole-ring edges (inherit source ring edge flags)
+    for (let i = 0; i < hn; i++) {
+      const [nm] = addEdge(m, topIds[i], topIds[(i + 1) % hn], {
+        layerId: face.layerId,
+        soft: srcHoleEdges[i]?.soft ?? false,
+        smooth: srcHoleEdges[i]?.smooth ?? false,
+        curve: srcHoleEdges[i]?.curve ?? false,
+      })
+      m = nm
+    }
+
+    // Hole wall faces + vertical edges (smooth along curve rings)
+    for (let i = 0; i < hn; i++) {
+      const v1 = ring[i]
+      const v2 = ring[(i + 1) % hn]
+      const v3 = topIds[(i + 1) % hn]
+      const v4 = topIds[i]
+      const s1 = holeVerticalSmooth(i)
+      const s2 = holeVerticalSmooth((i + 1) % hn)
+      const [m1] = addEdge(m, v1, v4, { layerId: face.layerId, soft: s1, smooth: s1 })
+      m = m1
+      const [m2] = addEdge(m, v2, v3, { layerId: face.layerId, soft: s2, smooth: s2 })
+      m = m2
+      const sideVerts = distance > 0 ? [v1, v4, v3, v2] : [v1, v2, v3, v4]
+      const [m3] = addFace(m, sideVerts, { materialId: face.materialId, layerId: face.layerId })
+      m = m3
+    }
+
+    topHoleLoops.push(topIds)
+  }
+
+  // Create new top face (reversed winding relative to original), carrying
+  // the extruded hole rings (P0.4).
   const [m4, newFaceId] = addFace(
     m,
     distance > 0 ? [...newVertexIds] : [...newVertexIds].reverse(),
-    { materialId: face.materialId, layerId: face.layerId },
+    { materialId: face.materialId, layerId: face.layerId, holes: topHoleLoops },
   )
   m = m4
 
@@ -175,7 +241,7 @@ export function pushPullFace(
     m = reverseFace(m, faceId)
   }
 
-  return { model: m, newFaceId, movedVertexIds: newVertexIds }
+  return { model: m, newFaceId, movedVertexIds: [...newVertexIds, ...topHoleLoops.flat()] }
 }
 
 // ─── Selection Vertex Gathering ────────────────────────────────────────────────────
@@ -371,10 +437,14 @@ function copySelectionTransformed(
   }
   for (const fid of faceIds) {
     const face = model.faces[fid]
-    for (let i = 0; i < face.vertices.length; i++) {
-      vertexIds.add(face.vertices[i])
-      const e = findEdge(model, face.vertices[i], face.vertices[(i + 1) % face.vertices.length])
-      if (e) edgeIds.add(e.id)
+    // Outer boundary AND hole rings (P0.4) — a copied holed face brings its
+    // hole boundary geometry so the copy keeps the hole.
+    for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+      for (let i = 0; i < loop.length; i++) {
+        vertexIds.add(loop[i])
+        const e = findEdge(model, loop[i], loop[(i + 1) % loop.length])
+        if (e) edgeIds.add(e.id)
+      }
     }
   }
   for (const eid of edgeIds) {
@@ -422,6 +492,9 @@ function copySelectionTransformed(
       layerId: f.layerId,
       hidden: f.hidden,
       reversed: f.reversed,
+      // Hole loops follow when their island geometry is part of the copy
+      // (P0.4); loops with uncopied vertices are dropped (copy heals solid).
+      holes: mapFaceHoles(f, vidMap),
     })
     m = nm
     newIds.push(nid)
@@ -564,8 +637,22 @@ export function offsetFaceComplete(
     m = nm
   }
 
-  // Inner face
-  const [nm2] = addFace(m, [...innerIds], { materialId: face.materialId, layerId: face.layerId })
+  // Inner face. P0.4 hole support: hole loops carry over when they remain
+  // strictly inside the offset boundary; loops that would touch or cross it
+  // are dropped (annotated limitation — matches "offset ignores holes" at
+  // aggressive inward offsets rather than producing corrupt geometry).
+  let innerHoles: string[][] | undefined
+  if (face.holes && face.holes.length > 0) {
+    const kept = face.holes.filter(loop =>
+      loop.length >= 3 &&
+      loop.every(vid => {
+        const v = m.vertices[vid]
+        return !!v && pointInPlanarPolygon([v.x, v.y, v.z], offsetPoints, normal)
+      }),
+    )
+    innerHoles = kept.length > 0 ? kept : undefined
+  }
+  const [nm2] = addFace(m, [...innerIds], { materialId: face.materialId, layerId: face.layerId, holes: innerHoles })
   m = nm2
 
   // Remove original face

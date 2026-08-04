@@ -28,6 +28,7 @@ import {
   splitAllEdgesAtVertex,
 } from './GeometryModel'
 import { removePartitionedFaces, runFaceDetection } from './FaceDetection'
+import { attachIslandFace } from './FaceGeometry'
 import { findFaceIdByCycle } from './SpatialIndex'
 
 export interface CommitLoopOptions {
@@ -126,6 +127,11 @@ export function commitLoop(
     m = nm
     loopFaceId = fid
     newFaceIds.push(fid)
+    // P0.4 hole support: the fallback face may be an island redrawn over
+    // pre-existing edges (face detection never ran) — attach it as a hole
+    // of its coplanar host. No-op when the host already carries the loop
+    // (shared vertices reject the attach).
+    m = attachIslandFace(m, fid).model
   }
 
   // 6. Drop pre-existing faces that the new faces exactly partition.

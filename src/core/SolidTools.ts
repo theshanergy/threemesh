@@ -46,8 +46,8 @@ import type {
 	Vec3,
 } from '@/types'
 import { genId } from '@/utils/id'
-import { triangulate } from '@/utils/math3d'
-import { getFaceVertexPositions, garbageCollectDefinitions } from '@/core/GeometryModel'
+import { garbageCollectDefinitions } from '@/core/GeometryModel'
+import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { IDENTITY_MAT4, getInstanceDefinition, instanceDisplayName } from '@/core/GroupOperations'
 import { buildEdgeFaceMap, dihedralBetween, COPLANAR_EPS, edgeKey } from '@/core/SoftenEdges'
 import { useSceneStore } from '@/store/sceneStore'
@@ -129,13 +129,14 @@ function instanceToCsgGeometry(def: ComponentDefinition, instance: ComponentInst
 	const coords: number[] = []
 	for (const face of Object.values(def.geometry.faces)) {
 		if (face.vertices.length < 3) continue
+		// P0.4 hole support: shared triangulation excludes hole regions.
 		let positions: Vec3[]
+		let indices: number[]
 		try {
-			positions = getFaceVertexPositions(def.geometry, face)
+			;({ positions, indices } = getFaceTriangulation(def.geometry, face))
 		} catch {
 			continue
 		}
-		const indices = triangulate(positions)
 		for (const idx of indices) {
 			v.set(positions[idx][0], positions[idx][1], positions[idx][2]).applyMatrix4(matrix)
 			coords.push(v.x, v.y, v.z)

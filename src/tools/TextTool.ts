@@ -16,8 +16,8 @@ import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { addTextAnnotation } from '@/core/Annotations'
-import { getFaceVertexPositions } from '@/core/GeometryModel'
-import { formatArea, formatLength, polygonArea, screenToNDC, toThree } from '@/utils/math3d'
+import { getFaceArea } from '@/core/FaceGeometry'
+import { formatArea, formatLength, screenToNDC, toThree } from '@/utils/math3d'
 import { showPromptDialog } from '@/store/dialogStore'
 
 export class TextTool extends BaseTool {
@@ -48,7 +48,8 @@ export class TextTool extends BaseTool {
 			const face = model.faces[inference.entityId]
 			if (face) {
 				try {
-					return formatArea(polygonArea(getFaceVertexPositions(model, face)))
+					// Outer loop minus hole loops (P0.4 island support).
+					return formatArea(getFaceArea(model, face))
 				} catch {
 					/* fall through to coordinates */
 				}

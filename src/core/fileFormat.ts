@@ -160,6 +160,17 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 			})
 			normal = polygonNormal(positions)
 		}
+		// Hole loops (P0.4 island support) — tolerant: absent = none; a loop
+		// must be an array of >= 3 string ids referencing existing vertices;
+		// malformed loops are dropped rather than failing the load.
+		const holes: string[][] = []
+		if (Array.isArray(f.holes)) {
+			for (const rawLoop of f.holes) {
+				if (!Array.isArray(rawLoop) || rawLoop.length < 3) continue
+				if (!rawLoop.every((vid) => typeof vid === 'string' && !!vertices[vid])) continue
+				holes.push([...(rawLoop as string[])])
+			}
+		}
 		faces[id] = {
 			id,
 			vertices: loop,
@@ -168,6 +179,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 			layerId: typeof f.layerId === 'string' ? f.layerId : '',
 			hidden: f.hidden === true,
 			reversed: f.reversed === true,
+			...(holes.length > 0 ? { holes } : {}),
 		}
 	}
 

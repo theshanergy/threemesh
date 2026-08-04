@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react'
 import { PanelContainer } from './PanelContainer'
 import { useSceneStore } from '@/store/sceneStore'
-import { formatArea, formatLength, polygonArea, vec3Distance } from '@/utils/math3d'
+import { formatArea, formatLength, vec3Distance } from '@/utils/math3d'
+import { getFaceArea } from '@/core/FaceGeometry'
 import { parseMeasurement } from '@/utils/measurement'
 import { instanceDisplayName, transformTranslation } from '@/core/GroupOperations'
 import { getFocusModel, countDefinitionInstances } from '@/core/EditContext'
+import { surfaceFaceIds } from '@/core/Connectivity'
 import { assignTagToEntities } from '@/core/Layers'
 import { setEntitiesHiddenWithHistory } from '@/core/Visibility'
 import type { SceneModel, Vec3 } from '@/types'
@@ -190,6 +192,38 @@ export const EntityInfo: React.FC = () => {
 
 	if (selectedIds.length > 1) {
 		const selectedEdgeIds = selectedIds.filter((id) => model.edges[id])
+
+		// SketchUp surface: a selection that is EXACTLY one complete soft-edge-
+		// welded face set reads as "Surface" with the summed (hole-aware) area.
+		const selectedFaceIds = selectedIds.filter((id) => model.faces[id])
+		if (selectedFaceIds.length === selectedIds.length) {
+			const surface = surfaceFaceIds(model, selectedFaceIds[0])
+			const isOneSurface =
+				surface.length === selectedFaceIds.length && selectedFaceIds.every((id) => surface.includes(id))
+			if (isOneSurface) {
+				const area = selectedFaceIds.reduce((sum, id) => sum + getFaceArea(model, model.faces[id]), 0)
+				return (
+					<PanelContainer title='Entity Info'>
+						<div className='px-4 py-3 space-y-1'>
+							<div className='text-xs font-semibold text-text-main mb-3 uppercase tracking-wider'>Surface</div>
+							<div className='flex justify-between items-start py-1.5 border-b border-panel-border/50'>
+								<span className='text-text-muted text-xs'>Faces</span>
+								<span className='text-text-main text-xs font-mono text-right'>{selectedFaceIds.length}</span>
+							</div>
+							<div className='flex justify-between items-start py-1.5'>
+								<span className='text-text-muted text-xs'>Area</span>
+								<span className='text-text-main text-xs font-mono text-right'>{formatArea(area)}</span>
+							</div>
+							<TagSelect ids={selectedIds} model={model} />
+							<div className='pt-2'>
+								<HiddenCheckbox ids={selectedIds} model={model} />
+							</div>
+						</div>
+					</PanelContainer>
+				)
+			}
+		}
+
 		return (
 			<PanelContainer title='Entity Info'>
 				<div className='px-4 py-4 text-xs text-text-main'>
@@ -273,7 +307,8 @@ export const EntityInfo: React.FC = () => {
 		const verts = face.vertices.map((vid) => model.vertices[vid])
 		const positions = verts.map((v) => [v.x, v.y, v.z] as Vec3)
 
-		const area = polygonArea(positions)
+		// Outer loop minus hole loops (P0.4 island support).
+		const area = getFaceArea(model, face)
 		// Perimeter = sum of boundary segment lengths (P3.5).
 		let perimeter = 0
 		for (let i = 0; i < positions.length; i++) {

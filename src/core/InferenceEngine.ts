@@ -22,9 +22,11 @@ import {
 	vec3Centroid,
 	rayFromCamera,
 	screenToNDC,
+	pointInPlanarPolygon,
 } from '@/utils/math3d'
 import { getModelAxes } from './Axes'
 import { getVertexPos, getFaceVertexPositions, GUIDE_EXTENT } from './GeometryModel'
+import { getFaceHoleLoops } from './FaceGeometry'
 import { makePointTransformer, IDENTITY_MAT4 } from './GroupOperations'
 import { polygonNormal } from '@/utils/math3d'
 import {
@@ -111,7 +113,7 @@ interface InstanceWorldGeometry {
 	instanceId: string
 	vertices: Vec3[]
 	edges: Array<[Vec3, Vec3]>
-	faces: Array<{ points: Vec3[]; normal: Vec3 }>
+	faces: Array<{ points: Vec3[]; normal: Vec3; holes: Vec3[][] }>
 }
 
 /**
@@ -211,7 +213,21 @@ function appendInstanceWorldGeometry(
 		const normal = polygonNormal(points)
 		const lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
 		if (lenSq < 0.5) continue
-		acc.faces.push({ points, normal })
+		// Hole loops transformed to world space too (P0.4) — instance face
+		// picks fall through holes like root faces. Broken loops are skipped.
+		const holes: Vec3[][] = []
+		for (const loop of f.holes ?? []) {
+			if (loop.length < 3) continue
+			const hpts: Vec3[] = []
+			let hok = true
+			for (const vid of loop) {
+				const p = worldPos.get(vid)
+				if (!p) { hok = false; break }
+				hpts.push(p)
+			}
+			if (hok) holes.push(hpts)
+		}
+		acc.faces.push({ points, normal, holes })
 	}
 
 	for (const child of Object.values(def.geometry.instances ?? {})) {
@@ -253,6 +269,8 @@ interface CachedEdge {
 interface CachedFace {
 	face: Face
 	points: Vec3[]
+	/** Resolved hole-loop positions (P0.4) — ray hits inside fall through. */
+	holes: Vec3[][]
 	min: Vec3
 	max: Vec3
 	layerVisible: boolean
@@ -344,7 +362,15 @@ function buildSnapCache(model: SceneModel): SnapCache {
 			min[i] -= 1e-6
 			max[i] += 1e-6
 		}
-		faces.push({ face, points, min, max, layerVisible: layerVisible(face.layerId), layerLocked: layerLocked(model, face.layerId) })
+		faces.push({
+			face,
+			points,
+			holes: getFaceHoleLoops(model, face).points,
+			min,
+			max,
+			layerVisible: layerVisible(face.layerId),
+			layerLocked: layerLocked(model, face.layerId),
+		})
 	}
 
 	const points: CachedPoint[] = []
@@ -678,8 +704,8 @@ export function computeConstrainedSnap(opts: {
 		const dist = vec3Dot(vec3Sub(center, startPoint), axis)
 		if (Math.abs(dist) < 1e-6) continue // skip coplanar with start
 
-		// Screen snap: check if mouse ray hits the face
-		const faceHit = intersectFace(mouseRay, facePoints, faceNormal)
+		// Screen snap: check if mouse ray hits the face (hole-aware — P0.4)
+		const faceHit = intersectFace(mouseRay, facePoints, faceNormal, false, getFaceHoleLoops(model, face).points)
 		const isScreenSnap = faceHit !== null
 
 		// Distance snap fallback
@@ -971,7 +997,7 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 	for (const f of cache.faces) {
 		if (f.face.hidden || !f.layerVisible) continue
 		if (!rayIntersectsBox(ray, f.min, f.max)) continue
-		const hit = intersectFace(ray, f.points, f.face.normal as Vec3)
+		const hit = intersectFace(ray, f.points, f.face.normal as Vec3, false, f.holes)
 		if (hit) {
 			return rememberResult({ type: 'onFace', position: hit, entityId: f.face.id, planeNormal: f.face.normal as Vec3 }, model)
 		}
@@ -983,7 +1009,7 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 	for (const inst of cache.instances) {
 		if (rayMissesSphere(ray, inst.center, inst.radius)) continue
 		for (const face of inst.faces) {
-			const hit = intersectFace(ray, face.points, face.normal)
+			const hit = intersectFace(ray, face.points, face.normal, false, face.holes)
 			if (hit) {
 				return rememberResult({ type: 'onFace', position: hit, entityId: inst.instanceId, planeNormal: face.normal }, model)
 			}
@@ -1451,7 +1477,7 @@ function intersectGroundPlane(ray: { origin: Vec3; direction: Vec3 }): Vec3 | nu
 	return [ray.origin[0] + ray.direction[0] * t, 0, ray.origin[2] + ray.direction[2] * t]
 }
 
-function intersectFace(ray: { origin: Vec3; direction: Vec3 }, facePoints: Vec3[], normal: Vec3, doubleSided = false): Vec3 | null {
+function intersectFace(ray: { origin: Vec3; direction: Vec3 }, facePoints: Vec3[], normal: Vec3, doubleSided = false, holes?: Vec3[][]): Vec3 | null {
 	const d = vec3Dot(normal, ray.direction)
 	if (Math.abs(d) < 1e-10) return null
 
@@ -1465,6 +1491,14 @@ function intersectFace(ray: { origin: Vec3; direction: Vec3 }, facePoints: Vec3[
 	const hit: Vec3 = [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t]
 
 	if (!isPointInPolygon(hit, facePoints, normal)) return null
+
+	// P0.4 hole support: hits inside a hole loop fall THROUGH the face —
+	// clicks/snaps in the hole reach whatever is behind it.
+	if (holes) {
+		for (const hole of holes) {
+			if (hole.length >= 3 && pointInPlanarPolygon(hit, hole, normal)) return null
+		}
+	}
 
 	return hit
 }
@@ -1540,7 +1574,7 @@ export function raycastModelAll(
 		if (normalLenSq < 0.5) continue
 
 		if (!rayIntersectsBox(ray, f.min, f.max)) continue
-		const hit = intersectFace(ray, f.points, normal, true)
+		const hit = intersectFace(ray, f.points, normal, true, f.holes)
 		if (hit) {
 			const dist = vec3Distance(ray.origin, hit)
 			hits.push({ type: 'face', id: face.id, distance: dist, point: hit })
@@ -1591,7 +1625,7 @@ export function raycastModelAll(
 		) continue
 		let best: RaycastHit | null = null
 		for (const face of inst.faces) {
-			const hit = intersectFace(ray, face.points, face.normal, true)
+			const hit = intersectFace(ray, face.points, face.normal, true, face.holes)
 			if (hit) {
 				const dist = vec3Distance(ray.origin, hit)
 				if (!best || dist < best.distance) {

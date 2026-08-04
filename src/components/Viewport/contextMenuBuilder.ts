@@ -24,13 +24,13 @@ import {
   raycastModelAll,
   raycastGuides,
   collectSelectableIds,
-  isEntitySelectable,
 } from '@/core/InferenceEngine'
 import { raycastSectionPlanes, toggleSectionPlaneActive, reverseSectionPlane, setSectionPlaneHidden } from '@/core/SectionPlanes'
 import { hitTestAnnotations } from '@/core/Annotations'
 import { getSelectionBounds } from '@/core/Operations'
 import { scaleInstances, getInstanceBounds, getInstanceDefinition } from '@/core/GroupOperations'
 import { findEdge } from '@/core/GeometryModel'
+import { allConnectedIds } from '@/core/Connectivity'
 import { hideSelection } from '@/core/Visibility'
 import { hasClipboardContent, pasteClipboard } from '@/core/Clipboard'
 import { intersectFacesWithModel } from '@/core/IntersectFaces'
@@ -223,63 +223,8 @@ function connectedFaceIds(model: SceneModel, faceId: string): string[] {
     .map(f => f.id)
 }
 
-/** Flood-fill all faces+edges connected (via shared vertices) to the seeds. */
-function allConnectedIds(model: SceneModel, seedIds: string[]): string[] {
-  const vertexEdges = new Map<string, string[]>()
-  for (const e of Object.values(model.edges)) {
-    ;(vertexEdges.get(e.v1) ?? vertexEdges.set(e.v1, []).get(e.v1)!).push(e.id)
-    ;(vertexEdges.get(e.v2) ?? vertexEdges.set(e.v2, []).get(e.v2)!).push(e.id)
-  }
-  const vertexFaces = new Map<string, string[]>()
-  for (const f of Object.values(model.faces)) {
-    for (const v of f.vertices) {
-      ;(vertexFaces.get(v) ?? vertexFaces.set(v, []).get(v)!).push(f.id)
-    }
-  }
-
-  const seenVerts = new Set<string>()
-  const faces = new Set<string>()
-  const edges = new Set<string>()
-  const queue: string[] = []
-  const pushVert = (v: string) => {
-    if (!seenVerts.has(v)) {
-      seenVerts.add(v)
-      queue.push(v)
-    }
-  }
-
-  for (const id of seedIds) {
-    if (model.faces[id]) {
-      faces.add(id)
-      model.faces[id].vertices.forEach(pushVert)
-    } else if (model.edges[id]) {
-      edges.add(id)
-      pushVert(model.edges[id].v1)
-      pushVert(model.edges[id].v2)
-    } else if (model.vertices[id]) {
-      pushVert(id)
-    }
-  }
-
-  while (queue.length > 0) {
-    const v = queue.pop()!
-    for (const eid of vertexEdges.get(v) ?? []) {
-      if (!edges.has(eid)) {
-        edges.add(eid)
-        pushVert(model.edges[eid].v1)
-        pushVert(model.edges[eid].v2)
-      }
-    }
-    for (const fid of vertexFaces.get(v) ?? []) {
-      if (!faces.has(fid)) {
-        faces.add(fid)
-        model.faces[fid].vertices.forEach(pushVert)
-      }
-    }
-  }
-
-  return [...faces, ...edges].filter(id => isEntitySelectable(model, id))
-}
+// allConnectedIds (flood-fill across shared vertices, hole rings included)
+// lives in core/Connectivity — shared with the Select tool's triple-click.
 
 function selectSubmenuForFace(faceId: string): ContextMenuItem {
   const setSel = (ids: string[]) => useSceneStore.getState().setSelection(ids)

@@ -33,6 +33,15 @@ export interface Face {
 	layerId: string
 	hidden: boolean
 	reversed: boolean
+	/**
+	 * Inner hole loops (island subtraction). Each entry is a closed ring of
+	 * vertex ids lying strictly inside the outer loop — created when a closed
+	 * shape is drawn fully inside this face (SketchUp island behavior: the
+	 * island gets its own face on top, this face excludes the island region).
+	 * Winding is NOT guaranteed relative to the outer loop — consumers
+	 * normalize on use. Optional: absent/empty = solid face.
+	 */
+	holes?: string[][]
 }
 
 // ─── Groups & Components ────────────────────────────────────────────────────

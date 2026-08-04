@@ -34,6 +34,7 @@ import {
   addFace,
   removeOrphanedVertices,
   garbageCollectDefinitions,
+  mapFaceHoles,
 } from './GeometryModel'
 
 // ─── Mat4 Helpers ─────────────────────────────────────────────────────────────
@@ -142,10 +143,14 @@ function expandGroupSelection(model: SceneModel, selectedIds: string[]) {
 
   for (const fid of faceIds) {
     const face = model.faces[fid]
-    for (let i = 0; i < face.vertices.length; i++) {
-      vertexIds.add(face.vertices[i])
-      const edge = findEdge(model, face.vertices[i], face.vertices[(i + 1) % face.vertices.length])
-      if (edge) edgeIds.add(edge.id)
+    // Outer boundary AND hole rings (P0.4) — a grouped holed face brings its
+    // hole boundary geometry so the group keeps the hole.
+    for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+      for (let i = 0; i < loop.length; i++) {
+        vertexIds.add(loop[i])
+        const edge = findEdge(model, loop[i], loop[(i + 1) % loop.length])
+        if (edge) edgeIds.add(edge.id)
+      }
     }
   }
   for (const eid of edgeIds) {
@@ -209,7 +214,17 @@ export function makeGroup(
     const mapped = f.vertices.map(vid => vidMap.get(vid))
     if (mapped.some(v => !v)) continue
     const nid = genId()
-    faces[nid] = { ...f, id: nid, vertices: mapped as string[], normal: [f.normal[0], f.normal[1], f.normal[2]] }
+    // Hole loops remap through the same vertex map (P0.4); loops whose
+    // geometry didn't transfer are dropped rather than kept with stale ids.
+    const { holes: _oldHoles, ...rest } = f
+    const holes = mapFaceHoles(f, vidMap)
+    faces[nid] = {
+      ...rest,
+      id: nid,
+      vertices: mapped as string[],
+      normal: [f.normal[0], f.normal[1], f.normal[2]],
+      ...(holes ? { holes } : {}),
+    }
   }
 
   // Selected instances nest into the new definition. The new instance carries
@@ -337,6 +352,7 @@ export function explodeInstance(model: SceneModel, instanceId: string): ExplodeR
       layerId: f.layerId,
       hidden: f.hidden,
       reversed: f.reversed,
+      holes: mapFaceHoles(f, vidMap), // P0.4 — holes survive explode
     })
     m = m2
     newIds.push(fid)

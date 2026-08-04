@@ -14,8 +14,8 @@ import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import { getViewportRenderer } from '@/utils/globals'
 import { genId } from '@/utils/id'
-import { triangulate, planarFaceUVs } from '@/utils/math3d'
-import { getFaceVertexPositions } from '@/core/GeometryModel'
+import { planarFaceUVs } from '@/utils/math3d'
+import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { serializeModel, deserializeModel, FILE_EXTENSION } from '@/core/fileFormat'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import { showToast, showPromptDialog, showChoiceDialog } from '@/store/dialogStore'
@@ -167,13 +167,14 @@ function buildGeometryMeshes(
 	for (const face of Object.values(geo.faces)) {
 		if (face.hidden || face.vertices.length < 3) continue
 		if (!isLayerVisible(model, face.layerId)) continue
+		// P0.4 hole support: shared triangulation excludes hole regions.
 		let positions: Vec3[]
+		let indices: number[]
 		try {
-			positions = getFaceVertexPositions(geo, face) as Vec3[]
+			;({ positions, indices } = getFaceTriangulation(geo, face))
 		} catch {
 			continue
 		}
-		const indices = triangulate(positions)
 		if (indices.length === 0) continue
 
 		const mat = face.materialId ? model.materials[face.materialId] : null

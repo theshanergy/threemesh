@@ -1,9 +1,10 @@
-import type { ToolId, Vec3 } from '@/types'
+import type { SceneModel, ToolId, Vec3 } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { useUIStore } from '@/store/uiStore'
-import { raycastModelAll, collectSelectableIds, isEntitySelectable, type RaycastHit } from '@/core/InferenceEngine'
+import { raycastModelAll, isEntitySelectable, type RaycastHit } from '@/core/InferenceEngine'
+import { allConnectedIds, surfaceFaceIds, surfaceBoundaryEdgeIds } from '@/core/Connectivity'
 import { getInstanceWorldVertexPositions } from '@/core/GroupOperations'
 import { raycastSectionPlanes, toggleSectionPlaneActive, type SectionPlaneHit } from '@/core/SectionPlanes'
 import { annotationLabelText, getAnnotations, hitTestAnnotations, setDimensionText, updateAnnotation, type AnnotationHit } from '@/core/Annotations'
@@ -92,7 +93,7 @@ export class SelectTool extends BaseTool {
       this.clickCount = 0
       this.cycleHits = []
       this.cycleIndex = -1
-      this.selectAllEntities()
+      this.doTripleClickSelect(width, height)
     } else if (this.clickCount === 2) {
       this.cycleHits = []
       this.cycleIndex = -1
@@ -143,13 +144,49 @@ export class SelectTool extends BaseTool {
     return annHit
   }
 
+  /**
+   * SketchUp surfaces: a face joined to neighbors by SOFT edges picks as the
+   * whole welded set — EXCEPT when View > Hidden Geometry is on, which lets
+   * the user pick individual member faces (soft edges render dashed then).
+   */
+  private expandFaceToSurface(model: SceneModel, faceId: string): string[] {
+    if (useUIStore.getState().viewOptions.hiddenGeometry) return [faceId]
+    return surfaceFaceIds(model, faceId)
+  }
+
+  /** Toggle-aware selection apply: additive clicks toggle the WHOLE id set
+   *  in/out (a partially selected surface is completed, a fully selected one
+   *  is removed — single-face behavior generalized). */
+  private applyPick(ids: string[], additive: boolean): void {
+    const store = useSceneStore.getState()
+    if (additive) {
+      const selected = new Set(store.selection.ids)
+      if (ids.every(id => selected.has(id))) {
+        store.removeFromSelection(ids)
+      } else {
+        store.addToSelection(ids)
+      }
+    } else {
+      store.setSelection(ids)
+    }
+  }
+
   private doClickSelect(x: number, y: number, additive: boolean, width: number, height: number): RaycastHit | null {
     const model = this.getEditModel()
     const ray = this.getRay(x, y, width, height)
     const allHits = raycastModelAll(model, ray, this.ctx.camera, width, height, x, y)
 
-    // Collect all face hits for potential cycling on subsequent slow clicks.
-    this.cycleHits = allHits.filter(h => h.type === 'face')
+    // Collect face hits for potential cycling on subsequent slow clicks.
+    // Faces welded into one surface count as ONE cycle stop — keep only the
+    // nearest hit of each surface.
+    const seenSurfaceFaces = new Set<string>()
+    this.cycleHits = []
+    for (const h of allHits) {
+      if (h.type !== 'face') continue
+      if (seenSurfaceFaces.has(h.id)) continue
+      for (const id of this.expandFaceToSurface(model, h.id)) seenSurfaceFaces.add(id)
+      this.cycleHits.push(h)
+    }
     // cycleIndex points to whichever face is currently "active". If the winning
     // hit is itself a face it will be cycleHits[0]; if it's an edge/vertex we
     // start at -1 so the first cycle advances to 0.
@@ -206,16 +243,9 @@ export class SelectTool extends BaseTool {
       return null
     }
 
-    if (additive) {
-      const { selection } = useSceneStore.getState()
-      if (selection.ids.includes(hit.id)) {
-        useSceneStore.getState().removeFromSelection([hit.id])
-      } else {
-        useSceneStore.getState().addToSelection([hit.id])
-      }
-    } else {
-      useSceneStore.getState().setSelection([hit.id])
-    }
+    // A face hit picks its whole surface (soft-edge-welded set).
+    const ids = hit.type === 'face' ? this.expandFaceToSurface(model, hit.id) : [hit.id]
+    this.applyPick(ids, additive)
 
     this.updateStatusForSelection()
 
@@ -235,16 +265,8 @@ export class SelectTool extends BaseTool {
     this.cycleIndex = (this.cycleIndex + 1) % this.cycleHits.length
     const hit = this.cycleHits[this.cycleIndex]
 
-    if (additive) {
-      const { selection } = useSceneStore.getState()
-      if (selection.ids.includes(hit.id)) {
-        useSceneStore.getState().removeFromSelection([hit.id])
-      } else {
-        useSceneStore.getState().addToSelection([hit.id])
-      }
-    } else {
-      useSceneStore.getState().setSelection([hit.id])
-    }
+    // Each cycle stop is a surface (or lone face) — pick the whole set.
+    this.applyPick(this.expandFaceToSurface(this.getEditModel(), hit.id), additive)
 
     this.updateStatusForSelection()
 
@@ -311,10 +333,20 @@ export class SelectTool extends BaseTool {
       return
     }
 
-    const faceVertices = new Set(model.faces[faceId].vertices)
-    const ids = [faceId, ...Object.values(model.edges)
-      .filter(e => faceVertices.has(e.v1) && faceVertices.has(e.v2))
-      .map(e => e.id)]
+    // Surface double-click: all welded member faces + the surface's bounding
+    // (non-soft) edges. A lone face keeps the original behavior — the face
+    // plus every edge spanning its vertices (includes its soft edges, which
+    // matters when Hidden Geometry mode picks an individual member).
+    const surface = this.expandFaceToSurface(model, faceId)
+    let ids: string[]
+    if (surface.length > 1) {
+      ids = [...surface, ...surfaceBoundaryEdgeIds(model, surface)]
+    } else {
+      const faceVertices = new Set(model.faces[faceId].vertices)
+      ids = [faceId, ...Object.values(model.edges)
+        .filter(e => faceVertices.has(e.v1) && faceVertices.has(e.v2))
+        .map(e => e.id)]
+    }
 
     useSceneStore.getState().setSelection(ids)
     this.updateStatusForSelection()
@@ -388,10 +420,36 @@ export class SelectTool extends BaseTool {
     }
   }
 
-  private selectAllEntities(): void {
-    // Skips hidden entities, invisible layers and LOCKED tags (P3.4).
+  /**
+   * Triple-click selects everything CONNECTED to the clicked entity — flood
+   * across shared vertices, hole rings included (SketchUp parity) — NOT the
+   * whole model. Re-raycasts in the CURRENT edit context because the
+   * preceding double-click may have opened an instance for editing; in that
+   * case the third click floods the connected geometry inside it (SketchUp
+   * behavior for triple-clicking a group/component). Locked/hidden entities
+   * are excluded by the raycast and the P3.4 guards in allConnectedIds.
+   */
+  private doTripleClickSelect(width: number, height: number): void {
     const model = this.getEditModel()
-    useSceneStore.getState().setSelection(collectSelectableIds(model))
+    const ray = this.getRay(this.lastClickX, this.lastClickY, width, height)
+    const hit = raycastModelAll(
+      model, ray,
+      this.ctx.camera, width, height, this.lastClickX, this.lastClickY,
+    )[0] ?? null
+
+    // Empty space: clicks 1–2 already cleared the selection — nothing to do.
+    if (!hit) return
+
+    // Instance still under the cursor (e.g. the double-click could not open
+    // it) → select just that instance.
+    if (hit.type === 'instance') {
+      if (isEntitySelectable(model, hit.id)) useSceneStore.getState().setSelection([hit.id])
+      this.updateStatusForSelection()
+      return
+    }
+
+    const ids = allConnectedIds(model, [hit.id])
+    useSceneStore.getState().setSelection(ids.length > 0 ? ids : [hit.id])
     this.updateStatusForSelection()
   }
 

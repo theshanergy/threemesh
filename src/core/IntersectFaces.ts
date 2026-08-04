@@ -14,6 +14,7 @@
 
 import type { SceneModel, Face, Vec3 } from '@/types'
 import { getFaceVertexPositions } from './GeometryModel'
+import { attachIslandFace } from './FaceGeometry'
 import { commitChain } from './CommitGeometry'
 import {
   vec3Add,
@@ -162,7 +163,6 @@ export function intersectFacesWithModel(model: SceneModel, faceIds: string[]): I
       segments.push(...faceFaceSegments(model, f, g))
     }
   }
-  if (segments.length === 0) return { model, segmentCount: 0 }
 
   // Commit phase — each segment goes through the shared draw-commit path.
   let m = model
@@ -174,5 +174,22 @@ export function intersectFacesWithModel(model: SceneModel, faceIds: string[]): I
       count++
     }
   }
+
+  // Coplanar imprint (P0.4 hole support): a selected face that is a coplanar
+  // ISLAND strictly inside another face has no plane∩plane line with it —
+  // run the same island subdivision instead, so the host gains a hole (what
+  // Intersect Faces is expected to produce for the coplanar-overlap case,
+  // e.g. models saved before island detection existed). No-op when the host
+  // already carries the loop.
+  for (const f of selected) {
+    if (!m.faces[f.id]) continue
+    const r = attachIslandFace(m, f.id)
+    if (r.hostId) {
+      m = r.model
+      count++
+    }
+  }
+
+  if (count === 0) return { model, segmentCount: 0 }
   return { model: m, segmentCount: count }
 }

@@ -6,7 +6,8 @@
 import * as THREE from 'three'
 import type { SceneModel, Face, Material, Vertex, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
 import { triangulate, buildPlaneAxes, planarFaceUVs } from '@/utils/math3d'
-import { getFaceVertexPositions, GUIDE_EXTENT, type VertexSource } from '@/core/GeometryModel'
+import { GUIDE_EXTENT, type VertexSource } from '@/core/GeometryModel'
+import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
 import { getAnnotations, isAnnotationVisible, dimensionLayout } from '@/core/Annotations'
@@ -1048,8 +1049,9 @@ export class SceneSync {
 		materials: Record<string, Material>,
 		smoothNormals?: SmoothNormalMap,
 	): THREE.BufferGeometry {
-		const positions = getFaceVertexPositions(model, face) as Vec3[]
-		const indices = triangulate(positions)
+		// P0.4 hole support: positions = outer loop followed by hole-loop
+		// vertices; indices exclude the hole regions (shared helper).
+		const { positions, vertexIds, indices } = getFaceTriangulation(model, face)
 
 		const mat = face.materialId ? materials[face.materialId] : undefined
 		const scaleU = mat?.textureScaleU && mat.textureScaleU > 0 ? mat.textureScaleU : DEFAULT_TEXTURE_SCALE
@@ -1072,12 +1074,13 @@ export class SceneSync {
 
 		// P2.11 smooth shading: vertices on smooth-edge boundaries take the
 		// accumulated cross-face normal instead of the flat face normal. The
-		// geometry's vertex order is exactly face.vertices order.
+		// geometry's vertex order is exactly the triangulation's vertexIds
+		// order (outer loop first, then hole-loop vertices — P0.4).
 		if (smoothNormals && smoothNormals.size > 0) {
 			const normalAttr = geo.getAttribute('normal') as THREE.BufferAttribute
 			let touched = false
-			for (let i = 0; i < face.vertices.length; i++) {
-				const n = smoothNormals.get(`${face.id}|${face.vertices[i]}`)
+			for (let i = 0; i < vertexIds.length; i++) {
+				const n = smoothNormals.get(`${face.id}|${vertexIds[i]}`)
 				if (n) {
 					normalAttr.setXYZ(i, n[0], n[1], n[2])
 					touched = true

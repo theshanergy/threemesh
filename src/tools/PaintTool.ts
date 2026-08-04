@@ -1,8 +1,10 @@
 import type { ToolId } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
+import { useUIStore } from '@/store/uiStore'
 import { raycastModel } from '@/core/InferenceEngine'
 import { getFaceVertexPositions } from '@/core/GeometryModel'
+import { surfaceFaceIds } from '@/core/Connectivity'
 
 export class PaintTool extends BaseTool {
   readonly id: ToolId = 'paint'
@@ -48,8 +50,15 @@ export class PaintTool extends BaseTool {
   onMouseDown(e: MouseEvent): void {
     if (e.button !== 0 || !this.hoveredFaceId || !this.activeMaterialId) return
 
+    // SketchUp surfaces: painting a member face paints the whole soft-edge-
+    // welded set — unless Hidden Geometry mode exposes individual members.
+    // One history entry regardless of how many faces get the material.
+    const faceIds = useUIStore.getState().viewOptions.hiddenGeometry
+      ? [this.hoveredFaceId]
+      : surfaceFaceIds(this.getEditModel(), this.hoveredFaceId)
+
     const store = useSceneStore.getState()
-    store.setFaceMaterialAction(this.hoveredFaceId, this.activeMaterialId)
+    for (const id of faceIds) store.setFaceMaterialAction(id, this.activeMaterialId)
     store.pushToHistory('Paint')
   }
 }
