@@ -185,7 +185,10 @@ export const EntityInfo: React.FC = () => {
 	if (selectedIds.length === 0) {
 		return (
 			<PanelContainer title='Entity Info'>
-				<div className='px-4 py-6 text-xs text-text-muted text-center italic'>No entity selected</div>
+				<div className='mx-3 my-3 rounded-md border border-panel-border/70 bg-item-hover/30 px-3 py-3 text-center'>
+					<div className='text-xs font-medium text-text-main'>Nothing selected</div>
+					<div className='mt-1 text-[11px] leading-relaxed text-text-muted'>Select geometry to inspect and edit its properties.</div>
+				</div>
 			</PanelContainer>
 		)
 	}

@@ -6,6 +6,7 @@ export interface ToolState {
   cursorType: string
   statusText: string
   measurementText: string
+  /** True only while the active tool can accept typed VCB input. */
   measurementEditable: boolean
   /** Live VCB typing buffer. Non-empty = user is typing a measurement. */
   measurementBuffer: string

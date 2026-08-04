@@ -10,6 +10,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Plus, Camera, RefreshCw, Trash2, ChevronUp, ChevronDown } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
+import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import { addSceneFromCurrentView, updateSceneFromCurrentView, activateScene } from '@/core/scenes'
@@ -152,18 +153,19 @@ export const ScenesPanel: React.FC = () => {
 		<PanelContainer
 			title='Scenes'
 			headerAction={
-				<button
-					className='text-text-muted hover:text-text-main p-1 rounded-md hover:bg-item-active transition-colors'
+				<AccordionHeaderAction
 					onClick={(e) => {
 						e.stopPropagation()
 						addSceneFromCurrentView()
 					}}
 					title='Add scene from current view'>
 					<Plus size={14} />
-				</button>
+				</AccordionHeaderAction>
 			}>
 			{scenes.length === 0 ? (
-				<div className='px-4 py-6 text-xs text-text-muted text-center italic'>No scenes. Click + to save the current view.</div>
+				<div className='mx-3 my-3 rounded-md border border-panel-border/70 bg-item-hover/30 px-3 py-3 text-center text-[11px] leading-relaxed text-text-muted'>
+					No scenes yet. Use + to save the current view.
+				</div>
 			) : (
 				<div className='py-0.5'>{scenes.map(renderRow)}</div>
 			)}

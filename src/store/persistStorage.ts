@@ -111,7 +111,7 @@ async function idbRemove(key: string): Promise<void> {
 
 // Dev-only write counter so debounce behavior can be verified from the console.
 let devWriteCount = 0
-if (typeof window !== 'undefined' && import.meta.env?.DEV) {
+if (typeof window !== 'undefined' && import.meta.env.DEV) {
 	Object.defineProperty(window, '__autosaveWriteCount', { get: () => devWriteCount, configurable: true })
 }
 

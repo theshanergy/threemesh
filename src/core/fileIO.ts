@@ -1,11 +1,11 @@
 /**
  * fileIO — save/open/new for the native format, real exporters (STL/OBJ/GLB/
- * PNG/JSON) and foreign-format import (STL/OBJ/glTF → component definition).
+ * PNG/SVG) and foreign-format import (STL/OBJ/FBX/glTF/SVG → component
+ * definition).
  *
- * Exporters rebuild a fresh THREE.Group from model data (same triangulation
- * SceneSync uses) rather than reusing the live scene, so helpers/background
- * never leak into exports and instance transforms are applied by recursing
- * definitions exactly like the renderer does.
+ * 3D exporters rebuild a fresh THREE.Group from model data (same triangulation
+ * SceneSync uses). Image exporters capture the viewport or its synced model
+ * groups so editor-only helpers do not leak into exchanged geometry.
  */
 
 import * as THREE from 'three'
@@ -14,11 +14,11 @@ import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import { getViewportRenderer } from '@/utils/globals'
 import { genId } from '@/utils/id'
-import { planarFaceUVs } from '@/utils/math3d'
+import { formatLength, planarFaceUVs } from '@/utils/math3d'
 import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { serializeModel, deserializeModel, FILE_EXTENSION } from '@/core/fileFormat'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
-import { showToast, showPromptDialog, showChoiceDialog } from '@/store/dialogStore'
+import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
 // ─── Download helper ─────────────────────────────────────────────────────────
 
@@ -259,13 +259,6 @@ export function buildDefinitionGroup(model: SceneModel, def: { geometry: Definit
 
 // ─── Exporters ───────────────────────────────────────────────────────────────
 
-export function exportJSON(): void {
-	const model = useSceneStore.getState().model
-	const fileName = useUIStore.getState().fileName
-	const json = serializeModel(model, fileName)
-	downloadBlob(new Blob([json], { type: 'application/json' }), `${fileName}${FILE_EXTENSION}`)
-}
-
 export async function exportSTL(): Promise<void> {
 	const { STLExporter } = await import('three/addons/exporters/STLExporter.js')
 	const model = useSceneStore.getState().model
@@ -322,7 +315,57 @@ export function exportPNG(): void {
 	}, 'image/png')
 }
 
-// ─── Foreign import (STL / OBJ / glTF → component definition) ───────────────
+/**
+ * Vector snapshot of the current camera view. SVGRenderer has no WebGL depth
+ * buffer or texture/shadow support, so export only the synced model groups and
+ * lights: faces retain their display colors and visible edges stay editable as
+ * SVG paths, while axes, guides, section widgets, and tool previews are omitted.
+ */
+export async function exportSVG(): Promise<void> {
+	const vr = getViewportRenderer()
+	if (!vr) {
+		showToast('Viewport is not ready.', 'error')
+		return
+	}
+
+	const { SVGRenderer } = await import('three/addons/renderers/SVGRenderer.js')
+	const viewportSize = vr.renderer.getSize(new THREE.Vector2())
+	const width = Math.max(1, Math.round(viewportSize.x))
+	const height = Math.max(1, Math.round(viewportSize.y))
+
+	const scene = new THREE.Scene()
+	for (const group of [vr.sceneSync.faceGroup, vr.sceneSync.edgeGroup, vr.sceneSync.instanceGroup]) {
+		scene.add(group.clone(true))
+	}
+	for (const object of vr.scene.children) {
+		if (object instanceof THREE.Light) scene.add(object.clone())
+	}
+	scene.updateMatrixWorld(true)
+
+	const camera = vr.activeCamera
+	camera.updateMatrixWorld(true)
+	const renderer = new SVGRenderer()
+	renderer.setSize(width, height)
+	renderer.setQuality('high')
+	renderer.setPrecision(2)
+	renderer.render(scene, camera)
+
+	const svg = renderer.domElement
+	svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+	svg.setAttribute('viewBox', `${-width / 2} ${-height / 2} ${width} ${height}`)
+	// SVGRenderer applies an opaque black CSS background when it clears. A
+	// transparent canvas is more portable for vector editing and compositing.
+	svg.style.removeProperty('background-color')
+	const title = document.createElementNS('http://www.w3.org/2000/svg', 'title')
+	const fileName = useUIStore.getState().fileName
+	title.textContent = `${fileName} — ThreeMesh vector export`
+	svg.prepend(title)
+
+	const markup = `<?xml version="1.0" encoding="UTF-8"?>\n${new XMLSerializer().serializeToString(svg)}`
+	downloadBlob(new Blob([markup], { type: 'image/svg+xml;charset=utf-8' }), `${fileName}.svg`)
+}
+
+// ─── Foreign import (STL / OBJ / FBX / glTF / SVG → component definition) ────────
 
 const MAX_IMPORT_TRIANGLES = 50_000
 const WELD_TOLERANCE = 1e-4
@@ -332,6 +375,200 @@ interface ImportedGeometry {
 	edges: Record<string, Edge>
 	faces: Record<string, Face>
 	triangleCount: number
+}
+
+interface SVGPathStyle {
+	fill?: string
+	fillOpacity?: number
+	stroke?: string
+	strokeOpacity?: number
+}
+
+interface ParsedSVG {
+	object: THREE.Group
+	widthInches: number
+	heightInches: number
+	sizingDescription: string
+}
+
+interface SVGLength {
+	inches: number
+	kind: 'physical' | 'pixels'
+}
+
+interface SVGViewBox {
+	minX: number
+	minY: number
+	width: number
+	height: number
+}
+
+const SVG_CSS_PX_PER_INCH = 96
+
+/** Parse an SVG/CSS absolute length into model inches. Percentages are viewport-dependent. */
+function parseSVGLength(value: string | null): SVGLength | null {
+	if (!value || value.trim().endsWith('%')) return null
+	const match = value.trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(px|in|cm|mm|q|pt|pc)?$/i)
+	if (!match) return null
+	const amount = Number(match[1])
+	if (!Number.isFinite(amount) || amount <= 0) return null
+	const unit = (match[2]?.toLowerCase() ?? 'px') as 'px' | 'in' | 'cm' | 'mm' | 'q' | 'pt' | 'pc'
+	const factors: Record<typeof unit, number> = {
+		px: 1 / SVG_CSS_PX_PER_INCH,
+		in: 1,
+		cm: 1 / 2.54,
+		mm: 1 / 25.4,
+		q: 1 / 101.6,
+		pt: 1 / 72,
+		pc: 1 / 6,
+	}
+	return { inches: amount * factors[unit], kind: unit === 'px' ? 'pixels' : 'physical' }
+}
+
+function parseSVGViewBox(value: string | null): SVGViewBox | null {
+	if (!value) return null
+	const values = value.trim().split(/[\s,]+/).map(Number)
+	if (values.length !== 4 || values.some((v) => !Number.isFinite(v)) || values[2] <= 0 || values[3] <= 0) return null
+	return { minX: values[0], minY: values[1], width: values[2], height: values[3] }
+}
+
+/** Reverse triangles so correctly oriented SVG artwork still has its front face toward world +Y. */
+function reverseTriangleWinding(geometry: THREE.BufferGeometry): void {
+	const position = geometry.getAttribute('position')
+	if (!position) return
+	const index = geometry.getIndex()
+	if (index) {
+		for (let i = 0; i + 2 < index.count; i += 3) {
+			const b = index.getX(i + 1)
+			index.setX(i + 1, index.getX(i + 2))
+			index.setX(i + 2, b)
+		}
+		index.needsUpdate = true
+		return
+	}
+	const reversed: number[] = []
+	for (let i = 0; i + 2 < position.count; i += 3) reversed.push(i, i + 2, i + 1)
+	geometry.setIndex(reversed)
+}
+
+function svgViewportTransform(
+	root: Element,
+	viewBox: SVGViewBox,
+	widthInches: number,
+	heightInches: number,
+): { scaleX: number; scaleY: number; offsetX: number; offsetY: number } {
+	const raw = root.getAttribute('preserveAspectRatio')?.trim().replace(/^defer\s+/, '') ?? 'xMidYMid meet'
+	const [align = 'xMidYMid', mode = 'meet'] = raw.split(/\s+/)
+	const sx = widthInches / viewBox.width
+	const sy = heightInches / viewBox.height
+	if (align === 'none') return { scaleX: sx, scaleY: sy, offsetX: 0, offsetY: 0 }
+
+	const scale = mode === 'slice' ? Math.max(sx, sy) : Math.min(sx, sy)
+	const spareX = widthInches - viewBox.width * scale
+	const spareY = heightInches - viewBox.height * scale
+	const offsetX = align.includes('xMax') ? spareX : align.includes('xMid') ? spareX / 2 : 0
+	const offsetY = align.includes('YMax') ? spareY : align.includes('YMid') ? spareY / 2 : 0
+	return { scaleX: scale, scaleY: scale, offsetX, offsetY }
+}
+
+/**
+ * Turn SVG fills (and stroke-only artwork) into meshes for the shared foreign
+ * import pipeline. SVG's Y-down canvas is mapped to ThreeMesh's XZ ground
+ * plane, which makes the resulting faces immediately useful with Push/Pull.
+ */
+async function parseSVG(text: string): Promise<ParsedSVG> {
+	const { SVGLoader } = await import('three/addons/loaders/SVGLoader.js')
+	const loader = new SVGLoader()
+	// SVG 2/CSS defines 96 CSS pixels per inch. Three.js defaults to the older 90 DPI convention.
+	loader.defaultDPI = SVG_CSS_PX_PER_INCH
+	const result = loader.parse(text)
+	const artwork = new THREE.Group()
+
+	for (const path of result.paths) {
+		const style = (path.userData.style ?? {}) as SVGPathStyle
+		const hasVisibleFill = style.fill !== 'none' && (style.fillOpacity ?? 1) > 0
+		const hasVisibleStroke = style.stroke !== undefined && style.stroke !== 'none' && (style.strokeOpacity ?? 1) > 0
+
+		if (hasVisibleFill) {
+			for (const shape of path.toShapes()) {
+				const geometry = new THREE.ShapeGeometry(shape)
+				reverseTriangleWinding(geometry)
+				artwork.add(new THREE.Mesh(geometry))
+			}
+			continue
+		}
+
+		// A filled path already contributes its complete editable silhouette.
+		// Only turn strokes into ribbons when there is no fill, avoiding
+		// overlapping coplanar faces around ordinary filled-and-stroked artwork.
+		if (hasVisibleStroke) {
+			for (const subPath of path.subPaths) {
+				const strokeStyle = path.userData.style as Parameters<typeof SVGLoader.pointsToStroke>[1]
+				const geometry = SVGLoader.pointsToStroke(subPath.getPoints(), strokeStyle)
+				if (geometry) {
+					reverseTriangleWinding(geometry)
+					artwork.add(new THREE.Mesh(geometry))
+				}
+			}
+		}
+	}
+
+	const document = new DOMParser().parseFromString(text, 'image/svg+xml')
+	const root = document.documentElement
+	const viewBox = parseSVGViewBox(root.getAttribute('viewBox'))
+	const width = parseSVGLength(root.getAttribute('width'))
+	const height = parseSVGLength(root.getAttribute('height'))
+	const sourceSize = new THREE.Box3().setFromObject(artwork).getSize(new THREE.Vector3())
+	const fallbackWidth = Number.isFinite(sourceSize.x) && sourceSize.x > 0 ? sourceSize.x : SVG_CSS_PX_PER_INCH
+	const fallbackHeight = Number.isFinite(sourceSize.y) && sourceSize.y > 0 ? sourceSize.y : SVG_CSS_PX_PER_INCH
+	const aspect = viewBox ? viewBox.width / viewBox.height : fallbackWidth / fallbackHeight
+
+	let widthInches: number
+	let heightInches: number
+	let sizingDescription: string
+	if (width && height) {
+		widthInches = width.inches
+		heightInches = height.inches
+		sizingDescription =
+			width.kind === 'physical' || height.kind === 'physical'
+				? 'Physical document size read from the SVG. You can override it before importing.'
+				: 'SVG pixel dimensions are interpreted at the CSS standard of 96 px per inch.'
+	} else if (width) {
+		widthInches = width.inches
+		heightInches = widthInches / aspect
+		sizingDescription = 'Width was read from the SVG; height was inferred from its aspect ratio.'
+	} else if (height) {
+		heightInches = height.inches
+		widthInches = heightInches * aspect
+		sizingDescription = 'Height was read from the SVG; width was inferred from its aspect ratio.'
+	} else if (viewBox) {
+		widthInches = viewBox.width / SVG_CSS_PX_PER_INCH
+		heightInches = viewBox.height / SVG_CSS_PX_PER_INCH
+		sizingDescription = 'No physical document size was found, so the viewBox uses 96 SVG units per inch.'
+	} else {
+		widthInches = fallbackWidth / SVG_CSS_PX_PER_INCH
+		heightInches = fallbackHeight / SVG_CSS_PX_PER_INCH
+		sizingDescription = 'No document size or viewBox was found, so the artwork bounds use 96 SVG units per inch.'
+	}
+
+	if (viewBox) {
+		const viewport = svgViewportTransform(root, viewBox, widthInches, heightInches)
+		artwork.scale.set(viewport.scaleX, viewport.scaleY, 1)
+		artwork.position.set(
+			-viewBox.minX * viewport.scaleX + viewport.offsetX,
+			-viewBox.minY * viewport.scaleY + viewport.offsetY,
+			0,
+		)
+	} else {
+		artwork.scale.setScalar(1 / SVG_CSS_PX_PER_INCH)
+	}
+
+	const group = new THREE.Group()
+	group.add(artwork)
+	// SVG +Y points down. On ThreeMesh's ground plane, screen-down in Top view
+	// is world +Z. Reversed triangle winding keeps the visible/front face +Y.
+	group.rotation.x = Math.PI / 2
+	return { object: group, widthInches, heightInches, sizingDescription }
 }
 
 /** Convert every mesh in an Object3D tree into welded ThreeMesh geometry. */
@@ -428,16 +665,25 @@ function object3DToGeometry(object: THREE.Object3D, layerId: string): ImportedGe
 	return { vertices, edges, faces, triangleCount }
 }
 
-async function parseForeignFile(file: File): Promise<THREE.Object3D> {
+interface ParsedForeignFile {
+	object: THREE.Object3D
+	svg?: Omit<ParsedSVG, 'object'>
+}
+
+async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 	const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
 	if (ext === 'stl') {
 		const { STLLoader } = await import('three/addons/loaders/STLLoader.js')
 		const geometry = new STLLoader().parse(await file.arrayBuffer())
-		return new THREE.Mesh(geometry)
+		return { object: new THREE.Mesh(geometry) }
 	}
 	if (ext === 'obj') {
 		const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
-		return new OBJLoader().parse(await file.text())
+		return { object: new OBJLoader().parse(await file.text()) }
+	}
+	if (ext === 'fbx') {
+		const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js')
+		return { object: new FBXLoader().parse(await file.arrayBuffer(), '') }
 	}
 	if (ext === 'glb' || ext === 'gltf') {
 		const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
@@ -445,9 +691,20 @@ async function parseForeignFile(file: File): Promise<THREE.Object3D> {
 		const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
 			new GLTFLoader().parse(buffer, '', resolve, reject)
 		})
-		return gltf.scene
+		return { object: gltf.scene }
 	}
-	throw new Error(`Unsupported file type ".${ext}" — supported: STL, OBJ, glTF (.gltf/.glb).`)
+	if (ext === 'svg') {
+		const parsed = await parseSVG(await file.text())
+		return {
+			object: parsed.object,
+			svg: {
+				widthInches: parsed.widthInches,
+				heightInches: parsed.heightInches,
+				sizingDescription: parsed.sizingDescription,
+			},
+		}
+	}
+	throw new Error(`Unsupported file type ".${ext}" — supported: STL, OBJ, FBX, glTF (.gltf/.glb), SVG.`)
 }
 
 /**
@@ -498,14 +755,27 @@ export function importObjectAsComponent(object: THREE.Object3D, name: string, de
  * placed at the origin (named after the file). `fileArg` bypasses the picker
  * (programmatic import, e.g. future drag-and-drop).
  */
-export async function importForeignFile(fileArg?: File): Promise<void> {
-	const file = fileArg ?? (await pickFile('.stl,.obj,.glb,.gltf'))
+export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx,.glb,.gltf,.svg'): Promise<void> {
+	const file = fileArg ?? (await pickFile(accept))
 	if (!file) return
 	try {
-		const object = await parseForeignFile(file)
+		const parsed = await parseForeignFile(file)
+		if (parsed.svg) {
+			const settings = await showSVGImportDialog({
+				fileName: file.name,
+				widthInches: parsed.svg.widthInches,
+				heightInches: parsed.svg.heightInches,
+				sizingDescription: parsed.svg.sizingDescription,
+			})
+			if (!settings) return
+			parsed.object.scale.multiplyScalar(settings.scale)
+		}
 		const baseName = file.name.replace(/\.[^.]+$/, '')
-		importObjectAsComponent(object, baseName, `Imported from ${file.name}`)
-		showToast(`Imported "${file.name}".`, 'success')
+		importObjectAsComponent(parsed.object, baseName, `Imported from ${file.name}`)
+		const size = parsed.svg
+			? ` at ${formatLength(parsed.svg.widthInches * parsed.object.scale.x)} × ${formatLength(parsed.svg.heightInches * parsed.object.scale.y)}`
+			: ''
+		showToast(`Imported "${file.name}"${size}.`, 'success')
 	} catch (e) {
 		showToast(`Could not import "${file.name}": ${e instanceof Error ? e.message : String(e)}`, 'error')
 	}

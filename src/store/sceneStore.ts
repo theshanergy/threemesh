@@ -859,7 +859,7 @@ useSceneStore.subscribe(
 // Dev-only: expose the live store instance for console debugging. HMR can
 // leave the app graph on timestamped module URLs, so a plain dynamic import
 // from the console would otherwise get a second, disconnected store.
-if (typeof window !== 'undefined' && import.meta.env?.DEV) {
+if (typeof window !== 'undefined' && import.meta.env.DEV) {
   ;(window as unknown as { __sceneStore?: typeof useSceneStore }).__sceneStore = useSceneStore
 }
 

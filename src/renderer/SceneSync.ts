@@ -12,6 +12,13 @@ import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
 import { getAnnotations, isAnnotationVisible, dimensionLayout } from '@/core/Annotations'
 import { computeSmoothNormals, type SmoothNormalMap, type EdgeGeometrySource } from '@/core/SoftenEdges'
+import { getEditContextBoundaryCorners } from '@/core/EditContext'
+
+const EDIT_BOUNDARY_EDGES: ReadonlyArray<readonly [number, number]> = [
+	[0, 1], [1, 2], [2, 3], [3, 0],
+	[4, 5], [5, 6], [6, 7], [7, 4],
+	[0, 4], [1, 5], [2, 6], [3, 7],
+]
 
 /** Cache record for a model material's built THREE material. */
 interface CachedMaterial {
@@ -173,6 +180,9 @@ export class SceneSync {
 	private dimmedMaterial: THREE.MeshLambertMaterial
 	private dimmedBackMaterial: THREE.MeshLambertMaterial
 	private dimmedEdgeMaterial: THREE.LineBasicMaterial
+	private editBoundaryMaterial: THREE.LineDashedMaterial
+	private editBoundaryLines: THREE.LineSegments | null = null
+	private editBoundaryCorners: THREE.Vector3[] | null = null
 
 	// Current render style
 	private currentRenderStyle: RenderStyle = 'shaded'
@@ -295,6 +305,16 @@ export class SceneSync {
 			opacity: 0.35,
 			clippingPlanes: this.activeClippingPlanes,
 		})
+		// The open group/component enclosure is an always-visible helper, not
+		// model geometry: it is never clipped, fogged, or depth-occluded.
+		this.editBoundaryMaterial = new THREE.LineDashedMaterial({
+			color: 0x777781,
+			transparent: true,
+			opacity: 0.9,
+			depthTest: false,
+			depthWrite: false,
+			fog: false,
+		})
 		// Hidden Geometry: soft/hidden edges as light dashed lines (P2.11).
 		this.hiddenEdgeMaterial = new THREE.LineDashedMaterial({
 			color: 0x9a9aa2,
@@ -379,6 +399,7 @@ export class SceneSync {
 		this.syncFaces(model, selectedIds)
 		this.syncEdges(model, selectedIds)
 		this.syncInstances(model, selectedIds)
+		this.syncEditBoundary(model)
 		this.syncGuides(model)
 		this.syncSectionPlanes(model, selectedIds)
 		this.syncAnnotations(model, selectedIds)
@@ -391,6 +412,48 @@ export class SceneSync {
 	 */
 	setEditingPath(path: string[]): void {
 		this.editingPath = path
+	}
+
+	/** World-space corners used by the viewport for outside-boundary clicks. */
+	getEditBoundaryCorners(): readonly THREE.Vector3[] | null {
+		return this.editBoundaryCorners
+	}
+
+	private syncEditBoundary(model: SceneModel): void {
+		if (this.editBoundaryLines) {
+			this.scene.remove(this.editBoundaryLines)
+			this.editBoundaryLines.geometry.dispose()
+			this.editBoundaryLines = null
+		}
+		this.editBoundaryCorners = null
+
+		const rawCorners = getEditContextBoundaryCorners(model, this.editingPath)
+		if (!rawCorners) return
+		const corners = rawCorners.map((corner) => new THREE.Vector3(...corner))
+		const positions: number[] = []
+		for (const [a, b] of EDIT_BOUNDARY_EDGES) {
+			positions.push(...corners[a].toArray(), ...corners[b].toArray())
+		}
+		const geometry = new THREE.BufferGeometry()
+		geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+
+		// Dash units are world units. Scaling them to the enclosure yields a
+		// dotted cadence that remains legible across tiny and very large models.
+		let maxEdge = 0
+		for (const [a, b] of EDIT_BOUNDARY_EDGES) {
+			maxEdge = Math.max(maxEdge, corners[a].distanceTo(corners[b]))
+		}
+		this.editBoundaryMaterial.dashSize = Math.max(maxEdge * 0.012, 1e-5)
+		this.editBoundaryMaterial.gapSize = Math.max(maxEdge * 0.012, 1e-5)
+
+		const lines = new THREE.LineSegments(geometry, this.editBoundaryMaterial)
+		lines.name = 'editContextBoundary'
+		lines.renderOrder = 10_000
+		lines.frustumCulled = false
+		lines.computeLineDistances()
+		this.scene.add(lines)
+		this.editBoundaryLines = lines
+		this.editBoundaryCorners = corners
 	}
 
 	/**
@@ -1839,6 +1902,12 @@ export class SceneSync {
 	}
 
 	dispose(): void {
+		if (this.editBoundaryLines) {
+			this.scene.remove(this.editBoundaryLines)
+			this.editBoundaryLines.geometry.dispose()
+			this.editBoundaryLines = null
+		}
+		this.editBoundaryCorners = null
 		for (const [, mesh] of this.faceMeshes) {
 			mesh.geometry.dispose()
 		}
@@ -1878,6 +1947,7 @@ export class SceneSync {
 		this.dimmedMaterial.dispose()
 		this.dimmedBackMaterial.dispose()
 		this.dimmedEdgeMaterial.dispose()
+		this.editBoundaryMaterial.dispose()
 		this.hiddenEdgeMaterial.dispose()
 		this.annotationLineMaterial.dispose()
 		this.annotationSelectedMaterial.dispose()

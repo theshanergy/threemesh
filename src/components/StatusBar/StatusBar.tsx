@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useToolStore } from '@/store/toolStore'
 import { useSceneStore } from '@/store/sceneStore'
-import { getToolManager } from '@/utils/globals'
 import { DEFAULT_UNITS, unitLabel } from '@/utils/units'
 
 export const StatusBar: React.FC = () => {
@@ -47,38 +46,30 @@ export const StatusBar: React.FC = () => {
 				<span>{vertexCount}V</span>
 			</div>
 
-			{/* Measurements input (VCB - Value Control Box) */}
+			{/*
+				Measurements readout (VCB - Value Control Box). Like SketchUp's VCB,
+				this deliberately is not a focusable text input: the active tool captures
+				applicable values typed in the viewport.
+			*/}
 			<div className='flex items-center gap-2'>
 				<span className='text-xs text-text-muted whitespace-nowrap font-medium tracking-wide uppercase'>
 					Measurements ({unitLabel(model.units ?? DEFAULT_UNITS)})
 				</span>
-				<input
-					type='text'
-					value={displayValue}
-					onChange={(e) => useToolStore.getState().setMeasurementBuffer(e.target.value)}
+				<output
+					aria-label={`Measurements in ${unitLabel(model.units ?? DEFAULT_UNITS)}`}
+					aria-live='polite'
 					className={`
-            w-32 text-xs font-mono border rounded-md px-2.5 py-1 text-right transition-all duration-200
+            block w-32 min-h-[26px] text-xs font-mono border rounded-md px-2.5 py-1 text-right transition-all duration-200
             ${
 				flashing
 					? 'border-red-500 bg-item-active text-text-main ring-1 ring-red-500'
 					: active
-						? 'border-accent-main bg-item-active text-text-main focus:outline-none focus:ring-1 focus:ring-accent-main shadow-[0_0_0_1px_var(--color-accent-glass)]'
-						: 'border-panel-border bg-item-hover text-text-main focus:outline-none focus:ring-1 focus:ring-accent-main'
+						? 'border-accent-main bg-item-active text-text-main shadow-[0_0_0_1px_var(--color-accent-glass)]'
+						: 'border-panel-border bg-item-hover text-text-main'
 			}
-          `}
-					placeholder='—'
-					onKeyDown={(e) => {
-						// The window-level listener skips events targeting inputs, so
-						// keys typed here reach the buffer only through onChange —
-						// Enter/Escape are handled explicitly.
-						if (e.key === 'Enter') {
-							getToolManager()?.applyMeasurementBuffer()
-						} else if (e.key === 'Escape') {
-							useToolStore.getState().setMeasurementBuffer('')
-							e.currentTarget.blur()
-						}
-					}}
-				/>
+          `}>
+					{displayValue || '—'}
+				</output>
 			</div>
 		</div>
 	)

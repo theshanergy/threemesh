@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react'
 import { Plus, Trash2, Edit2, Image as ImageIcon, X } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
+import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { useSceneStore } from '@/store/sceneStore'
 import { getToolManager } from '@/utils/globals'
 import { imageFileToDataURL, DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
@@ -124,15 +125,14 @@ export const MaterialsPanel: React.FC = () => {
 		<PanelContainer
 			title='Materials'
 			headerAction={
-				<button
-					className='text-text-muted hover:text-text-main p-1 rounded-md hover:bg-item-active transition-colors'
+				<AccordionHeaderAction
 					onClick={(e) => {
 						e.stopPropagation()
 						handleAdd()
 					}}
 					title='Add material'>
 					<Plus size={14} />
-				</button>
+				</AccordionHeaderAction>
 			}>
 			{editing && (
 				<div className='p-4 bg-item-hover border-b border-panel-border'>
@@ -291,7 +291,11 @@ export const MaterialsPanel: React.FC = () => {
 				))}
 			</div>
 
-			{matList.length === 0 && <div className='px-4 py-6 text-xs text-text-muted text-center italic'>No materials. Click + to add.</div>}
+			{matList.length === 0 && (
+				<div className='mx-3 my-3 rounded-md border border-panel-border/70 bg-item-hover/30 px-3 py-3 text-center text-[11px] leading-relaxed text-text-muted'>
+					No materials yet. Use + to create one.
+				</div>
+			)}
 		</PanelContainer>
 	)
 }

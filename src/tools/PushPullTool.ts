@@ -115,7 +115,9 @@ export class PushPullTool extends SnapshotBasedTool {
 
         if (snap) {
           // Highlight the reference face (from snapshot) in magenta
-          if (snap.guideEntityType === 'face' && snap.guideEntityId && this.modelSnapshot) {
+          if (snap.guideEntityType === 'face' && snap.guideFacePoints) {
+            this.ctx.sceneSync.addTempPolygon(snap.guideFacePoints, 0xcc00cc, 0.25)
+          } else if (snap.guideEntityType === 'face' && snap.guideEntityId && this.modelSnapshot) {
             const refFace = this.modelSnapshot.faces[snap.guideEntityId]
             if (refFace) {
               const pts = getFaceVertexPositions(this.modelSnapshot, refFace)
@@ -342,4 +344,3 @@ export class PushPullTool extends SnapshotBasedTool {
     return (b * e - d) / denom
   }
 }
-

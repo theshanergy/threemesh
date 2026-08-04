@@ -67,7 +67,24 @@ export interface ChoiceDialogSpec {
 	resolve(value: string | null): void
 }
 
-export type DialogSpec = PromptDialogSpec | ConfirmDialogSpec | ChoiceDialogSpec
+export interface SVGImportDialogResult {
+	/** Uniform multiplier applied after the SVG document-to-inches transform. */
+	scale: number
+}
+
+export interface SVGImportDialogSpec {
+	type: 'svg-import'
+	title: string
+	fileName: string
+	/** Detected SVG document dimensions, already converted to model inches. */
+	widthInches: number
+	heightInches: number
+	/** Human-readable explanation of how the document size was determined. */
+	sizingDescription: string
+	resolve(value: SVGImportDialogResult | null): void
+}
+
+export type DialogSpec = PromptDialogSpec | ConfirmDialogSpec | ChoiceDialogSpec | SVGImportDialogSpec
 
 interface DialogState {
 	toasts: Toast[]
@@ -169,6 +186,23 @@ export function showChoiceDialog(opts: {
 			title: opts.title,
 			message: opts.message,
 			buttons: opts.buttons,
+			resolve,
+		})
+	})
+}
+
+/** Confirm or uniformly override the physical size of an SVG import. */
+export function showSVGImportDialog(opts: {
+	fileName: string
+	widthInches: number
+	heightInches: number
+	sizingDescription: string
+}): Promise<SVGImportDialogResult | null> {
+	return new Promise((resolve) => {
+		useDialogStore.getState().pushDialog({
+			type: 'svg-import',
+			title: 'Import SVG',
+			...opts,
 			resolve,
 		})
 	})

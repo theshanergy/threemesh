@@ -637,6 +637,8 @@ export interface ConstrainedSnapResult {
 	guideSource: Vec3
 	guideEntityId?: string
 	guideEntityType: 'face' | 'edge' | 'vertex' | 'midpoint'
+	/** World-space polygon for face candidates that live inside an instance. */
+	guideFacePoints?: Vec3[]
 	label: string
 }
 
@@ -726,6 +728,38 @@ export function computeConstrainedSnap(opts: {
 		}
 	}
 
+	// Group/component faces live in definition-local geometry rather than the
+	// model's root face dictionary. Include their transformed world geometry so
+	// constrained tools (notably Push/Pull) can infer to faces inside instances.
+	const instanceGeometry = getSnapCache(model).instances
+	for (const instance of instanceGeometry) {
+		for (const face of instance.faces) {
+			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
+
+			const center = vec3Centroid(face.points)
+			const dist = vec3Dot(vec3Sub(center, startPoint), axis)
+			if (Math.abs(dist) < 1e-6) continue
+
+			const faceHit = intersectFace(mouseRay, face.points, face.normal, false, face.holes)
+			const isScreenSnap = faceHit !== null
+			const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
+
+			if (isScreenSnap || isDistanceSnap) {
+				candidates.push({
+					distance: dist,
+					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
+					guideSource: center,
+					guideEntityId: instance.instanceId,
+					guideEntityType: 'face',
+					guideFacePoints: face.points,
+					label: 'On Face',
+					priority: isScreenSnap ? 0 : 2,
+					screenDist: isScreenSnap ? 0 : Infinity,
+				})
+			}
+		}
+	}
+
 	// 2. Vertices
 	for (const vertex of Object.values(model.vertices)) {
 		if (excludeVertexIds.has(vertex.id)) continue
@@ -748,6 +782,29 @@ export function computeConstrainedSnap(opts: {
 				priority: isScreenSnap ? 1 : 3,
 				screenDist: isScreenSnap ? sd : Infinity,
 			})
+		}
+	}
+	for (const instance of instanceGeometry) {
+		for (const vpos of instance.vertices) {
+			const dist = vec3Dot(vec3Sub(vpos, startPoint), axis)
+			if (Math.abs(dist) < 1e-6) continue
+
+			const sd = screenDistanceToPoint(vpos, camera, canvasWidth, canvasHeight, mouseX, mouseY)
+			const isScreenSnap = sd < screenSnapRadius
+			const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
+
+			if (isScreenSnap || isDistanceSnap) {
+				candidates.push({
+					distance: dist,
+					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
+					guideSource: vpos,
+					guideEntityId: instance.instanceId,
+					guideEntityType: 'vertex',
+					label: 'On Point',
+					priority: isScreenSnap ? 1 : 3,
+					screenDist: isScreenSnap ? sd : Infinity,
+				})
+			}
 		}
 	}
 
@@ -774,6 +831,27 @@ export function computeConstrainedSnap(opts: {
 			})
 		}
 	}
+	for (const instance of instanceGeometry) {
+		for (const [v1, v2] of instance.edges) {
+			const mid = midpoint(v1, v2)
+			const dist = vec3Dot(vec3Sub(mid, startPoint), axis)
+			if (Math.abs(dist) < 1e-6) continue
+
+			const sd = screenDistanceToPoint(mid, camera, canvasWidth, canvasHeight, mouseX, mouseY)
+			if (sd < screenSnapRadius) {
+				candidates.push({
+					distance: dist,
+					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
+					guideSource: mid,
+					guideEntityId: instance.instanceId,
+					guideEntityType: 'midpoint',
+					label: 'On Midpoint',
+					priority: 1,
+					screenDist: sd,
+				})
+			}
+		}
+	}
 
 	if (candidates.length === 0) return null
 
@@ -790,6 +868,7 @@ export function computeConstrainedSnap(opts: {
 		guideSource: best.guideSource,
 		guideEntityId: best.guideEntityId,
 		guideEntityType: best.guideEntityType,
+		guideFacePoints: best.guideFacePoints,
 		label: best.label,
 	}
 }

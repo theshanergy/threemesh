@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Upload, Plus, MousePointer2, Trash2, Box } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
+import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { Modal } from '@/components/Modal'
 import { useSceneStore } from '@/store/sceneStore'
 import { countDefinitionInstances } from '@/core/EditContext'
@@ -19,7 +20,7 @@ import type { ComponentDefinition, SceneModel } from '@/types'
  *   collapsed "Groups" section below.
  * - Place: creates an instance at the origin, selects it and activates the
  *   Move tool (P3.3 paste pattern — cursor-ghost placement deferred).
- * - Import: File → Import machinery (STL/OBJ/glTF → definition + instance).
+ * - Import: File → Import machinery (STL/OBJ/FBX/glTF/SVG → definition + instance).
  * - Rename inline (double-click), delete (confirm modal when instances
  *   exist — deletes ALL instances), Select Instances, Purge Unused (same
  *   action as Model Info).
@@ -138,7 +139,7 @@ export const ComponentsPanel: React.FC = () => {
 	}
 
 	const emptyHint = (
-		<div className='px-4 py-4 text-xs text-text-muted leading-relaxed'>
+		<div className='mx-3 my-3 rounded-md border border-panel-border/70 bg-item-hover/30 px-3 py-3 text-[11px] text-text-muted leading-relaxed'>
 			No components yet. Select geometry and use Edit → Make Component…, or import a mesh file below.
 		</div>
 	)
@@ -148,15 +149,14 @@ export const ComponentsPanel: React.FC = () => {
 			<PanelContainer
 				title='Components'
 				headerAction={
-					<button
-						className='text-text-muted hover:text-text-main p-1 rounded-md hover:bg-item-active transition-colors'
+					<AccordionHeaderAction
 						onClick={(e) => {
 							e.stopPropagation()
 							void importForeignFile()
 						}}
-						title='Import as component (STL, OBJ, glTF)'>
+						title='Import as component (STL, OBJ, FBX, glTF, SVG)'>
 						<Upload size={14} />
-					</button>
+					</AccordionHeaderAction>
 				}>
 				{components.length === 0
 					? emptyHint

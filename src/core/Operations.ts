@@ -10,12 +10,10 @@ import {
   removeFace,
   reverseFace,
   findEdge,
-  removeEdge,
   removeOrphanedVertices,
   getOrCreateVertex,
   getVertexPos,
   getFaceVertexPositions,
-  getFacesForVertexPair,
   moveVertices,
   mapFaceHoles,
 } from './GeometryModel'
@@ -26,6 +24,7 @@ import {
   vec3Sub,
   vec3Dot,
   vec3Cross,
+  polygonArea,
   polygonNormal,
   pointInPlanarPolygon,
 } from '@/utils/math3d'
@@ -52,13 +51,206 @@ function splitInstanceIds(model: SceneModel, selectedIds: string[]): { instanceI
 
 export interface PushPullResult {
   model: SceneModel
+  /** The resulting cap face (the original face when moving a solid cap). */
   newFaceId: string
   movedVertexIds: string[]
 }
 
+const PUSH_PULL_MERGE_EPS = 1e-5
+
+/** Remove consecutive duplicates from a rewritten face loop. */
+function compactLoop(loop: string[]): string[] {
+  const compact: string[] = []
+  for (const id of loop) {
+    if (compact[compact.length - 1] !== id) compact.push(id)
+  }
+  if (compact.length > 1 && compact[0] === compact[compact.length - 1]) compact.pop()
+  return compact
+}
+
+/** Orientation/rotation-independent key used only to discard coincident faces. */
+function cycleKey(loop: string[]): string {
+  if (loop.length === 0) return ''
+  const variants: string[] = []
+  for (const source of [loop, [...loop].reverse()]) {
+    for (let i = 0; i < source.length; i++) {
+      variants.push([...source.slice(i), ...source.slice(0, i)].join('\u0000'))
+    }
+  }
+  variants.sort()
+  return variants[0]
+}
+
+function vertexPairKey(v1: string, v2: string): string {
+  return v1 < v2 ? `${v1}|${v2}` : `${v2}|${v1}`
+}
+
+function faceCycleKey(outer: string[], holes: string[][] = []): string {
+  return `${cycleKey(outer)}::${holes.map(cycleKey).sort().join('::')}`
+}
+
+/**
+ * Collapse wall rings crossed by an inward-moving solid cap.
+ *
+ * A subdivided wall has collinear side-edge chains from each cap vertex. Once
+ * the cap passes a vertex in that chain, retaining both vertices turns the
+ * crossed wall strip inside-out and overlaps the next strip. Replacing each
+ * crossed vertex with the moved cap vertex removes those spent strips and
+ * rewires the remaining wall to the cap, matching push/pull topology.
+ */
+function collapseCrossedCapRings(
+  original: SceneModel,
+  moved: SceneModel,
+  capFaceId: string,
+  capVertexIds: string[],
+  normal: Vec3,
+  distance: number,
+): SceneModel {
+  if (distance >= -PUSH_PULL_MERGE_EPS) return moved
+
+  const adjacency = new Map<string, string[]>()
+  for (const edge of Object.values(original.edges)) {
+    const a = adjacency.get(edge.v1) ?? []
+    a.push(edge.v2)
+    adjacency.set(edge.v1, a)
+    const b = adjacency.get(edge.v2) ?? []
+    b.push(edge.v1)
+    adjacency.set(edge.v2, b)
+  }
+
+  const replacements = new Map<string, string>()
+  for (const capId of capVertexIds) {
+    const start = original.vertices[capId]
+    if (!start) continue
+    const startPos: Vec3 = [start.x, start.y, start.z]
+    const visited = new Set([capId])
+    const stack = [...(adjacency.get(capId) ?? [])]
+
+    while (stack.length > 0) {
+      const candidateId = stack.pop()!
+      if (visited.has(candidateId)) continue
+      visited.add(candidateId)
+      const candidate = original.vertices[candidateId]
+      if (!candidate) continue
+
+      const delta = vec3Sub([candidate.x, candidate.y, candidate.z], startPos)
+      const along = vec3Dot(delta, normal)
+      const perpendicular = vec3Sub(delta, vec3Scale(normal, along))
+      const perpendicularSq = vec3Dot(perpendicular, perpendicular)
+      if (along >= -PUSH_PULL_MERGE_EPS || perpendicularSq > PUSH_PULL_MERGE_EPS ** 2) continue
+
+      // Continue down the collinear side-edge chain even when this particular
+      // ring has not yet been crossed; a larger typed push may cross later ones.
+      stack.push(...(adjacency.get(candidateId) ?? []))
+      if (along >= distance - PUSH_PULL_MERGE_EPS) replacements.set(candidateId, capId)
+    }
+  }
+
+  if (replacements.size === 0) return moved
+  const replace = (id: string): string => replacements.get(id) ?? id
+
+  const vertices = Object.fromEntries(
+    Object.entries(moved.vertices).filter(([id]) => !replacements.has(id)),
+  )
+
+  // Rewrite only edges touched by the collapsed vertices. Unrelated duplicate
+  // geometry must remain outside the scope of this operation.
+  const affectedEdges = Object.values(moved.edges).filter(
+    edge => replacements.has(edge.v1) || replacements.has(edge.v2),
+  )
+  const affectedEdgeIds = new Set(affectedEdges.map(edge => edge.id))
+  const edges: SceneModel['edges'] = Object.fromEntries(
+    Object.entries(moved.edges).filter(([id]) => !affectedEdgeIds.has(id)),
+  )
+  const edgeByPair = new Map<string, string>()
+  for (const edge of Object.values(edges)) {
+    const key = vertexPairKey(edge.v1, edge.v2)
+    if (!edgeByPair.has(key)) edgeByPair.set(key, edge.id)
+  }
+  for (const edge of affectedEdges) {
+    const v1 = replace(edge.v1)
+    const v2 = replace(edge.v2)
+    if (v1 === v2) continue
+    const key = vertexPairKey(v1, v2)
+    const existingId = edgeByPair.get(key)
+    if (existingId) {
+      const existing = edges[existingId]
+      edges[existingId] = {
+        ...existing,
+        soft: existing.soft && edge.soft,
+        smooth: existing.smooth || edge.smooth,
+        hidden: existing.hidden && edge.hidden,
+        ...((existing.curve || edge.curve) ? { curve: true } : {}),
+      }
+      continue
+    }
+    edges[edge.id] = { ...edge, v1, v2 }
+    edgeByPair.set(key, edge.id)
+  }
+
+  const affectedFaceIds = new Set(
+    Object.values(moved.faces)
+      .filter(face =>
+        face.vertices.some(id => replacements.has(id)) ||
+        (face.holes ?? []).some(loop => loop.some(id => replacements.has(id))),
+      )
+      .map(face => face.id),
+  )
+
+  const rewriteFace = (id: string): SceneModel['faces'][string] | null => {
+    const face = moved.faces[id]
+    if (!face) return null
+    const outer = compactLoop(face.vertices.map(replace))
+    if (new Set(outer).size < 3) return null
+    const points = outer.map(vertexId => {
+      const vertex = vertices[vertexId]
+      return [vertex.x, vertex.y, vertex.z] as Vec3
+    })
+    if (polygonArea(points) < PUSH_PULL_MERGE_EPS ** 2) return null
+    const nextNormal = polygonNormal(points)
+    const holes = (face.holes ?? [])
+      .map(loop => compactLoop(loop.map(replace)))
+      .filter(loop => new Set(loop).size >= 3)
+    const rewritten = {
+      ...face,
+      vertices: outer,
+      normal: [nextNormal[0], nextNormal[1], nextNormal[2]],
+    } as SceneModel['faces'][string]
+    if (holes.length > 0) rewritten.holes = holes
+    else delete rewritten.holes
+    return rewritten
+  }
+
+  // Preserve unrelated faces exactly. Only rewritten faces participate in
+  // collision deduplication, with the active cap processed first so it wins
+  // when it lands on an existing face.
+  const faces: SceneModel['faces'] = {}
+  const seenFaces = new Set<string>()
+  const cap = rewriteFace(capFaceId)
+  if (cap) {
+    faces[capFaceId] = cap
+    seenFaces.add(faceCycleKey(cap.vertices, cap.holes))
+  }
+  for (const face of Object.values(moved.faces)) {
+    if (face.id === capFaceId || affectedFaceIds.has(face.id)) continue
+    faces[face.id] = face
+  }
+  for (const id of affectedFaceIds) {
+    if (id === capFaceId) continue
+    const rewritten = rewriteFace(id)
+    if (!rewritten) continue
+    const key = faceCycleKey(rewritten.vertices, rewritten.holes)
+    if (seenFaces.has(key)) continue
+    faces[id] = rewritten
+    seenFaces.add(key)
+  }
+
+  return removeOrphanedVertices({ ...moved, vertices, edges, faces })
+}
+
 /**
  * Push/pull a face by distance d along its normal.
- * Creates an extrusion (box shape from a flat face).
+ * Extrudes a flat face, or moves an existing solid cap in either direction.
  */
 export function pushPullFace(
   model: SceneModel,
@@ -71,9 +263,68 @@ export function pushPullFace(
   const normal = face.normal as Vec3
   const offset = vec3Scale(normal, distance)
   const originalVerts = face.vertices
-  const points = getFaceVertexPositions(model, face)
+
+  // Determine this against the ORIGINAL model in one adjacency pass. A face
+  // is a movable solid cap when every boundary edge meets a non-coplanar wall
+  // and no boundary vertex is shared with another coplanar face. Shared
+  // coplanar vertices must stay fixed or the neighboring region deforms.
+  const boundaryLoops = [originalVerts, ...(face.holes ?? [])]
+  const boundaryVertexIds = boundaryLoops.flat()
+  const boundaryVertices = new Set(boundaryVertexIds)
+  const boundaryEdges = new Set<string>()
+  for (const loop of boundaryLoops) {
+    for (let i = 0; i < loop.length; i++) {
+      boundaryEdges.add(vertexPairKey(loop[i], loop[(i + 1) % loop.length]))
+    }
+  }
+
+  let hasCoplanarNeighbor = false
+  const supportedBoundaryEdges = new Set<string>()
+  for (const other of Object.values(model.faces)) {
+    if (other.id === faceId) continue
+    const alignment = Math.abs(vec3Dot(other.normal as Vec3, normal))
+    const otherLoops = [other.vertices, ...(other.holes ?? [])]
+    if (alignment >= 0.999) {
+      if (otherLoops.some(loop => loop.some(id => boundaryVertices.has(id)))) {
+        hasCoplanarNeighbor = true
+      }
+      continue
+    }
+    for (const loop of otherLoops) {
+      for (let i = 0; i < loop.length; i++) {
+        const key = vertexPairKey(loop[i], loop[(i + 1) % loop.length])
+        if (boundaryEdges.has(key)) supportedBoundaryEdges.add(key)
+      }
+    }
+  }
+  const isVolumeCap = !hasCoplanarNeighbor &&
+    [...boundaryEdges].every(key => supportedBoundaryEdges.has(key))
+
+  if (isVolumeCap) {
+    const vertexIds = new Set(boundaryVertexIds)
+    const moves = new Map<string, Vec3>()
+    for (const vertexId of vertexIds) {
+      const vertex = model.vertices[vertexId]
+      if (!vertex) continue
+      moves.set(vertexId, vec3Add([vertex.x, vertex.y, vertex.z], offset))
+    }
+    const moved = moveVertices(model, moves)
+    return {
+      model: collapseCrossedCapRings(
+        model,
+        moved,
+        faceId,
+        [...vertexIds],
+        normal,
+        distance,
+      ),
+      newFaceId: faceId,
+      movedVertexIds: [...moves.keys()],
+    }
+  }
 
   let m = model
+  const points = getFaceVertexPositions(model, face)
   const newVertexIds: string[] = []
   const n = originalVerts.length
 
@@ -204,37 +455,10 @@ export function pushPullFace(
   )
   m = m4
 
-  // Handle the original face (SketchUp semantics):
-  // - A standalone face (or one bordered only by coplanar faces) becomes the
-  //   far cap of the new solid. Keep it, but when pulling (distance > 0) flip
-  //   it so its normal points outward, away from the extrusion.
-  // - A face that caps an existing volume (every boundary edge shared with a
-  //   non-coplanar face) would end up strictly inside the new shell: remove
-  //   it, plus any of its edges no longer used by a remaining face.
-  // The shared-edge test runs against the ORIGINAL model so the side faces
-  // just added don't count as neighbors.
-  const isVolumeCap = originalVerts.every((v1, i) => {
-    const v2 = originalVerts[(i + 1) % originalVerts.length]
-    return getFacesForVertexPair(model, v1, v2).some(
-      f => f.id !== faceId && Math.abs(vec3Dot(f.normal as Vec3, normal)) < 0.999,
-    )
-  })
-
-  if (isVolumeCap) {
-    m = removeFace(m, faceId)
-    // Drop boundary edges that no longer border any face. In practice the new
-    // side faces keep them alive (SketchUp keeps the ring edges too); this
-    // guards against degenerate inputs.
-    for (let i = 0; i < originalVerts.length; i++) {
-      const v1 = originalVerts[i]
-      const v2 = originalVerts[(i + 1) % originalVerts.length]
-      if (getFacesForVertexPair(m, v1, v2).length === 0) {
-        const edge = findEdge(m, v1, v2)
-        if (edge) m = removeEdge(m, edge.id)
-      }
-    }
-    m = removeOrphanedVertices(m)
-  } else if (distance > 0) {
+  // A standalone face becomes the far cap of the new solid. Keep it, but when
+  // pulling (distance > 0) flip it so its normal points outward, away from the
+  // extrusion. Existing solid caps returned through the move branch above.
+  if (distance > 0) {
     // Pulling: the original face now bounds the solid from behind — flip its
     // winding so the normal points outward (opposite the pull direction).
     // Pushing (distance < 0) leaves it as the near cap, already outward.

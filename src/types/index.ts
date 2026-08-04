@@ -403,7 +403,7 @@ export interface HistoryEntry {
 
 // ─── Export Formats ──────────────────────────────────────────────────────────
 
-export type ExportFormat = 'obj' | 'gltf' | 'glb' | 'stl' | 'json'
+export type ExportFormat = 'obj' | 'gltf' | 'glb' | 'stl' | 'svg' | 'json'
 export type ImportFormat = 'obj' | 'gltf' | 'glb' | 'stl' | 'json'
 
 // ─── Events ──────────────────────────────────────────────────────────────────

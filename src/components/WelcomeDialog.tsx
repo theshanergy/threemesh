@@ -74,7 +74,7 @@ export const WelcomeDialog: React.FC = () => {
 					<img src='/logo.svg' alt='' className='w-10 h-10' />
 					<div>
 						<div className='text-base font-semibold text-text-main'>ThreeMesh</div>
-						<div className='text-xs text-text-muted'>A SketchUp-style 3D modeler in your browser.</div>
+						<div className='text-xs text-text-muted'>A solid 3D modeler in your browser.</div>
 					</div>
 				</div>
 

@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Modal } from '@/components/Modal'
 import { useDialogStore } from '@/store/dialogStore'
-import type { DialogSpec, PromptDialogSpec, ConfirmDialogSpec, ChoiceDialogSpec, ChoiceButton } from '@/store/dialogStore'
+import type {
+	DialogSpec,
+	PromptDialogSpec,
+	ConfirmDialogSpec,
+	ChoiceDialogSpec,
+	ChoiceButton,
+	SVGImportDialogSpec,
+	SVGImportDialogResult,
+} from '@/store/dialogStore'
+import { formatLength } from '@/utils/math3d'
+import { parseMeasurement } from '@/utils/measurement'
 
 /**
  * DialogHost (P3.10) — renders the head of the dialog queue on the shared
@@ -27,6 +37,7 @@ const Btn: React.FC<{
 	children: React.ReactNode
 }> = ({ kind = 'default', onClick, autoFocus, children }) => (
 	<button
+		type='button'
 		className={`px-3.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${buttonClass(kind)}`}
 		onClick={onClick}
 		autoFocus={autoFocus}>
@@ -99,6 +110,103 @@ const ChoiceDialog: React.FC<{ spec: ChoiceDialogSpec; done: (v: string | null) 
 	</Modal>
 )
 
+const lengthValue = (text: string): number | null => {
+	const parsed = parseMeasurement(text)
+	return parsed?.kind === 'length' && Number.isFinite(parsed.value) && parsed.value > 0 ? parsed.value : null
+}
+
+const SVGImportDialog: React.FC<{
+	spec: SVGImportDialogSpec
+	done: (v: SVGImportDialogResult | null) => void
+}> = ({ spec, done }) => {
+	const [width, setWidth] = useState(() => formatLength(spec.widthInches))
+	const [height, setHeight] = useState(() => formatLength(spec.heightInches))
+	const [lastEdited, setLastEdited] = useState<'width' | 'height'>('width')
+	const [edited, setEdited] = useState(false)
+	const [error, setError] = useState('')
+
+	const syncFrom = (dimension: 'width' | 'height'): number | null => {
+		const value = lengthValue(dimension === 'width' ? width : height)
+		if (value === null) return null
+		const scale = value / (dimension === 'width' ? spec.widthInches : spec.heightInches)
+		if (dimension === 'width') setHeight(formatLength(spec.heightInches * scale))
+		else setWidth(formatLength(spec.widthInches * scale))
+		setError('')
+		return scale
+	}
+
+	const submit = () => {
+		if (!edited) {
+			done({ scale: 1 })
+			return
+		}
+		const scale = syncFrom(lastEdited)
+		if (scale === null || !Number.isFinite(scale) || scale <= 0) {
+			setError(`Enter a positive ${lastEdited}. You can include units, such as 100mm or 4".`)
+			return
+		}
+		done({ scale })
+	}
+
+	const inputClass =
+		'w-full text-sm bg-item-hover border border-panel-border rounded-md px-2.5 py-1.5 text-text-main focus:outline-none focus:border-accent-main'
+
+	return (
+		<Modal title={spec.title} onClose={() => done(null)}>
+			<form
+				className='p-4 flex flex-col gap-4'
+				onSubmit={(e) => {
+					e.preventDefault()
+					submit()
+				}}>
+				<div>
+					<div className='text-sm text-text-main truncate' title={spec.fileName}>
+						{spec.fileName}
+					</div>
+					<p className='mt-1 text-xs text-text-muted leading-relaxed'>{spec.sizingDescription}</p>
+				</div>
+				<div className='grid grid-cols-2 gap-3'>
+					<label>
+						<span className='text-xs text-text-muted block mb-1'>Width</span>
+						<input
+							className={inputClass}
+							value={width}
+							onChange={(e) => {
+								setWidth(e.target.value)
+								setLastEdited('width')
+								setEdited(true)
+							}}
+							onBlur={() => syncFrom('width')}
+							autoFocus
+						/>
+					</label>
+					<label>
+						<span className='text-xs text-text-muted block mb-1'>Height</span>
+						<input
+							className={inputClass}
+							value={height}
+							onChange={(e) => {
+								setHeight(e.target.value)
+								setLastEdited('height')
+								setEdited(true)
+							}}
+							onBlur={() => syncFrom('height')}
+						/>
+					</label>
+				</div>
+				<p className='-mt-2 text-[11px] text-text-muted'>Aspect ratio is locked. SVG faces are placed face-up on the ground plane.</p>
+				{error && <p className='text-xs text-red-400'>{error}</p>}
+				<div className='flex justify-end gap-2'>
+					<Btn onClick={() => done(null)}>Cancel</Btn>
+					<button type='submit' className={`px-3.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${buttonClass('primary')}`}>
+						Import
+					</button>
+				</div>
+			</form>
+		</Modal>
+	)
+}
+
 export const DialogHost: React.FC = () => {
 	const dialog = useDialogStore((s) => s.dialogs[0] as DialogSpec | undefined)
 	if (!dialog) return null
@@ -118,5 +226,7 @@ export const DialogHost: React.FC = () => {
 			return <ConfirmDialog key={`c${dialog.title}`} spec={dialog} done={(v) => finish(dialog.resolve, v)} />
 		case 'choice':
 			return <ChoiceDialog key={`x${dialog.title}`} spec={dialog} done={(v) => finish(dialog.resolve, v)} />
+		case 'svg-import':
+			return <SVGImportDialog key={`s${dialog.fileName}`} spec={dialog} done={(v) => finish(dialog.resolve, v)} />
 	}
 }

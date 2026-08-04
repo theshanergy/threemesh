@@ -148,7 +148,9 @@ export class LineTool extends BaseTool {
     this.state.startInference = endInference
     this.state.currentPoint = endPoint
     this.axisLock = 'none'
-    useToolStore.getState().setMeasurement('')
+    // Keep the just-committed segment editable from the VCB until the user
+    // starts another operation or finishes the line chain.
+    useToolStore.getState().setMeasurement(formatLength(vec3Distance(start, endPoint)), true)
     useToolStore.getState().setStatusText('Line: Click to continue line or press Escape to finish.')
   }
 
@@ -197,7 +199,7 @@ export class LineTool extends BaseTool {
         this.state.startPoint = end
         this.state.currentPoint = end
       }
-      useToolStore.getState().setMeasurement(formatLength(Math.abs(len)))
+      useToolStore.getState().setMeasurement(formatLength(Math.abs(len)), true)
       return true
     }
 

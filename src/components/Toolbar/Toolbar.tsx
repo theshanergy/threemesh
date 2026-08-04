@@ -3,6 +3,7 @@ import { MousePointer2, Eraser, Paintbrush, Pencil, Circle, Square, Move, Rotate
 import { useToolStore } from '@/store/toolStore'
 import type { ToolId } from '@/types'
 import { getToolManager } from '@/utils/globals'
+import { RailDivider, RailIconButton } from '@/components/ui/RailIconButton'
 
 interface ToolSpec {
 	id: ToolId
@@ -21,23 +22,18 @@ interface ToolButtonProps {
 }
 
 const ToolButton: React.FC<ToolButtonProps> = ({ toolId, icon, label, shortcut, active, onClick }) => (
-	<button
+	<RailIconButton
 		title={shortcut ? `${label} (${shortcut})` : label}
 		onClick={() => onClick(toolId)}
-		className={`
-      w-9 h-9 flex items-center justify-center rounded-lg
-      transition-all duration-200 group relative
-      ${active ? 'bg-accent-glass text-accent-main shadow-[inset_0_0_0_1px_var(--color-accent-main)]' : 'text-text-muted hover:bg-item-hover hover:text-text-main'}
-    `}>
-		<span className='w-5 h-5 flex items-center justify-center'>{icon}</span>
-		{/* Tooltip */}
-		<span
-			className='absolute left-full ml-3 px-2.5 py-1.5 bg-panel-glass backdrop-blur-md border border-panel-border text-text-main text-xs rounded-md whitespace-nowrap
-                     opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity z-50 shadow-panel'>
+		active={active}
+		tooltip={
+			<>
 			{label}
 			{shortcut && <span className='ml-1.5 text-text-muted font-mono'>({shortcut})</span>}
-		</span>
-	</button>
+			</>
+		}>
+		{icon}
+	</RailIconButton>
 )
 
 /**
@@ -82,7 +78,7 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 
 	return (
 		<div className='relative'>
-			<button
+			<RailIconButton
 				title={face.shortcut ? `${face.label} (${face.shortcut})` : face.label}
 				// P4.3: pointer events so press-and-hold works with touch too
 				// (compat mousedown only fires AFTER a tap ends, so a touch
@@ -113,12 +109,16 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 					}
 					onClick(face.id)
 				}}
-				className={`
-          w-9 h-9 flex items-center justify-center rounded-lg
-          transition-all duration-200 group relative
-          ${active ? 'bg-accent-glass text-accent-main shadow-[inset_0_0_0_1px_var(--color-accent-main)]' : 'text-text-muted hover:bg-item-hover hover:text-text-main'}
-        `}>
-				<span className='w-5 h-5 flex items-center justify-center'>{face.icon}</span>
+				active={active}
+				tooltip={
+					!open ? (
+						<>
+							{face.label}
+							{face.shortcut && <span className='ml-1.5 text-text-muted font-mono'>({face.shortcut})</span>}
+						</>
+					) : undefined
+				}>
+				{face.icon}
 				{/* Corner triangle — flyout indicator + direct open target */}
 				<span
 					onPointerDown={(e) => {
@@ -128,16 +128,7 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 					}}
 					className='absolute bottom-[3px] right-[3px] w-0 h-0 border-l-[5px] border-l-transparent border-b-[5px] border-b-current opacity-50'
 				/>
-				{/* Tooltip (hidden while the flyout is open) */}
-				{!open && (
-					<span
-						className='absolute left-full ml-3 px-2.5 py-1.5 bg-panel-glass backdrop-blur-md border border-panel-border text-text-main text-xs rounded-md whitespace-nowrap
-                       opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity z-50 shadow-panel'>
-						{face.label}
-						{face.shortcut && <span className='ml-1.5 text-text-muted font-mono'>({face.shortcut})</span>}
-					</span>
-				)}
-			</button>
+			</RailIconButton>
 			{open && (
 				<>
 					{/* Click-away layer */}
@@ -163,8 +154,6 @@ const FlyoutSlot: React.FC<{ variants: ToolSpec[]; activeTool: ToolId; onClick: 
 		</div>
 	)
 }
-
-const Divider: React.FC = () => <div className='w-6 h-px bg-panel-border mx-auto my-2' />
 
 // ─── Icons for tools without a lucide equivalent ─────────────────────────────
 
@@ -318,24 +307,26 @@ export const Toolbar: React.FC = () => {
 			// No browser context menu anywhere on the toolbar: flyout slots
 			// open their variant row on right-click; plain buttons do nothing.
 			onContextMenu={(e) => e.preventDefault()}
-			className='flex flex-col items-center gap-1 py-3 px-1.5 bg-panel-bg border-r border-panel-border z-40 shadow-glass'>
-			{tools.map((tool, i) => {
-				if (tool === 'divider') return <Divider key={i} />
-				if ('variants' in tool) {
-					return <FlyoutSlot key={tool.variants[0].id} variants={tool.variants} activeTool={activeTool} onClick={handleToolClick} />
-				}
-				return (
-					<ToolButton
-						key={tool.id}
-						toolId={tool.id}
-						icon={tool.icon}
-						label={tool.label}
-						shortcut={tool.shortcut}
-						active={activeTool === tool.id}
-						onClick={handleToolClick}
-					/>
-				)
-			})}
+			className='z-40 flex w-12 shrink-0 items-start justify-center border-r border-panel-border bg-panel-bg py-3 shadow-glass'>
+			<div className='flex flex-col items-center gap-0.5'>
+				{tools.map((tool, i) => {
+					if (tool === 'divider') return <RailDivider key={i} />
+					if ('variants' in tool) {
+						return <FlyoutSlot key={tool.variants[0].id} variants={tool.variants} activeTool={activeTool} onClick={handleToolClick} />
+					}
+					return (
+						<ToolButton
+							key={tool.id}
+							toolId={tool.id}
+							icon={tool.icon}
+							label={tool.label}
+							shortcut={tool.shortcut}
+							active={activeTool === tool.id}
+							onClick={handleToolClick}
+						/>
+					)
+				})}
+			</div>
 		</div>
 	)
 }

@@ -1,8 +1,10 @@
 import React, { useState } from 'react'
-import { GraduationCap, ChevronDown, ChevronUp, X } from 'lucide-react'
+import { GraduationCap, X } from 'lucide-react'
 import { useToolStore } from '@/store/toolStore'
 import { useUIStore } from '@/store/uiStore'
 import type { ToolId } from '@/types'
+import { AccordionHeader, AccordionHeaderAction } from '@/components/ui/AccordionHeader'
+import { RIGHT_OVERLAY_CARD_WIDTH } from '@/components/RightPanel/layout'
 
 /**
  * Instructor-lite (P3.10) — a small collapsible overlay card (bottom-right of
@@ -166,27 +168,23 @@ export const Instructor: React.FC = () => {
 
 	return (
 		<div
-			className='absolute bottom-3 right-3 w-72 rounded-lg border border-panel-border bg-panel-bg/95 backdrop-blur-md shadow-xl text-xs select-none overflow-hidden'
+			className='pointer-events-auto shrink-0 overflow-hidden rounded-lg border border-panel-border bg-panel-bg/95 text-xs shadow-xl backdrop-blur-md select-none'
+			style={{ width: RIGHT_OVERLAY_CARD_WIDTH }}
 			onMouseDown={(e) => e.stopPropagation()}
 			onPointerDown={(e) => e.stopPropagation()}
 			onDoubleClick={(e) => e.stopPropagation()}
 			onContextMenu={(e) => e.stopPropagation()}>
-			<div className='flex items-center gap-2 px-3 py-2 bg-item-hover/60 border-b border-panel-border'>
-				<GraduationCap size={13} className='text-accent-main shrink-0' />
-				<span className='flex-1 font-semibold text-text-main truncate'>{help.name}</span>
-				<button
-					className='text-text-muted hover:text-text-main cursor-pointer'
-					title={collapsed ? 'Expand' : 'Collapse'}
-					onClick={() => setCollapsed((c) => !c)}>
-					{collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-				</button>
-				<button
-					className='text-text-muted hover:text-text-main cursor-pointer'
-					title='Hide Instructor (Window → Instructor)'
-					onClick={() => useUIStore.getState().toggleInstructor()}>
-					<X size={13} />
-				</button>
-			</div>
+			<AccordionHeader
+				title={help.name}
+				icon={<GraduationCap size={13} />}
+				expanded={!collapsed}
+				onToggle={() => setCollapsed((c) => !c)}
+				actions={
+					<AccordionHeaderAction title='Hide Instructor (Window → Instructor)' onClick={() => useUIStore.getState().toggleInstructor()}>
+						<X size={13} />
+					</AccordionHeaderAction>
+				}
+			/>
 			{!collapsed && (
 				<div className='px-3 py-2.5 flex flex-col gap-2'>
 					<ul className='flex flex-col gap-1 text-text-main'>

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react'
 import { Plus, Eye, EyeOff, Lock, Unlock, Trash2 } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
+import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { Modal } from '@/components/Modal'
 import { useSceneStore } from '@/store/sceneStore'
 import { countLayerEntities, deleteTag, getDefaultLayerId } from '@/core/Layers'
@@ -62,15 +63,14 @@ export const TagsPanel: React.FC = () => {
 		<PanelContainer
 			title='Tags'
 			headerAction={
-				<button
-					className='text-text-muted hover:text-text-main p-1 rounded-md hover:bg-item-active transition-colors'
+				<AccordionHeaderAction
 					onClick={(e) => {
 						e.stopPropagation()
 						setAddingNew(true)
 					}}
 					title='Add tag'>
 					<Plus size={14} />
-				</button>
+				</AccordionHeaderAction>
 			}>
 			{/* Column headers */}
 			<div className='flex items-center px-3 py-2 bg-item-hover/50 border-b border-panel-border'>

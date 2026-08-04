@@ -14,7 +14,7 @@ import { getPathInstances } from '@/core/EditContext'
 import { instanceDisplayName } from '@/core/GroupOperations'
 import { setHiddenGeometryPickable } from '@/core/InferenceEngine'
 import { isAnyModalOpen } from '@/store/dialogStore'
-import { Instructor } from '@/components/Instructor'
+import { getBackgroundColors, type SystemColorScheme } from '@/utils/systemColorScheme'
 
 export const Viewport: React.FC = () => {
 	const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -24,6 +24,8 @@ export const Viewport: React.FC = () => {
 	const inferenceRendererRef = useRef<InferenceRenderer | null>(null)
 
 	const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hit: ContextHit } | null>(null)
+	// Match the server fallback for hydration; the effect immediately applies the live OS preference.
+	const [systemColorScheme, setSystemColorScheme] = useState<SystemColorScheme>('dark')
 	const prevModelVersionRef = useRef(-1)
 
 	const modelVersion = useSceneStore((s) => s.modelVersion)
@@ -32,8 +34,18 @@ export const Viewport: React.FC = () => {
 	const model = useSceneStore((s) => s.model)
 	const viewOptions = useUIStore((s) => s.viewOptions)
 	const styleSettings = useUIStore((s) => s.styleSettings)
+	const backgroundColorOverrides = useUIStore((s) => s.backgroundColorOverrides)
+	const backgroundColorMode = useUIStore((s) => s.backgroundColorMode)
 	const renderStyle = useUIStore((s) => s.renderStyle)
 	const cameraMode = useUIStore((s) => s.cameraMode)
+
+	useEffect(() => {
+		const media = window.matchMedia('(prefers-color-scheme: light)')
+		const update = () => setSystemColorScheme(media.matches ? 'light' : 'dark')
+		update()
+		media.addEventListener('change', update)
+		return () => media.removeEventListener('change', update)
+	}, [])
 
 	// Initialize renderer
 	useEffect(() => {
@@ -76,6 +88,7 @@ export const Viewport: React.FC = () => {
 			inferenceRenderer,
 			canvas,
 			getCanvasSize: () => ({ width: canvas.clientWidth, height: canvas.clientHeight }),
+			isPointInsideEditBoundary: (x, y) => vr.isPointInsideEditBoundary(x, y),
 		}
 		toolManager.setContext(ctx)
 
@@ -141,12 +154,13 @@ export const Viewport: React.FC = () => {
 	useEffect(() => {
 		const vr = rendererRef.current
 		if (!vr) return
+		const defaultColors = getBackgroundColors(backgroundColorMode, systemColorScheme)
 		vr.setEdgeColor(styleSettings.edgeColor)
-		vr.setSkyColor(styleSettings.skyColor)
-		vr.setGroundColor(styleSettings.groundColor)
+		vr.setSkyColor(backgroundColorOverrides.skyColor ? styleSettings.skyColor : defaultColors.skyColor)
+		vr.setGroundColor(backgroundColorOverrides.groundColor ? styleSettings.groundColor : defaultColors.groundColor)
 		vr.setFog(styleSettings.fogEnabled, styleSettings.fogDensity)
 		vr.setSunPosition(styleSettings.sunAzimuth, styleSettings.sunAltitude)
-	}, [styleSettings])
+	}, [styleSettings, backgroundColorOverrides, backgroundColorMode, systemColorScheme])
 
 	useEffect(() => {
 		const vr = rendererRef.current
@@ -334,8 +348,6 @@ export const Viewport: React.FC = () => {
 					))}
 				</div>
 			)}
-			{/* Instructor-lite tool help card (P3.10) — bottom-right overlay. */}
-			<Instructor />
 			{contextMenu && (
 				<ContextMenu
 					x={contextMenu.x}

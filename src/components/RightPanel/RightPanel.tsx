@@ -1,5 +1,16 @@
 import React from 'react'
-import { Info, Layers, Palette, Camera, AlignLeft, ChevronLeft, ChevronRight, Spline, Brush, Package } from 'lucide-react'
+import {
+	Info,
+	Layers,
+	Palette,
+	Camera,
+	AlignLeft,
+	ChevronLeft,
+	ChevronRight,
+	Spline,
+	Brush,
+	Package,
+} from 'lucide-react'
 import { EntityInfo } from '@/components/Panels/EntityInfo'
 import { MaterialsPanel } from '@/components/Panels/MaterialsPanel'
 import { TagsPanel } from '@/components/Panels/TagsPanel'
@@ -9,52 +20,34 @@ import { SoftenEdgesPanel } from '@/components/Panels/SoftenEdgesPanel'
 import { StylesPanel } from '@/components/Panels/StylesPanel'
 import { ComponentsPanel } from '@/components/Panels/ComponentsPanel'
 import { useUIStore, type RightPanelTab } from '@/store/uiStore'
+import { RailIconButton } from '@/components/ui/RailIconButton'
+import { RIGHT_OVERLAY_CARD_WIDTH, RIGHT_OVERLAY_GAP, RIGHT_OVERLAY_RAIL_WIDTH } from './layout'
 
-type PanelTab = RightPanelTab
-
-interface TabButtonProps {
-	id: PanelTab
-	icon: React.ReactNode
-	label: string
-	active: boolean
-	onClick: () => void
-}
-
-const TabButton: React.FC<TabButtonProps> = ({ icon, label, active, onClick }) => (
-	<button
-		className={`
-      flex flex-col items-center justify-center gap-1 px-1 py-3 text-center w-full shrink-0
-      transition-all duration-200 text-xs relative
-      ${active ? 'text-accent-main bg-item-active' : 'text-text-muted hover:bg-item-hover hover:text-text-main'}
-    `}
-		onClick={onClick}
-		title={label}>
-		{active && <div className='absolute left-0 top-0 bottom-0 w-0.5 bg-accent-main rounded-r-full' />}
-		<span>{icon}</span>
-		<span className='leading-none font-medium tracking-wide' style={{ fontSize: '9px' }}>
-			{label}
-		</span>
-	</button>
-)
-
-/** Tab strip definition — one row per RightPanel tab (8 tabs as of P3.9). */
-const TABS: Array<{ id: PanelTab; label: string; icon: React.ReactNode }> = [
-	{ id: 'info', label: 'INFO', icon: <Info size={18} strokeWidth={1.5} /> },
-	{ id: 'tags', label: 'TAGS', icon: <Layers size={18} strokeWidth={1.5} /> },
-	{ id: 'materials', label: 'COLORS', icon: <Palette size={18} strokeWidth={1.5} /> },
-	{ id: 'styles', label: 'STYLES', icon: <Brush size={18} strokeWidth={1.5} /> },
-	{ id: 'components', label: 'COMPNTS', icon: <Package size={18} strokeWidth={1.5} /> },
-	{ id: 'scenes', label: 'SCENES', icon: <Camera size={18} strokeWidth={1.5} /> },
-	{ id: 'outliner', label: 'OUTLINE', icon: <AlignLeft size={18} strokeWidth={1.5} /> },
-	{ id: 'soften', label: 'SOFTEN', icon: <Spline size={18} strokeWidth={1.5} /> },
+/** The rail stays compact; labels are exposed through tooltips and accessible names. */
+const TABS: Array<{ id: RightPanelTab; label: string; icon: React.ReactNode }> = [
+	{ id: 'info', label: 'Entity Info', icon: <Info size={18} strokeWidth={1.5} /> },
+	{ id: 'tags', label: 'Tags', icon: <Layers size={18} strokeWidth={1.5} /> },
+	{ id: 'materials', label: 'Materials', icon: <Palette size={18} strokeWidth={1.5} /> },
+	{ id: 'styles', label: 'Styles', icon: <Brush size={18} strokeWidth={1.5} /> },
+	{ id: 'components', label: 'Components', icon: <Package size={18} strokeWidth={1.5} /> },
+	{ id: 'scenes', label: 'Scenes', icon: <Camera size={18} strokeWidth={1.5} /> },
+	{ id: 'outliner', label: 'Outliner', icon: <AlignLeft size={18} strokeWidth={1.5} /> },
+	{ id: 'soften', label: 'Soften Edges', icon: <Spline size={18} strokeWidth={1.5} /> },
 ]
 
 export const RightPanel: React.FC = () => {
-	// P3.1: the panel state lives in uiStore (single source of truth) so the
-	// Window menu can focus tabs and reflect the active one with checkmarks.
 	const { activeTab, collapsed } = useUIStore((s) => s.rightPanel)
-	const setActiveTab = (tab: PanelTab) => useUIStore.getState().setRightPanelTab(tab)
-	const setCollapsed = (c: boolean) => useUIStore.getState().setRightPanelCollapsed(c)
+	const open = !collapsed
+
+	const handleTabClick = (tab: RightPanelTab) => {
+		const store = useUIStore.getState()
+		if (!store.rightPanel.collapsed && store.rightPanel.activeTab === tab) {
+			store.setRightPanelCollapsed(true)
+			return
+		}
+		store.setRightPanelTab(tab)
+		store.setRightPanelCollapsed(false)
+	}
 
 	const renderPanel = () => {
 		switch (activeTab) {
@@ -77,39 +70,46 @@ export const RightPanel: React.FC = () => {
 		}
 	}
 
-	if (collapsed) {
-		return (
-			<div className='flex flex-col items-center py-3 shrink-0 bg-panel-bg border-l border-panel-border z-40 shadow-glass' style={{ width: '36px' }}>
-				<button
-					className='text-text-muted hover:text-text-main p-1.5 rounded-md hover:bg-item-hover transition-colors'
-					onClick={() => setCollapsed(false)}
-					title='Expand panel'>
-					<ChevronLeft size={16} />
-				</button>
-			</div>
-		)
-	}
-
 	return (
-		<div className='flex shrink-0 overflow-hidden bg-panel-bg border-l border-panel-border z-40 shadow-glass' style={{ width: '280px' }}>
-			{/* Tab strip — 8 tabs; the list scrolls on short windows while the
-			    collapse button stays pinned at the bottom (P3.8/P3.9). */}
-			<div className='flex flex-col shrink-0 bg-item-hover border-r border-panel-border' style={{ width: '56px' }}>
-				<div className='flex-1 min-h-0 overflow-y-auto flex flex-col'>
+		<div className='pointer-events-none absolute inset-0'>
+			{open && (
+				<div
+					className='panel-enter pointer-events-auto absolute top-0 max-h-full overflow-y-auto overflow-x-hidden rounded-lg border border-panel-border bg-panel-bg/95 shadow-xl backdrop-blur-md'
+					style={{ width: RIGHT_OVERLAY_CARD_WIDTH, right: RIGHT_OVERLAY_RAIL_WIDTH + RIGHT_OVERLAY_GAP }}>
+					{renderPanel()}
+				</div>
+			)}
+
+			<aside
+				className='pointer-events-auto absolute right-0 top-0 flex max-h-full w-12 flex-col rounded-lg border border-panel-border bg-panel-bg/95 p-1.5 shadow-xl backdrop-blur-md'
+				aria-label='Inspector panels'>
+				<div className='flex min-h-0 flex-1 flex-col items-center gap-0.5'>
 					{TABS.map((tab) => (
-						<TabButton key={tab.id} id={tab.id} icon={tab.icon} label={tab.label} active={activeTab === tab.id} onClick={() => setActiveTab(tab.id)} />
+						<RailIconButton
+							key={tab.id}
+							active={open && activeTab === tab.id}
+							tooltip={tab.label}
+							tooltipSide='left'
+							title={open && activeTab === tab.id ? `Close ${tab.label}` : `Open ${tab.label}`}
+							aria-label={open && activeTab === tab.id ? `Close ${tab.label}` : `Open ${tab.label}`}
+							aria-pressed={open && activeTab === tab.id}
+							onClick={() => handleTabClick(tab.id)}>
+							{tab.icon}
+						</RailIconButton>
 					))}
 				</div>
-				<button
-					className='flex items-center justify-center p-3 text-text-muted hover:text-text-main hover:bg-item-active transition-colors shrink-0'
-					onClick={() => setCollapsed(true)}
-					title='Collapse panel'>
-					<ChevronRight size={18} strokeWidth={1.5} />
-				</button>
-			</div>
 
-			{/* Panel content */}
-			<div className='flex-1 overflow-y-auto bg-panel-bg'>{renderPanel()}</div>
+				<div className='mt-1.5 shrink-0 border-t border-panel-border pt-1.5'>
+					<RailIconButton
+						tooltip={open ? 'Close panel' : 'Open last panel'}
+						tooltipSide='left'
+						onClick={() => useUIStore.getState().setRightPanelCollapsed(open)}
+						title={open ? 'Close panel' : 'Open last panel'}
+						aria-label={open ? 'Close panel' : 'Open last panel'}>
+						{open ? <ChevronRight size={17} strokeWidth={1.5} /> : <ChevronLeft size={17} strokeWidth={1.5} />}
+					</RailIconButton>
+				</div>
+			</aside>
 		</div>
 	)
 }

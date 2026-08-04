@@ -6,7 +6,18 @@ import { clearGuides } from '@/core/GeometryModel'
 import { clearModelAxes } from '@/core/Axes'
 import { useUIStore } from '@/store/uiStore'
 import { getToolManager, getViewportRenderer } from '@/utils/globals'
-import { newModel, openModelFile, saveModel, saveModelAs, importForeignFile, exportJSON, exportSTL, exportOBJ, exportGLB, exportPNG } from '@/core/fileIO'
+import {
+	newModel,
+	openModelFile,
+	saveModel,
+	saveModelAs,
+	importForeignFile,
+	exportSTL,
+	exportOBJ,
+	exportGLB,
+	exportPNG,
+	exportSVG,
+} from '@/core/fileIO'
 import { runSolidTool, getSolidToolPair } from '@/core/SolidTools'
 import { copySelectionToClipboard, cutSelection, pasteClipboard, hasClipboardContent } from '@/core/Clipboard'
 import { hideSelection, unhideAll, unhideLast, hasLastHidden, hasHiddenEntities } from '@/core/Visibility'
@@ -296,16 +307,24 @@ export const MenuBar: React.FC = () => {
 				{ label: 'Save', shortcut: 'Ctrl+S', action: saveModel },
 				{ label: 'Save As…', action: saveModelAs },
 				{ separator: true },
-				{ label: 'Import… (STL, OBJ, glTF)', action: () => void importForeignFile() },
-				{ separator: true },
+				{
+					label: 'Import',
+					submenu: [
+						{ label: 'STL (.stl)', action: () => void importForeignFile(undefined, '.stl') },
+						{ label: 'OBJ (.obj)', action: () => void importForeignFile(undefined, '.obj') },
+						{ label: 'FBX (.fbx)', action: () => void importForeignFile(undefined, '.fbx') },
+						{ label: 'glTF (.glb, .gltf)', action: () => void importForeignFile(undefined, '.glb,.gltf') },
+						{ label: 'SVG (.svg)', action: () => void importForeignFile(undefined, '.svg') },
+					],
+				},
 				{
 					label: 'Export',
 					submenu: [
-						{ label: 'JSON (.threemesh.json)', action: exportJSON },
 						{ label: 'STL (.stl)', action: () => void exportSTL() },
 						{ label: 'OBJ (.obj)', action: () => void exportOBJ() },
 						{ label: 'glTF (.glb)', action: () => void exportGLB() },
 						{ label: 'PNG Image (.png)', action: exportPNG },
+						{ label: 'SVG Vector (.svg)', action: () => void exportSVG() },
 					],
 				},
 			],

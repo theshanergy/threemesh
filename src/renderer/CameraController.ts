@@ -24,6 +24,7 @@ import * as THREE from 'three'
 const SCENE_HELPER_NAMES = new Set([
 	'axes', 'groundPlane', 'groundColorPlane',
 	'horizonBackground', 'ambient', 'sun', 'fill', 'sectionPlanes', 'temp',
+	'editContextBoundary',
 ])
 
 export class CameraController {

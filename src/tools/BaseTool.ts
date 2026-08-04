@@ -42,6 +42,7 @@ export interface ToolContext {
 	inferenceRenderer: ToolInferenceAPI
 	canvas: HTMLCanvasElement
 	getCanvasSize(): { width: number; height: number }
+	isPointInsideEditBoundary(x: number, y: number): boolean
 }
 
 export abstract class BaseTool {

@@ -37,3 +37,6 @@ Thumbs.db
 
 # Vite cache
 .vite/
+
+# Netlify local state
+.netlify/

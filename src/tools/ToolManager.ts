@@ -78,6 +78,9 @@ export class ToolManager {
   private lastNavX = 0
   private lastNavY = 0
 
+  /** Mouse/pen pointer whose click was consumed to leave an edit context. */
+  private editExitPointerId: number | null = null
+
   // ── Touch state (P4.3) ──────────────────────────────────────────────────
   /** Latest client coords of every active touch pointer. */
   private touchPoints = new Map<number, { x: number; y: number }>()
@@ -217,6 +220,12 @@ export class ToolManager {
       return
     }
 
+    if (e.button === 0 && this.closeEditContextIfOutside(e.clientX, e.clientY)) {
+      this.editExitPointerId = e.pointerId
+      e.preventDefault()
+      return
+    }
+
     this.activeTool?.onMouseDown(e)
   }
 
@@ -226,6 +235,8 @@ export class ToolManager {
       this.handleTouchMove(e)
       return
     }
+
+    if (this.editExitPointerId === e.pointerId) return
 
     if (this.isNavigating) {
       const dx = e.clientX - this.lastNavX
@@ -251,6 +262,11 @@ export class ToolManager {
       return
     }
 
+    if (this.editExitPointerId === e.pointerId) {
+      this.editExitPointerId = null
+      return
+    }
+
     if (this.isNavigating) {
       this.isNavigating = false
       return
@@ -263,6 +279,10 @@ export class ToolManager {
     if (!this.ctx) return
     if (e.pointerType === 'touch') {
       this.handleTouchUp(e, true)
+      return
+    }
+    if (this.editExitPointerId === e.pointerId) {
+      this.editExitPointerId = null
       return
     }
     if (this.isNavigating) this.isNavigating = false
@@ -372,6 +392,7 @@ export class ToolManager {
     if (!isPrimary || !p) return
     if (p.phase === 'pending' && !cancelled) {
       // Tap: forward the deferred down, then the up — click semantics.
+      if (this.closeEditContextIfOutside(e.clientX, e.clientY)) return
       this.activeTool?.onMouseDown(p.downEvent)
       this.activeTool?.onMouseUp(e)
     } else if (p.phase === 'tool') {
@@ -412,6 +433,25 @@ export class ToolManager {
       window.clearTimeout(this.primaryTouch.longPressTimer)
       this.primaryTouch.longPressTimer = null
     }
+  }
+
+  /**
+   * Close one edit-context level when a click lands beyond the projected
+   * padded enclosure. Reinitializing the active tool around the context
+   * change safely cancels any unfinished line/shape/transform operation and
+   * rebuilds context-sensitive gizmos against the parent selection.
+   */
+  private closeEditContextIfOutside(clientX: number, clientY: number): boolean {
+    if (!this.ctx) return false
+    const scene = useSceneStore.getState()
+    if (scene.editingPath.length === 0) return false
+    const rect = this.ctx.canvas.getBoundingClientRect()
+    if (this.ctx.isPointInsideEditBoundary(clientX - rect.left, clientY - rect.top)) return false
+
+    this.activeTool?.deactivate()
+    scene.closeEditContext()
+    this.activeTool?.activate(this.ctx)
+    return true
   }
 
   handleKeyDown(e: KeyboardEvent): void {
@@ -474,13 +514,28 @@ export class ToolManager {
     }
 
     // ── VCB (measurements) buffer ──────────────────────────────────────────
-    // SketchUp behavior: type anywhere, no click needed. Digits/'-'/'.' start
-    // a measurement; while the buffer is active ALL printable characters go
-    // to it (so unit letters, quotes, fractions, pairs all work and tool
-    // shortcuts don't fire mid-entry).
+    // Keyboard routing for numpad camera views and VCB measurements.
     const toolStore = useToolStore.getState()
     const buffer = toolStore.measurementBuffer
+    const vr = getViewportRenderer()
+    const numpadView = NUMPAD_VIEWS.find(v => v.code === e.code)
+    // When no value is applicable, numpad 1–7 are camera shortcuts. During
+    // measurement entry the same physical keys are digits instead.
+    if (numpadView && vr && !toolStore.measurementEditable && buffer.length === 0) {
+      const locked = numpadView.view !== 'isometric'
+      vr.setView(numpadView.view)
+      useUIStore.getState().setView(numpadView.label, locked ? 'orthographic' : 'perspective', locked)
+      return
+    }
 
+    // Normalize numpad digits even with Num Lock off, where KeyboardEvent.key
+    // may otherwise be "End", "ArrowDown", etc.
+    const numpadDigit = /^Numpad([0-9])$/.exec(e.code)?.[1]
+    const measurementKey = numpadDigit ?? (e.code === 'NumpadDecimal' ? '.' : e.key)
+
+    // SketchUp behavior: type anywhere, no click needed. While a measurement
+    // buffer is active ALL printable characters go to it (so unit letters,
+    // quotes, fractions, pairs all work and tool shortcuts don't fire).
     if (buffer.length > 0) {
       if (e.key === 'Enter') {
         e.preventDefault()
@@ -497,17 +552,18 @@ export class ToolManager {
         toolStore.setMeasurementBuffer(buffer.slice(0, -1))
         return
       }
-      if (e.key.length === 1 && !e.altKey) {
+      if (measurementKey.length === 1 && !e.altKey) {
         e.preventDefault()
-        toolStore.setMeasurementBuffer(buffer + e.key)
+        toolStore.setMeasurementBuffer(buffer + measurementKey)
         return
       }
       // Non-printable keys (arrows, etc.) fall through to normal handling
-    } else if (/^[0-9.\-]$/.test(e.key)) {
+    } else if (toolStore.measurementEditable && /^[0-9.\-]$/.test(measurementKey)) {
       // Empty buffer: only measurement-starter characters begin VCB entry —
-      // letters remain tool shortcuts ('m' = Move tool; '3m' = 3 meters).
+      // and only while the active operation can accept a value. Letters remain
+      // tool shortcuts ('m' = Move tool; '3m' = 3 meters).
       e.preventDefault()
-      toolStore.setMeasurementBuffer(e.key)
+      toolStore.setMeasurementBuffer(measurementKey)
       return
     }
 
@@ -560,17 +616,6 @@ export class ToolManager {
         break
     }
 
-    // Numpad view shortcuts (use e.code to detect numpad regardless of
-    // numlock) — from the shared NUMPAD_VIEWS table (tools/shortcuts.ts).
-    const vr = getViewportRenderer()
-    const entry = NUMPAD_VIEWS.find(v => v.code === e.code)
-    if (entry && vr) {
-      const locked = entry.view !== 'isometric'
-      vr.setView(entry.view)
-      useUIStore.getState().setView(entry.label, locked ? 'orthographic' : 'perspective', locked)
-      return
-    }
-
     this.activeTool?.onKeyDown(e)
   }
 
@@ -601,6 +646,7 @@ export class ToolManager {
     this.touchPoints.clear()
     this.primaryTouch = null
     this.touchNav = null
+    this.editExitPointerId = null
     this.onLongPress = null
     this.activeTool?.deactivate()
     this.activeTool = null

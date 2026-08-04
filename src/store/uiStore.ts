@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { RenderStyle, SceneStyleState } from '@/types'
+import { DARK_BACKGROUND_COLORS, type BackgroundColorMode } from '@/utils/systemColorScheme'
 
 /**
  * Default display style settings (P3.8 — Styles panel). The color defaults
@@ -10,12 +11,17 @@ import type { RenderStyle, SceneStyleState } from '@/types'
  */
 export const DEFAULT_STYLE_SETTINGS: SceneStyleState = {
 	edgeColor: '#4a4a52',
-	skyColor: '#0e0e11',
-	groundColor: '#161618',
+	skyColor: DARK_BACKGROUND_COLORS.skyColor,
+	groundColor: DARK_BACKGROUND_COLORS.groundColor,
 	fogEnabled: false,
 	fogDensity: 0.002,
 	sunAzimuth: 45,
 	sunAltitude: 55,
+}
+
+export interface BackgroundColorOverrides {
+	skyColor: boolean
+	groundColor: boolean
 }
 
 /**
@@ -55,6 +61,10 @@ export interface UIState {
 	viewOptions: ViewOptions
 	/** Display style settings (P3.8 Styles panel). Persisted; scenes may capture them. */
 	styleSettings: SceneStyleState
+	/** False means the corresponding background color follows the selected palette. */
+	backgroundColorOverrides: BackgroundColorOverrides
+	/** Palette underneath any per-color overrides. */
+	backgroundColorMode: BackgroundColorMode
 	renderStyle: RenderStyle
 	cameraMode: 'perspective' | 'orthographic'
 	activeMenuId: string | null
@@ -94,6 +104,12 @@ export interface UIState {
 	setRenderStyle(style: RenderStyle): void
 	/** Merge partial style settings (P3.8 Styles panel writes; scene activation applies full snapshots). */
 	setStyleSettings(updates: Partial<SceneStyleState>): void
+	/** Set a user-selected background color, overriding the selected palette for that field. */
+	setBackgroundColor(key: keyof BackgroundColorOverrides, color: string): void
+	/** Select a preset palette and clear user color overrides. */
+	setBackgroundColorMode(mode: BackgroundColorMode): void
+	/** Mark background colors as explicit (scene activation) or palette-derived. */
+	setBackgroundColorOverrides(overrides: Partial<BackgroundColorOverrides>): void
 	toggleViewOption(key: keyof ViewOptions): void
 	setViewOption(key: keyof ViewOptions, value: boolean): void
 	setCameraMode(mode: 'perspective' | 'orthographic'): void
@@ -114,7 +130,7 @@ export const useUIStore = create<UIState>()(
 		(set, get) => ({
 			rightPanel: {
 				activeTab: 'info' as RightPanelTab,
-				collapsed: false,
+				collapsed: true,
 			},
 			viewOptions: {
 				shadows: false,
@@ -127,6 +143,8 @@ export const useUIStore = create<UIState>()(
 				hiddenGeometry: false,
 			},
 			styleSettings: { ...DEFAULT_STYLE_SETTINGS },
+			backgroundColorOverrides: { skyColor: false, groundColor: false },
+			backgroundColorMode: 'system',
 			renderStyle: 'shaded',
 			cameraMode: 'perspective',
 			activeMenuId: null,
@@ -158,6 +176,24 @@ export const useUIStore = create<UIState>()(
 
 			setStyleSettings(updates) {
 				set((state) => ({ styleSettings: { ...state.styleSettings, ...updates } }))
+			},
+
+			setBackgroundColor(key, color) {
+				set((state) => ({
+					styleSettings: { ...state.styleSettings, [key]: color },
+					backgroundColorOverrides: { ...state.backgroundColorOverrides, [key]: true },
+				}))
+			},
+
+			setBackgroundColorMode(mode) {
+				set({
+					backgroundColorMode: mode,
+					backgroundColorOverrides: { skyColor: false, groundColor: false },
+				})
+			},
+
+			setBackgroundColorOverrides(overrides) {
+				set((state) => ({ backgroundColorOverrides: { ...state.backgroundColorOverrides, ...overrides } }))
 			},
 
 			toggleViewOption(key) {
@@ -221,12 +257,17 @@ export const useUIStore = create<UIState>()(
 			// (activeTab + collapsed, P3.1).
 			// v5 adds styleSettings (P3.8 Styles panel).
 			// v6 adds instructorVisible (P3.10 Instructor card, default ON).
+			// v7 changes the right panel to a compact floating inspector.
+			// v8 lets default sky/ground colors follow the OS color scheme.
+			// v9 adds explicit light/dark/system background palette selection.
 			// The migrate fills missing keys for older payloads.
-			version: 6,
+			version: 9,
 			migrate: (persisted) => {
 				const state = persisted as Pick<UIState, 'rightPanel' | 'viewOptions' | 'renderStyle' | 'cameraMode'> & {
 					panels?: unknown
 					styleSettings?: SceneStyleState
+					backgroundColorOverrides?: BackgroundColorOverrides
+					backgroundColorMode?: BackgroundColorMode
 					instructorVisible?: boolean
 				}
 				if (state?.viewOptions) {
@@ -239,19 +280,39 @@ export const useUIStore = create<UIState>()(
 				if (state) {
 					// v3 payloads carry the dead `panels` dict — drop it, seed defaults.
 					delete state.panels
-					state.rightPanel = state.rightPanel ?? { activeTab: 'info', collapsed: false }
+					state.rightPanel = {
+						activeTab: state.rightPanel?.activeTab ?? 'info',
+						collapsed: state.rightPanel?.collapsed ?? true,
+					}
 					// v4 payloads lack styleSettings (P3.8) — fill defaults; partial
 					// payloads (future fields) merge over the defaults.
 					state.styleSettings = { ...DEFAULT_STYLE_SETTINGS, ...(state.styleSettings ?? {}) }
+					// Existing non-default colors were user choices and remain overrides.
+					// The old hardcoded dark defaults become system-following colors.
+					state.backgroundColorOverrides = state.backgroundColorOverrides ?? {
+						skyColor: state.styleSettings.skyColor.toLowerCase() !== DEFAULT_STYLE_SETTINGS.skyColor,
+						groundColor: state.styleSettings.groundColor.toLowerCase() !== DEFAULT_STYLE_SETTINGS.groundColor,
+					}
+					state.backgroundColorMode = state.backgroundColorMode ?? 'system'
 					// v5 payloads lack instructorVisible (P3.10) — default ON.
 					state.instructorVisible = state.instructorVisible ?? true
 				}
-				return state as typeof state & { styleSettings: SceneStyleState; instructorVisible: boolean }
+				return state as typeof state & {
+					styleSettings: SceneStyleState
+					backgroundColorOverrides: BackgroundColorOverrides
+					backgroundColorMode: BackgroundColorMode
+					instructorVisible: boolean
+				}
 			},
 			partialize: (state) => ({
-				rightPanel: state.rightPanel,
+				rightPanel: {
+					activeTab: state.rightPanel.activeTab,
+					collapsed: state.rightPanel.collapsed,
+				},
 				viewOptions: state.viewOptions,
 				styleSettings: state.styleSettings,
+				backgroundColorOverrides: state.backgroundColorOverrides,
+				backgroundColorMode: state.backgroundColorMode,
 				renderStyle: state.renderStyle,
 				cameraMode: state.cameraMode,
 				instructorVisible: state.instructorVisible,

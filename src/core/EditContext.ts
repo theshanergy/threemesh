@@ -120,6 +120,92 @@ export function getPathInstances(model: SceneModel, path: string[]): ComponentIn
   return result
 }
 
+/**
+ * Padded, oriented world-space bounds of the innermost open edit context.
+ *
+ * Bounds are measured in the definition's local coordinates (including all
+ * nested instance geometry) and then transformed through the complete edit
+ * path. This keeps the box aligned with a rotated/scaled group, matching the
+ * edit boundary users see in SketchUp instead of producing a world-axis AABB.
+ * Corner order is 000, 100, 110, 010, 001, 101, 111, 011.
+ */
+export function getEditContextBoundaryCorners(
+  model: SceneModel,
+  path: string[],
+  paddingRatio = 0.04,
+): Vec3[] | null {
+  if (path.length === 0) return null
+  const resolved = resolveEditContext(model, path)
+  if (!resolved?.definitionId) return null
+
+  const bounds = new THREE.Box3()
+  collectContainerBounds(
+    model,
+    resolved.container,
+    new THREE.Matrix4(),
+    bounds,
+    0,
+  )
+  if (bounds.isEmpty()) return null
+
+  const size = bounds.getSize(new THREE.Vector3())
+  const maxDimension = Math.max(size.x, size.y, size.z)
+  // A point-only context still needs a visible/clickable enclosure. For all
+  // normal geometry, padding remains proportional to the group's own size.
+  const padding = maxDimension > 1e-9 ? maxDimension * paddingRatio : 0.1
+  bounds.min.addScalar(-padding)
+  bounds.max.addScalar(padding)
+
+  const { min, max } = bounds
+  const localCorners = [
+    new THREE.Vector3(min.x, min.y, min.z),
+    new THREE.Vector3(max.x, min.y, min.z),
+    new THREE.Vector3(max.x, max.y, min.z),
+    new THREE.Vector3(min.x, max.y, min.z),
+    new THREE.Vector3(min.x, min.y, max.z),
+    new THREE.Vector3(max.x, min.y, max.z),
+    new THREE.Vector3(max.x, max.y, max.z),
+    new THREE.Vector3(min.x, max.y, max.z),
+  ]
+  return localCorners.map((corner) => {
+    corner.applyMatrix4(resolved.matrix)
+    return [corner.x, corner.y, corner.z]
+  })
+}
+
+/** Add one definition container and all of its nested instances to a local box. */
+function collectContainerBounds(
+  model: SceneModel,
+  container: EditContainer,
+  matrix: THREE.Matrix4,
+  bounds: THREE.Box3,
+  depth: number,
+): void {
+  if (depth > 32) return
+  const point = new THREE.Vector3()
+  for (const vertex of Object.values(container.vertices)) {
+    point.set(vertex.x, vertex.y, vertex.z).applyMatrix4(matrix)
+    bounds.expandByPoint(point)
+  }
+  for (const instance of Object.values(container.instances)) {
+    const definition = model.componentDefinitions[instance.definitionId]
+    if (!definition) continue
+    const childMatrix = matrix.clone().multiply(new THREE.Matrix4().fromArray(instance.transform))
+    collectContainerBounds(
+      model,
+      {
+        vertices: definition.geometry.vertices,
+        edges: definition.geometry.edges,
+        faces: definition.geometry.faces,
+        instances: definition.geometry.instances ?? {},
+      },
+      childMatrix,
+      bounds,
+      depth + 1,
+    )
+  }
+}
+
 /** Find an instance anywhere in the model (root or nested in any definition). */
 export function findInstanceById(model: SceneModel, instanceId: string): ComponentInstance | null {
   const root = model.componentInstances[instanceId]

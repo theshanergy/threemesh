@@ -7,9 +7,8 @@ import type { RenderStyle, Vec3 } from '@/types'
 import { CameraController } from './CameraController'
 import { SceneSync } from './SceneSync'
 
-// SketchUp-style two-tone horizon colors, matched to the dark UI theme.
-// These are the DEFAULTS — the Styles panel (P3.8) overrides them live via
-// setSkyColor/setGroundColor (uiStore.styleSettings drives the setters).
+// Construction-time fallback colors. Viewport applies the selected light,
+// dark, or system defaults (plus user overrides) via the color setters.
 const SKY_COLOR = 0x0e0e11 // Matches --color-app-bg
 const GROUND_COLOR = 0x161618 // Matches --color-panel-bg
 
@@ -269,6 +268,36 @@ export class ViewportRenderer {
 
 	get useOrtho(): boolean {
 		return this._useOrtho
+	}
+
+	/**
+	 * Whether a canvas-space point lies inside the projected silhouette of the
+	 * open edit-context enclosure. Returns true when there is no usable box so
+	 * callers never close a context merely because it contains no renderable
+	 * geometry or the camera is currently inside/clipping through it.
+	 */
+	isPointInsideEditBoundary(x: number, y: number): boolean {
+		const corners = this.sceneSync.getEditBoundaryCorners()
+		if (!corners || corners.length < 8 || this._width <= 0 || this._height <= 0) return true
+
+		const camera = this.activeCamera
+		camera.updateMatrixWorld()
+		const projected: Array<{ x: number; y: number }> = []
+		for (const corner of corners) {
+			const cameraPoint = corner.clone().applyMatrix4(camera.matrixWorldInverse)
+			// A box crossing/behind the camera does not have a reliable bounded
+			// screen silhouette. Keep editing until the user moves the camera out.
+			if (cameraPoint.z >= -camera.near) return true
+			const ndc = corner.clone().project(camera)
+			if (!Number.isFinite(ndc.x) || !Number.isFinite(ndc.y)) return true
+			projected.push({
+				x: ((ndc.x + 1) / 2) * this._width,
+				y: ((-ndc.y + 1) / 2) * this._height,
+			})
+		}
+
+		const hull = convexHull2D(projected)
+		return hull.length >= 3 && pointInConvexPolygon({ x, y }, hull, 3)
 	}
 
 	setCameraMode(mode: 'perspective' | 'orthographic'): void {
@@ -531,4 +560,46 @@ export class ViewportRenderer {
 	get domElement(): HTMLCanvasElement {
 		return this.renderer.domElement
 	}
+}
+
+interface ScreenPoint { x: number; y: number }
+
+/** Monotonic-chain convex hull of the eight projected enclosure corners. */
+function convexHull2D(points: ScreenPoint[]): ScreenPoint[] {
+	const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y)
+	if (sorted.length <= 1) return sorted
+	const cross = (o: ScreenPoint, a: ScreenPoint, b: ScreenPoint) =>
+		(a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+	const lower: ScreenPoint[] = []
+	for (const point of sorted) {
+		while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], point) <= 0) lower.pop()
+		lower.push(point)
+	}
+	const upper: ScreenPoint[] = []
+	for (let i = sorted.length - 1; i >= 0; i--) {
+		const point = sorted[i]
+		while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], point) <= 0) upper.pop()
+		upper.push(point)
+	}
+	lower.pop()
+	upper.pop()
+	return lower.concat(upper)
+}
+
+/** Convex-polygon containment with a small screen-pixel boundary tolerance. */
+function pointInConvexPolygon(point: ScreenPoint, polygon: ScreenPoint[], tolerance: number): boolean {
+	let sign = 0
+	for (let i = 0; i < polygon.length; i++) {
+		const a = polygon[i]
+		const b = polygon[(i + 1) % polygon.length]
+		const dx = b.x - a.x
+		const dy = b.y - a.y
+		const cross = dx * (point.y - a.y) - dy * (point.x - a.x)
+		const allowed = tolerance * Math.hypot(dx, dy)
+		if (Math.abs(cross) <= allowed) continue
+		const current = Math.sign(cross)
+		if (sign !== 0 && current !== sign) return false
+		sign = current
+	}
+	return true
 }

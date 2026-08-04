@@ -15,6 +15,7 @@ import { getActiveSectionPlane } from '@/core/SectionPlanes'
 import { getViewportRenderer } from '@/utils/globals'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
+import { getBackgroundColors } from '@/utils/systemColorScheme'
 
 export const SCENE_TWEEN_MS = 800
 const THUMBNAIL_WIDTH = 160
@@ -57,6 +58,7 @@ function captureSceneState(): CapturedSceneState | null {
 	if (!vr) return null
 	const ui = useUIStore.getState()
 	const model = useSceneStore.getState().model
+	const defaultColors = getBackgroundColors(ui.backgroundColorMode)
 
 	// The perspective camera is the source of truth in both modes — the ortho
 	// camera mirrors it every frame (ViewportRenderer._syncOrthoFromPerspective).
@@ -89,7 +91,11 @@ function captureSceneState(): CapturedSceneState | null {
 		sectionState: { activePlaneId: getActiveSectionPlane(model)?.id ?? null },
 		// Display style settings (P3.8): edge/background colors, fog, sun.
 		// Rides the include-style flag like renderStyle/viewOptions.
-		styleState: { ...ui.styleSettings },
+		styleState: {
+			...ui.styleSettings,
+			skyColor: ui.backgroundColorOverrides.skyColor ? ui.styleSettings.skyColor : defaultColors.skyColor,
+			groundColor: ui.backgroundColorOverrides.groundColor ? ui.styleSettings.groundColor : defaultColors.groundColor,
+		},
 		thumbnail: captureSceneThumbnail(),
 	}
 }
@@ -177,6 +183,8 @@ export function activateScene(id: string): void {
 		// leave the current style settings untouched (tolerate absence).
 		if (scene.styleState !== undefined) {
 			ui.setStyleSettings(scene.styleState)
+			// Scene style colors are explicit snapshots, not system-derived defaults.
+			ui.setBackgroundColorOverrides({ skyColor: true, groundColor: true })
 		}
 	}
 
