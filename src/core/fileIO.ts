@@ -20,6 +20,9 @@ import { serializeModel, deserializeModel, FILE_EXTENSION } from '@/core/fileFor
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
+const MAX_NATIVE_FILE_BYTES = 50 * 1024 * 1024
+const MAX_FOREIGN_FILE_BYTES = 100 * 1024 * 1024
+
 // ─── Download helper ─────────────────────────────────────────────────────────
 
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -69,8 +72,11 @@ export async function saveModelAs(): Promise<void> {
 export async function openModelFile(): Promise<void> {
 	const file = await pickFile('.json,.threemesh')
 	if (!file) return
-	const text = await file.text()
 	try {
+		if (file.size > MAX_NATIVE_FILE_BYTES) {
+			throw new Error('File is larger than the 50 MB safety limit.')
+		}
+		const text = await file.text()
 		const { model, name } = deserializeModel(text)
 		useSceneStore.getState().loadModel(model)
 		const baseName = file.name.replace(/\.threemesh\.json$|\.json$/i, '')
@@ -670,6 +676,28 @@ interface ParsedForeignFile {
 	svg?: Omit<ParsedSVG, 'object'>
 }
 
+/** Prevent imported model files from causing background network requests. */
+function createLocalOnlyLoadingManager(): THREE.LoadingManager {
+	const manager = new THREE.LoadingManager()
+	manager.setURLModifier((url) => (/^(?:blob|data):/i.test(url) ? url : 'data:application/octet-stream;base64,'))
+	return manager
+}
+
+function assertGLTFResourcesAreEmbedded(text: string): void {
+	let document: unknown
+	try {
+		document = JSON.parse(text)
+	} catch {
+		throw new Error('glTF file is not valid JSON.')
+	}
+	if (typeof document !== 'object' || document === null) throw new Error('glTF file does not contain a JSON object.')
+	const gltf = document as { buffers?: Array<{ uri?: unknown }>; images?: Array<{ uri?: unknown }> }
+	const resources = [...(Array.isArray(gltf.buffers) ? gltf.buffers : []), ...(Array.isArray(gltf.images) ? gltf.images : [])]
+	if (resources.some((resource) => typeof resource?.uri === 'string' && !resource.uri.startsWith('data:'))) {
+		throw new Error('External glTF resources are blocked for privacy. Use a self-contained GLB or a glTF with embedded data URLs.')
+	}
+}
+
 async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 	const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
 	if (ext === 'stl') {
@@ -683,13 +711,14 @@ async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 	}
 	if (ext === 'fbx') {
 		const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js')
-		return { object: new FBXLoader().parse(await file.arrayBuffer(), '') }
+		return { object: new FBXLoader(createLocalOnlyLoadingManager()).parse(await file.arrayBuffer(), '') }
 	}
 	if (ext === 'glb' || ext === 'gltf') {
 		const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-		const buffer = await file.arrayBuffer()
+		const source = ext === 'gltf' ? await file.text() : await file.arrayBuffer()
+		if (typeof source === 'string') assertGLTFResourcesAreEmbedded(source)
 		const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-			new GLTFLoader().parse(buffer, '', resolve, reject)
+			new GLTFLoader(createLocalOnlyLoadingManager()).parse(source, '', resolve, reject)
 		})
 		return { object: gltf.scene }
 	}
@@ -759,6 +788,9 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 	const file = fileArg ?? (await pickFile(accept))
 	if (!file) return
 	try {
+		if (file.size > MAX_FOREIGN_FILE_BYTES) {
+			throw new Error('File is larger than the 100 MB safety limit.')
+		}
 		const parsed = await parseForeignFile(file)
 		if (parsed.svg) {
 			const settings = await showSVGImportDialog({

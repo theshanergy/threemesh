@@ -1,7 +1,19 @@
 {
   "name": "threemesh",
   "version": "1.0.0",
-  "description": "Production-ready browser-based 3D modeling application",
+  "description": "A local-first, browser-based 3D modeler built with React and Three.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/theshanergy/threemesh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/theshanergy/threemesh/issues"
+  },
+  "homepage": "https://github.com/theshanergy/threemesh#readme",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

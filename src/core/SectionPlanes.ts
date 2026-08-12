@@ -2,7 +2,7 @@
  * SectionPlanes — pure model operations + shared geometry for SketchUp-style
  * section planes.
  *
- * Scope decisions (P2.5, annotated in TODO.md):
+ * Scope decisions:
  * - ROOT-LEVEL ONLY: SketchUp attaches section planes to the open editing
  *   context; here they always live in the root model in world coordinates.
  * - SINGLE ACTIVE PLANE: SketchUp allows one active plane per context; with

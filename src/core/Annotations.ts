@@ -2,7 +2,7 @@
  * Annotations — pure model operations + shared geometry/hit-testing for
  * dimensions and leader text (P2.6).
  *
- * Scope decisions (annotated in TODO.md):
+ * Scope decisions:
  * - ROOT-LEVEL ONLY: like guides and section planes, annotations always live
  *   in the root model in world coordinates (SketchUp nests them per context).
  * - STATIC dimensions: a dimension stores raw world points, not vertex

@@ -4,8 +4,8 @@
  * Flow: hover to see the target plane (face/surface via inference, ground
  * fallback — same glue behavior as the Section Plane tool), click → modal
  * text dialog (P3.10) for the text (ONE prompt; height fixed at 12" and
- * extrusion at height/4 — VCB height/depth/font options are deferred, see
- * TODO.md) → the text geometry is generated (font lazy-loaded) and placed as
+ * extrusion at height/4 — configurable height/depth/font options are deferred)
+ * → the text geometry is generated (font lazy-loaded) and placed as
  * a component instance at the click point, oriented to the clicked plane.
  *
  * Placement works at the root only (like other annotation-family tools).

@@ -43,6 +43,7 @@ export const FILE_FORMAT = 'threemesh'
 export const FILE_VERSION = 1
 /** Canonical native extension. Plain `.json` also accepted on open. */
 export const FILE_EXTENSION = '.threemesh.json'
+const MAX_EMBEDDED_TEXTURE_LENGTH = 8 * 1024 * 1024
 
 export interface FileEnvelope {
 	format: typeof FILE_FORMAT
@@ -266,8 +267,12 @@ function validateSceneModel(raw: unknown): SceneModel {
 		// Textures must be embedded data: URLs — a model file must never trigger
 		// external fetches (http(s)/blob/file URLs are rejected outright).
 		if (m.textureUrl !== undefined && m.textureUrl !== null) {
-			if (typeof m.textureUrl !== 'string' || !m.textureUrl.startsWith('data:image/')) {
-				throw new Error(`Material "${id}" has an invalid textureUrl — textures must be embedded data: image URLs.`)
+			if (
+				typeof m.textureUrl !== 'string' ||
+				m.textureUrl.length > MAX_EMBEDDED_TEXTURE_LENGTH ||
+				!/^data:image\/(?:png|jpeg);base64,/i.test(m.textureUrl)
+			) {
+				throw new Error(`Material "${id}" has an invalid textureUrl — textures must be embedded PNG or JPEG data URLs under 8 MB.`)
 			}
 		}
 		// Texture scales: positive finite numbers (world units per repeat);

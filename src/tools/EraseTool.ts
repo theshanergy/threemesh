@@ -15,8 +15,8 @@ import { useUIStore } from '@/store/uiStore'
  * - none        → erase
  * - Ctrl        → soften + smooth edges
  * - Shift       → hide edges (Edge.hidden)
- * - Ctrl+Shift  → unsoften/unsmooth (also unhides — pragmatic extra so hidden
- *                 edges can be restored with the eraser; annotated in TODO)
+ * - Ctrl+Shift  → unsoften/unsmooth (also unhides so hidden edges can be
+ *                 restored with the eraser)
  * Modifier modes act on EDGES only; faces/instances/guides are untouched.
  */
 type EraseMode = 'erase' | 'soften' | 'hide' | 'unsoften'

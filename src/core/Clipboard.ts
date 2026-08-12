@@ -10,7 +10,7 @@
  * coordinates and paste routes through the EditContext funnels, copying in
  * one group and pasting in another preserves world position exactly.
  *
- * ANNOTATED DECISION (TODO.md P3.3): Ctrl+V pastes at a small fixed offset
+ * Design decision: Ctrl+V pastes at a small fixed offset
  * from the original, selects the copy and switches to the Move tool —
  * SketchUp Web's attach-ghost-to-cursor flow is deferred (MoveTool's
  * copy-drag machinery expects a live mousedown). Paste In Place

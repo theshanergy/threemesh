@@ -5,10 +5,14 @@ node_modules/
 dist/
 dist-ssr/
 
-# Environment variables
-.env
-.env.local
-.env.*.local
+# Environment variables and local credentials
+.env*
+!.env.example
+.npmrc
+*.key
+*.pem
+*.p12
+*.pfx
 
 # Logs
 logs/
@@ -34,6 +38,9 @@ Thumbs.db
 
 # TypeScript cache
 *.tsbuildinfo
+
+# Test output
+coverage/
 
 # Vite cache
 .vite/

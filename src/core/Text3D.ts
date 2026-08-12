@@ -1,7 +1,7 @@
 /**
  * Text3D — generate EXTRUDED 3D text as ordinary component geometry (P2.6).
  *
- * Implementation decisions (annotated in TODO.md):
+ * Implementation decisions:
  * - Font: helvetiker_regular (three.js example font) bundled as a JSON asset
  *   in src/assets. The three npm package (r185) no longer ships example
  *   fonts, so the JSON is vendored. Font + FontLoader + TextGeometry are all

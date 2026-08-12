@@ -3,7 +3,7 @@
  * definition, delete a definition (with all its instances), select a
  * definition's instances.
  *
- * ANNOTATED DECISIONS (TODO.md P3.9):
+ * Design decisions:
  * - Placement uses the P3.3 paste pattern: the new instance lands at the
  *   definition origin (identity transform), is selected, and the Move tool
  *   activates so it can be repositioned immediately — SketchUp Web's

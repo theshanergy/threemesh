@@ -8,7 +8,7 @@
  *     the current selection.
  *  2. buildContextMenuItems — build the menu for the resolved entity kind.
  *
- * ANNOTATED SKIPS (TODO.md P3.2): edge "Divide" (needs an N-segment
+ * Deferred features: edge "Divide" (needs an N-segment
  * interactive flow); empty-space "Hide Rest of Model" (needs per-context
  * rest-of-model dimming).
  */
@@ -553,7 +553,7 @@ function emptySpaceMenu(): ContextMenuItem[] {
     })
   }
 
-  // NOTE: "Hide Rest of Model" is SKIPPED this pass (TODO.md annotation).
+  // "Hide Rest of Model" is deferred until per-context dimming is available.
 
   if (store.editingPath.length > 0) {
     const openDef = getPathInstances(store.model, store.editingPath).slice(-1)[0]

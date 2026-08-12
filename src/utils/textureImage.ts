@@ -9,6 +9,7 @@
 
 /** Max texture dimension (px) stored in a material. */
 export const MAX_TEXTURE_DIMENSION = 1024
+export const MAX_TEXTURE_FILE_BYTES = 20 * 1024 * 1024
 
 /**
  * Default texture scale: world units (inches) covered by one texture repeat.
@@ -23,6 +24,10 @@ export const DEFAULT_TEXTURE_SCALE = 12
  * JPEG to keep the payload small.
  */
 export async function imageFileToDataURL(file: File, maxDim = MAX_TEXTURE_DIMENSION): Promise<string> {
+	if (file.size > MAX_TEXTURE_FILE_BYTES) throw new Error('Texture is larger than the 20 MB safety limit.')
+	if (file.type && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+		throw new Error('Texture must be a PNG, JPEG, or WebP image.')
+	}
 	const objectUrl = URL.createObjectURL(file)
 	try {
 		const img = await new Promise<HTMLImageElement>((resolve, reject) => {

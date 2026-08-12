@@ -516,8 +516,8 @@ function transformSelectedSectionPlanes(
 // ─── Annotation Transform Helper (P2.6) ──────────────────────────────────────
 
 /**
- * Translate any SELECTED annotations by `delta`. KEEP-IT-SIMPLE semantics
- * (annotated in TODO.md): a dimension moves its OFFSET only (the measured
+ * Translate any SELECTED annotations by `delta`. A dimension moves its
+ * OFFSET only (the measured
  * endpoints a/b stay pinned — Move repositions the dimension line); a text
  * annotation moves its ANCHOR (the label follows since screenOffset is
  * unchanged; SketchUp's label-only drag is deferred). Rotate/Scale ignore
