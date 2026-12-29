@@ -153,3 +153,20 @@ test('painting a translated group keeps local coordinates and undo restores the 
   expect(scene().model).toBe(locked)
   expect(scene().historyIndex).toBe(0)
 })
+
+test('dense triangles remain paintable even when every pixel is close to a hard edge', () => {
+  let id = ''
+  const model = appendGeometry(createEmptyModel(), add => {
+    const a = add.vertex([0.9, 0, 0.9])
+    const b = add.vertex([0.9, 0, 1.2])
+    const c = add.vertex([1.2, 0, 0.9])
+    add.edge(a, b)
+    add.edge(b, c)
+    add.edge(c, a)
+    id = add.face([a, b, c])
+  })
+  scene().loadModel(model)
+  const { tool, at } = bucket()
+  tool.onMouseDown(at(1))
+  expect(scene().model.faces[id].materialId).toBe('color-blue')
+})

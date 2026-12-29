@@ -31,7 +31,9 @@ export class PaintTool extends BaseTool {
     const pos = this.getCanvasPos(e)
     const { width, height } = this.ctx.getCanvasSize()
     const ray = this.getRay(pos.x, pos.y, width, height)
-    const hit = raycastModel(model, ray, this.ctx.camera, width, height, pos.x, pos.y)
+    // A dense triangle may have no pixels outside the ordinary edge snap
+    // radius. Paint the closest surface, respecting closed components.
+    const hit = raycastModel(model, ray, this.ctx.camera, width, height, pos.x, pos.y, 0)
     return hit?.type === 'face' ? hit.id : null
   }
 

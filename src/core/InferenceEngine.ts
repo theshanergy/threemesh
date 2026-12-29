@@ -1008,7 +1008,7 @@ export function raycastModelAll(
 			const hit = intersectFace(ray, query.worldFace(face, part, world), query)
 			if (hit) record('face', face.id, hit.point)
 		}
-		if (instanceId !== undefined && instances.get(instanceId)?.type === 'face') return
+		if (pixelRadius <= 0 || (instanceId !== undefined && instances.get(instanceId)?.type === 'face')) return
 		for (const edge of geometry.segments.query(near)) {
 			if (!edge.selectable) continue
 			const segment = query.clip(world(edge.a), world(edge.b))
