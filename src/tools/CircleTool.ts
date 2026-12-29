@@ -14,7 +14,7 @@ interface CircleCommit {
   plane: DrawingPlane
   center: Vec3
   radius: number
-  historyIndex: number
+  historyRevision: number
 }
 
 export class CircleTool extends BaseTool {
@@ -94,7 +94,7 @@ export class CircleTool extends BaseTool {
     store.pushToHistory('Draw Circle')
 
     // Retain params so a typed radius / segment count can re-apply
-    this.lastCommit = { plane, center, radius, historyIndex: useSceneStore.getState().historyIndex }
+    this.lastCommit = { plane, center, radius, historyRevision: useSceneStore.getState().historyRevision }
 
     this.ctx.sceneSync.clearTemp()
   }
@@ -119,9 +119,9 @@ export class CircleTool extends BaseTool {
       if (this.center) return true
       // Just committed: rebuild the circle with the new segment count
       if (this.lastCommit) {
-        const { plane, center, radius, historyIndex } = this.lastCommit
+        const { plane, center, radius, historyRevision } = this.lastCommit
         const points = planeRingPoints(plane, center, radius, this.segments)
-        const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
+        const ok = this.reapplyLastCommit(historyRevision, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
         if (!ok) return false
       }
       return true
@@ -143,11 +143,11 @@ export class CircleTool extends BaseTool {
 
     // Just committed: re-apply with the typed radius
     if (this.lastCommit) {
-      const { plane, center, historyIndex } = this.lastCommit
+      const { plane, center, historyRevision } = this.lastCommit
       const points = planeRingPoints(plane, center, radius, this.segments)
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
+      const ok = this.reapplyLastCommit(historyRevision, 'Draw Circle', base => commitLoop(base, points, { curve: true }).model)
       if (!ok) return false
-      this.lastCommit = { plane, center, radius, historyIndex }
+      this.lastCommit = { plane, center, radius, historyRevision }
       useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
       return true
     }

@@ -64,7 +64,7 @@ export class OffsetTool extends SnapshotBasedTool {
 	private lastAppliedDistance = 0
 
 	/** Params retained after a commit so a typed distance can re-apply it. */
-	private lastCommit: { faceId: string; sign: number; historyIndex: number } | null = null
+	private lastCommit: { faceId: string; sign: number; historyRevision: number } | null = null
 
 	deactivate(): void {
 		if (this.state.phase === 'active') this.cancel()
@@ -151,7 +151,7 @@ export class OffsetTool extends SnapshotBasedTool {
 		this.lastCommit = {
 			faceId,
 			sign: Math.sign(distance) || 1,
-			historyIndex: useSceneStore.getState().historyIndex,
+			historyRevision: useSceneStore.getState().historyRevision,
 		}
 		useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
 	}
@@ -186,7 +186,7 @@ export class OffsetTool extends SnapshotBasedTool {
 				this.lastCommit = {
 					faceId: this.state.activeFaceId,
 					sign: Math.sign(this.lastDistance) || 1,
-					historyIndex: useSceneStore.getState().historyIndex,
+					historyRevision: useSceneStore.getState().historyRevision,
 				}
 			}
 		} else {
@@ -235,9 +235,9 @@ export class OffsetTool extends SnapshotBasedTool {
 		// Just committed: re-apply relative to the committed direction —
 		// negative flips to the other side.
 		if (this.lastCommit) {
-			const { faceId, sign, historyIndex } = this.lastCommit
+			const { faceId, sign, historyRevision } = this.lastCommit
 			const distance = sign * value
-			const ok = this.reapplyLastCommit(historyIndex, 'Offset', (base) =>
+			const ok = this.reapplyLastCommit(historyRevision, 'Offset', (base) =>
 				base.faces[faceId] ? offsetFaceComplete(base, faceId, distance) : null,
 			)
 			if (!ok) return false

@@ -50,7 +50,7 @@ export class ScaleTool extends SnapshotBasedTool {
     axis: 0 | 1 | 2 | null
     /** Original selection size along the dragged axis (absolute typed sizes). */
     axisSize: number
-    historyIndex: number
+    historyRevision: number
   } | null = null
 
   activate(ctx: ToolContext): void {
@@ -130,7 +130,7 @@ export class ScaleTool extends SnapshotBasedTool {
         kind: grip.kind,
         axis: grip.axis,
         axisSize: grip.axis !== null ? bounds.size[grip.axis] : vec3Length(bounds.size),
-        historyIndex: this.scene.historyIndex,
+        historyRevision: this.scene.historyRevision,
       }
     } else {
       this.restoreSnapshot()
@@ -208,7 +208,7 @@ export class ScaleTool extends SnapshotBasedTool {
         kind: this.drag.grip.kind,
         axis: this.drag.grip.axis,
         axisSize: this.dragAxisSize(),
-        historyIndex: this.scene.historyIndex,
+        historyRevision: this.scene.historyRevision,
       }
       this.endDrag()
       useToolStore.getState().setMeasurement(this.formatFactors([fx, fy, fz]))
@@ -217,8 +217,8 @@ export class ScaleTool extends SnapshotBasedTool {
 
     // Just committed: re-apply at the exact typed factor(s)
     if (this.lastCommit) {
-      const { ids, anchor, historyIndex } = this.lastCommit
-      const ok = this.reapplyLastCommit(historyIndex, 'Scale', base => scaleSelection(base, ids, anchor, fx, fy, fz))
+      const { ids, anchor, historyRevision } = this.lastCommit
+      const ok = this.reapplyLastCommit(historyRevision, 'Scale', base => scaleSelection(base, ids, anchor, fx, fy, fz))
       if (!ok) return false
       useToolStore.getState().setMeasurement(this.formatFactors([fx, fy, fz]))
       this.refreshGizmo()

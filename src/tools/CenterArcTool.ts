@@ -29,7 +29,7 @@ interface CenterArcCommit {
   radius: number
   startAngle: number
   sweep: number
-  historyIndex: number
+  historyRevision: number
 }
 
 /**
@@ -212,7 +212,7 @@ export class CenterArcTool extends BaseTool {
    * detection. Pie: closed loop center→arc→center via commitLoop, which
    * guarantees the wedge face.
    */
-  private buildModel(model: SceneModel, params: Omit<CenterArcCommit, 'historyIndex'>): SceneModel | null {
+  private buildModel(model: SceneModel, params: Omit<CenterArcCommit, 'historyRevision'>): SceneModel | null {
     const points = this.arcPoints(params.plane, params.center, params.start, params.radius, params.startAngle, params.sweep)
     if (this.pie) {
       return commitLoop(model, [params.center, ...points]).model
@@ -244,7 +244,7 @@ export class CenterArcTool extends BaseTool {
     if (!committed) return
     store.pushToHistory(this.pie ? 'Draw Pie' : 'Draw Arc')
 
-    this.lastCommit = { ...params, historyIndex: useSceneStore.getState().historyIndex }
+    this.lastCommit = { ...params, historyRevision: useSceneStore.getState().historyRevision }
 
     this.ctx.sceneSync.clearTemp()
     this.reset()
@@ -292,9 +292,9 @@ export class CenterArcTool extends BaseTool {
       const sign = deg < 0 ? -1 : prev.sweep < 0 ? -1 : 1
       const sweep = sign * Math.abs(deg) * (Math.PI / 180)
       const params = { ...prev, sweep }
-      const ok = this.reapplyLastCommit(prev.historyIndex, this.pie ? 'Draw Pie' : 'Draw Arc', base => this.buildModel(base, params))
+      const ok = this.reapplyLastCommit(prev.historyRevision, this.pie ? 'Draw Pie' : 'Draw Arc', base => this.buildModel(base, params))
       if (!ok) return false
-      this.lastCommit = { ...params, historyIndex: prev.historyIndex }
+      this.lastCommit = { ...params, historyRevision: prev.historyRevision }
       useToolStore.getState().setMeasurement(formatAngle(sweep))
       return true
     }

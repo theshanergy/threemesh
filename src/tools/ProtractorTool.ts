@@ -63,7 +63,7 @@ export class ProtractorTool extends BaseTool {
 	/** Angle of the current phase-3 preview (radians, CCW about the normal). */
 	private currentAngle = 0
 	/** Params retained after a commit so a typed angle can re-place the guide. */
-	private lastCommit: { center: Vec3; baseDir: Vec3; perpDir: Vec3; historyIndex: number } | null = null
+	private lastCommit: { center: Vec3; baseDir: Vec3; perpDir: Vec3; historyRevision: number } | null = null
 
 	activate(ctx: Parameters<BaseTool['activate']>[0]): void {
 		super.activate(ctx)
@@ -217,7 +217,7 @@ export class ProtractorTool extends BaseTool {
 			center,
 			baseDir,
 			perpDir,
-			historyIndex: useSceneStore.getState().historyIndex,
+			historyRevision: useSceneStore.getState().historyRevision,
 		}
 		toolStore.setMeasurement(formatAngle(angle), true)
 		toolStore.setStatusText(
@@ -269,7 +269,7 @@ export class ProtractorTool extends BaseTool {
 		const c = this.lastCommit
 		if (!c) return false
 		const dir = this.angleDirection(radians, c)
-		const ok = this.reapplyLastCommit(c.historyIndex, 'Place Guide', base =>
+		const ok = this.reapplyLastCommit(c.historyRevision, 'Place Guide', base =>
 			ProtractorTool.buildGuideLineModel(base, c.center, dir))
 		if (!ok) return false
 		useToolStore.getState().setMeasurement(formatAngle(radians), true)

@@ -19,7 +19,7 @@ interface RotRectCommit {
   a: Vec3
   b: Vec3
   width: number
-  historyIndex: number
+  historyRevision: number
 }
 
 /**
@@ -172,7 +172,7 @@ export class RotatedRectangleTool extends BaseTool {
       a: this.pointA,
       b: this.pointB,
       width: w,
-      historyIndex: useSceneStore.getState().historyIndex,
+      historyRevision: useSceneStore.getState().historyRevision,
     }
 
     this.ctx.sceneSync.clearTemp()
@@ -213,15 +213,15 @@ export class RotatedRectangleTool extends BaseTool {
 
     // Just committed: re-apply with the typed width.
     if (this.lastCommit) {
-      const { plane, a, b, width, historyIndex } = this.lastCommit
+      const { plane, a, b, width, historyRevision } = this.lastCommit
       const sign = (width < 0 ? -1 : 1) * (parsed.value < 0 ? -1 : 1)
       const w = sign * Math.abs(parsed.value)
       if (Math.abs(w) < 1e-4) return false
       const corners = RotatedRectangleTool.corners(plane, a, b, w)
       if (!corners) return false
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Rotated Rectangle', base => commitLoop(base, corners).model)
+      const ok = this.reapplyLastCommit(historyRevision, 'Draw Rotated Rectangle', base => commitLoop(base, corners).model)
       if (!ok) return false
-      this.lastCommit = { plane, a, b, width: w, historyIndex }
+      this.lastCommit = { plane, a, b, width: w, historyRevision }
       useToolStore.getState().setMeasurement(formatLength(Math.abs(w)))
       return true
     }

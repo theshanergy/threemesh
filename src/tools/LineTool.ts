@@ -18,7 +18,7 @@ interface LineState {
 interface LineCommit {
   start: Vec3
   dir: Vec3
-  historyIndex: number
+  historyRevision: number
 }
 
 export class LineTool extends BaseTool {
@@ -140,7 +140,7 @@ export class LineTool extends BaseTool {
     this.lastCommit = {
       start,
       dir: vec3Normalize(vec3Sub(endPoint, start)),
-      historyIndex: useSceneStore.getState().historyIndex,
+      historyRevision: useSceneStore.getState().historyRevision,
     }
 
     // Continue from the end point (chain lines)
@@ -189,10 +189,10 @@ export class LineTool extends BaseTool {
     // Just committed: re-place the last segment's endpoint at the typed
     // length along its original direction.
     if (this.lastCommit) {
-      const { start, dir, historyIndex } = this.lastCommit
+      const { start, dir, historyRevision } = this.lastCommit
       const end = vec3Add(start, vec3Scale(dir, len))
       if (vec3Distance(start, end) < 1e-4) return false
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Line', base => LineTool.buildLineModel(base, start, end))
+      const ok = this.reapplyLastCommit(historyRevision, 'Draw Line', base => LineTool.buildLineModel(base, start, end))
       if (!ok) return false
       // The chain continues from the re-placed endpoint
       if (this.state.isDrawing) {

@@ -102,22 +102,18 @@ export abstract class BaseTool {
 	/**
 	 * Re-apply a just-committed operation with an exact typed value.
 	 *
-	 * Since P0.1 the history entry at historyIndex-1 holds the pre-operation
-	 * model. Restores that snapshot content (WITHOUT moving the index), lets
-	 * the tool recompute with the typed value, applies the result, and
-	 * replaces the top history entry in place. Undo is not involved.
-	 *
-	 * `expectedIndex` is the historyIndex recorded at commit time — if it no
-	 * longer matches (undo/redo or another operation happened since), the
-	 * re-apply is rejected.
+	 * Recompute from the immutable pre-operation model. Repeated adjustments
+	 * replace the same entry. Changing context, navigating history or making
+	 * another edit invalidates the revision even if the cursor hasn't moved.
 	 */
 	protected reapplyLastCommit(
-		expectedIndex: number,
+		expectedRevision: number,
 		description: string,
 		recompute: (baseModel: SceneModel) => SceneModel | null,
 	): boolean {
 		const store = useSceneStore.getState()
-		if (store.historyIndex !== expectedIndex || store.historyIndex < 1) return false
+		if (store.historyRevision !== expectedRevision || store.historyIndex < 1) return false
+		if (store.model !== store.history[store.historyIndex].model) return false
 		const base = store.history[store.historyIndex - 1].model
 		// Route the recompute through the open edit context (identity at root).
 		let recomputed: SceneModel | null = null

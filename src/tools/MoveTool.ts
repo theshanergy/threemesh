@@ -36,9 +36,9 @@ export class MoveTool extends SnapshotBasedTool {
   /** Ids of the copies created by the latest copy preview. */
   private lastCopyIds: string[] = []
   /** Params retained after a plain-move commit so a typed distance can re-apply it. */
-  private lastCommit: { ids: string[]; dir: Vec3; historyIndex: number } | null = null
+  private lastCommit: { ids: string[]; dir: Vec3; historyRevision: number } | null = null
   /** Params retained after a copy-move commit for typed distances and Nx / N/ arrays. */
-  private lastCopyCommit: { ids: string[]; delta: Vec3; historyIndex: number } | null = null
+  private lastCopyCommit: { ids: string[]; delta: Vec3; historyRevision: number } | null = null
 
   deactivate(): void {
     // Tool switch mid-drag cancels rather than committing half a move.
@@ -117,7 +117,7 @@ export class MoveTool extends SnapshotBasedTool {
           ids: this.moveIds,
           delta: this.lastDelta,
           // Re-read state AFTER the push — this.scene snapshots are immutable.
-          historyIndex: this.scene.historyIndex,
+          historyRevision: this.scene.historyRevision,
         }
         this.lastCommit = null
       } else {
@@ -126,7 +126,7 @@ export class MoveTool extends SnapshotBasedTool {
           this.lastCommit = {
             ids: this.moveIds,
             dir: this.lastDir,
-            historyIndex: this.scene.historyIndex,
+            historyRevision: this.scene.historyRevision,
           }
         }
         this.lastCopyCommit = null
@@ -190,12 +190,12 @@ export class MoveTool extends SnapshotBasedTool {
         })
         this.scene.pushToHistory('Copy')
         if (this.lastCopyIds.length > 0) this.scene.setSelection(this.lastCopyIds)
-        this.lastCopyCommit = { ids, delta, historyIndex: this.scene.historyIndex }
+        this.lastCopyCommit = { ids, delta, historyRevision: this.scene.historyRevision }
         this.lastCommit = null
       } else {
         this.previewFromSnapshot(m => moveSelection(m, ids, delta))
         this.scene.pushToHistory('Move')
-        this.lastCommit = { ids, dir, historyIndex: this.scene.historyIndex }
+        this.lastCommit = { ids, dir, historyRevision: this.scene.historyRevision }
         this.lastCopyCommit = null
       }
 
@@ -209,28 +209,28 @@ export class MoveTool extends SnapshotBasedTool {
 
     // Just committed a copy: re-apply at the exact typed distance
     if (this.lastCopyCommit) {
-      const { ids, delta, historyIndex } = this.lastCopyCommit
+      const { ids, delta, historyRevision } = this.lastCopyCommit
       const len = Math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
       if (len < 1e-9) return false
       const newDelta = vec3Scale(delta, value / len)
       let copyIds: string[] = []
-      const ok = this.reapplyLastCommit(historyIndex, 'Copy', base => {
+      const ok = this.reapplyLastCommit(historyRevision, 'Copy', base => {
         const r = copyMoveSelection(base, ids, newDelta)
         copyIds = r.newIds
         return r.model
       })
       if (!ok) return false
       if (copyIds.length > 0) this.scene.setSelection(copyIds)
-      this.lastCopyCommit = { ids, delta: newDelta, historyIndex }
+      this.lastCopyCommit = { ids, delta: newDelta, historyRevision }
       useToolStore.getState().setMeasurement(formatLength(Math.abs(value)))
       return true
     }
 
     // Just committed a plain move: re-apply at the exact typed distance
     if (this.lastCommit) {
-      const { ids, dir, historyIndex } = this.lastCommit
+      const { ids, dir, historyRevision } = this.lastCommit
       const delta = vec3Scale(dir, value)
-      const ok = this.reapplyLastCommit(historyIndex, 'Move', base => moveSelection(base, ids, delta))
+      const ok = this.reapplyLastCommit(historyRevision, 'Move', base => moveSelection(base, ids, delta))
       if (!ok) return false
       useToolStore.getState().setMeasurement(formatLength(Math.abs(value)))
       return true
@@ -248,9 +248,9 @@ export class MoveTool extends SnapshotBasedTool {
    */
   private applyArray(kind: 'repeat' | 'divide', n: number): boolean {
     if (!this.lastCopyCommit || n < 1) return false
-    const { ids, delta, historyIndex } = this.lastCopyCommit
+    const { ids, delta, historyRevision } = this.lastCopyCommit
     let copyIds: string[] = []
-    const ok = this.reapplyLastCommit(historyIndex, kind === 'repeat' ? 'Move Array' : 'Move Divide', base => {
+    const ok = this.reapplyLastCommit(historyRevision, kind === 'repeat' ? 'Move Array' : 'Move Divide', base => {
       let m = base
       copyIds = []
       for (let k = 1; k <= n; k++) {

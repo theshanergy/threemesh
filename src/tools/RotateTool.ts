@@ -42,9 +42,9 @@ export class RotateTool extends SnapshotBasedTool {
   /** Ids of the copies created by the latest copy preview. */
   private lastCopyIds: string[] = []
   /** Params retained after a plain-rotate commit so a typed angle can re-apply it. */
-  private lastCommit: { ids: string[]; center: Vec3; axis: Vec3; historyIndex: number } | null = null
+  private lastCommit: { ids: string[]; center: Vec3; axis: Vec3; historyRevision: number } | null = null
   /** Params retained after a copy-rotate commit for typed angles and Nx / N/ arrays. */
-  private lastCopyCommit: { ids: string[]; center: Vec3; axis: Vec3; angle: number; historyIndex: number } | null = null
+  private lastCopyCommit: { ids: string[]; center: Vec3; axis: Vec3; angle: number; historyRevision: number } | null = null
 
   deactivate(): void {
     if (this.phase === 'endAngle') this.restoreSnapshot()
@@ -168,24 +168,24 @@ export class RotateTool extends SnapshotBasedTool {
 
     // Just committed a copy-rotate: re-apply at the exact typed angle
     if (this.lastCopyCommit) {
-      const { ids, center, axis, historyIndex } = this.lastCopyCommit
+      const { ids, center, axis, historyRevision } = this.lastCopyCommit
       let copyIds: string[] = []
-      const ok = this.reapplyLastCommit(historyIndex, 'Copy Rotate', base => {
+      const ok = this.reapplyLastCommit(historyRevision, 'Copy Rotate', base => {
         const r = copyRotateSelection(base, ids, center, axis, radians)
         copyIds = r.newIds
         return r.model
       })
       if (!ok) return false
       if (copyIds.length > 0) this.scene.setSelection(copyIds)
-      this.lastCopyCommit = { ids, center, axis, angle: radians, historyIndex }
+      this.lastCopyCommit = { ids, center, axis, angle: radians, historyRevision }
       useToolStore.getState().setMeasurement(formatAngle(radians))
       return true
     }
 
     // Just committed: re-apply the rotation at the exact typed angle
     if (this.lastCommit) {
-      const { ids, center, axis, historyIndex } = this.lastCommit
-      const ok = this.reapplyLastCommit(historyIndex, 'Rotate', base =>
+      const { ids, center, axis, historyRevision } = this.lastCommit
+      const ok = this.reapplyLastCommit(historyRevision, 'Rotate', base =>
         rotateSelection(base, ids, center, axis, radians))
       if (!ok) return false
       useToolStore.getState().setMeasurement(formatAngle(radians))
@@ -278,16 +278,16 @@ export class RotateTool extends SnapshotBasedTool {
     const ids = [...this.scene.selection.ids]
     const center = this.center!
     const axis = this.axis
-    // historyIndex is re-read via this.scene AFTER the push — state snapshots
+    // historyRevision is re-read via this.scene AFTER the push — state snapshots
     // returned by getState() are immutable.
     if (this.copyMode) {
       this.scene.pushToHistory('Copy Rotate')
       if (this.lastCopyIds.length > 0) this.scene.setSelection(this.lastCopyIds)
-      this.lastCopyCommit = { ids, center, axis, angle, historyIndex: this.scene.historyIndex }
+      this.lastCopyCommit = { ids, center, axis, angle, historyRevision: this.scene.historyRevision }
       this.lastCommit = null
     } else {
       this.scene.pushToHistory('Rotate')
-      this.lastCommit = { ids, center, axis, historyIndex: this.scene.historyIndex }
+      this.lastCommit = { ids, center, axis, historyRevision: this.scene.historyRevision }
       this.lastCopyCommit = null
     }
   }
@@ -298,9 +298,9 @@ export class RotateTool extends SnapshotBasedTool {
    */
   private applyArray(kind: 'repeat' | 'divide', n: number): boolean {
     if (!this.lastCopyCommit || n < 1) return false
-    const { ids, center, axis, angle, historyIndex } = this.lastCopyCommit
+    const { ids, center, axis, angle, historyRevision } = this.lastCopyCommit
     let copyIds: string[] = []
-    const ok = this.reapplyLastCommit(historyIndex, kind === 'repeat' ? 'Rotate Array' : 'Rotate Divide', base => {
+    const ok = this.reapplyLastCommit(historyRevision, kind === 'repeat' ? 'Rotate Array' : 'Rotate Divide', base => {
       let m = base
       copyIds = []
       for (let k = 1; k <= n; k++) {

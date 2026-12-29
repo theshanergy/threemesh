@@ -46,7 +46,7 @@ export class PushPullTool extends SnapshotBasedTool {
   private lastDistance = 0
 
   /** Params retained after a commit so a typed distance can re-apply it. */
-  private lastCommit: { faceId: string; sign: number; historyIndex: number } | null = null
+  private lastCommit: { faceId: string; sign: number; historyRevision: number } | null = null
 
   deactivate(): void {
     this.lastCommit = null
@@ -255,7 +255,7 @@ export class PushPullTool extends SnapshotBasedTool {
       this.lastCommit = {
         faceId: this.state.activeFaceId!,
         sign: Math.sign(this.lastDistance) || 1,
-        historyIndex: this.scene.historyIndex,
+        historyRevision: this.scene.historyRevision,
       }
     } else {
       this.restoreSnapshot()
@@ -308,9 +308,9 @@ export class PushPullTool extends SnapshotBasedTool {
 
     // Just committed: re-apply the extrusion with the exact typed distance
     if (this.lastCommit) {
-      const { faceId, sign, historyIndex } = this.lastCommit
+      const { faceId, sign, historyRevision } = this.lastCommit
       const distance = sign * value
-      const ok = this.reapplyLastCommit(historyIndex, 'Push/Pull', base =>
+      const ok = this.reapplyLastCommit(historyRevision, 'Push/Pull', base =>
         base.faces[faceId] ? pushPullFace(base, faceId, distance).model : null,
       )
       if (!ok) return false

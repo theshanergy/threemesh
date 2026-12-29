@@ -14,7 +14,7 @@ interface RectCommit {
   /** Signed in-plane extents of the committed rectangle. */
   du: number
   dv: number
-  historyIndex: number
+  historyRevision: number
 }
 
 export class RectangleTool extends BaseTool {
@@ -128,7 +128,7 @@ export class RectangleTool extends BaseTool {
       start: p1,
       du: u2 - u1,
       dv: v2 - v1,
-      historyIndex: useSceneStore.getState().historyIndex,
+      historyRevision: useSceneStore.getState().historyRevision,
     }
 
     this.ctx.sceneSync.clearTemp()
@@ -189,15 +189,15 @@ export class RectangleTool extends BaseTool {
 
     // Just committed: re-apply with the typed dimensions
     if (this.lastCommit) {
-      const { plane, start, du, dv, historyIndex } = this.lastCommit
+      const { plane, start, du, dv, historyRevision } = this.lastCommit
       const ext = resolve(du, dv)
       if (!ext) return false
       const [u1, v1] = toPlaneCoords(plane, start)
       const p2 = fromPlaneCoords(plane, u1 + ext[0], v1 + ext[1])
       const corners = RectangleTool.rectCorners(plane, start, p2)
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Rectangle', base => commitLoop(base, corners).model)
+      const ok = this.reapplyLastCommit(historyRevision, 'Draw Rectangle', base => commitLoop(base, corners).model)
       if (!ok) return false
-      this.lastCommit = { plane, start, du: ext[0], dv: ext[1], historyIndex }
+      this.lastCommit = { plane, start, du: ext[0], dv: ext[1], historyRevision }
       useToolStore.getState().setMeasurement(`${formatLength(Math.abs(ext[0]))} × ${formatLength(Math.abs(ext[1]))}`)
       return true
     }

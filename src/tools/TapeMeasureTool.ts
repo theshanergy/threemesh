@@ -44,8 +44,8 @@ import { showConfirmDialog } from '@/store/dialogStore'
 type AnchorKind = 'edge' | 'point' | 'free'
 
 type TapeCommit =
-	| { kind: 'guideLine'; foot: Vec3; perpDir: Vec3; lineDir: Vec3; historyIndex: number }
-	| { kind: 'guidePoint'; start: Vec3; dir: Vec3; historyIndex: number }
+	| { kind: 'guideLine'; foot: Vec3; perpDir: Vec3; lineDir: Vec3; historyRevision: number }
+	| { kind: 'guidePoint'; start: Vec3; dir: Vec3; historyRevision: number }
 	/** Vertex-to-vertex measurement — typing a length offers a model rescale. */
 	| { kind: 'measure'; distance: number }
 
@@ -233,7 +233,7 @@ export class TapeMeasureTool extends BaseTool {
 					foot,
 					perpDir: vec3Normalize(perpVec),
 					lineDir,
-					historyIndex: useSceneStore.getState().historyIndex,
+					historyRevision: useSceneStore.getState().historyRevision,
 				}
 				toolStore.setMeasurement(formatLength(perpDist), true)
 				toolStore.setStatusText(
@@ -252,7 +252,7 @@ export class TapeMeasureTool extends BaseTool {
 				kind: 'guidePoint',
 				start,
 				dir: vec3Normalize(vec3Sub(end, start)),
-				historyIndex: useSceneStore.getState().historyIndex,
+				historyRevision: useSceneStore.getState().historyRevision,
 			}
 			toolStore.setMeasurement(formatLength(straightDist), true)
 			toolStore.setStatusText(
@@ -359,7 +359,7 @@ export class TapeMeasureTool extends BaseTool {
 		if (c.kind === 'guideLine') {
 			if (Math.abs(len) < 1e-6) return false
 			const origin = vec3Add(c.foot, vec3Scale(c.perpDir, len))
-			const ok = this.reapplyLastCommit(c.historyIndex, 'Place Guide', base =>
+			const ok = this.reapplyLastCommit(c.historyRevision, 'Place Guide', base =>
 				TapeMeasureTool.buildGuideLineModel(base, origin, c.lineDir))
 			if (!ok) return false
 			useToolStore.getState().setMeasurement(formatLength(Math.abs(len)), true)
@@ -369,7 +369,7 @@ export class TapeMeasureTool extends BaseTool {
 		if (c.kind === 'guidePoint') {
 			if (Math.abs(len) < 1e-6) return false
 			const pos = vec3Add(c.start, vec3Scale(c.dir, len))
-			const ok = this.reapplyLastCommit(c.historyIndex, 'Place Guide', base =>
+			const ok = this.reapplyLastCommit(c.historyRevision, 'Place Guide', base =>
 				TapeMeasureTool.buildGuidePointModel(base, pos, c.start))
 			if (!ok) return false
 			useToolStore.getState().setMeasurement(formatLength(Math.abs(len)), true)

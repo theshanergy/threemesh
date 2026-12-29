@@ -45,7 +45,7 @@ export class ArcTool extends BaseTool {
     start: Vec3
     end: Vec3
     sagittaSign: number
-    historyIndex: number
+    historyRevision: number
   } | null = null
 
   deactivate(): void {
@@ -246,7 +246,7 @@ export class ArcTool extends BaseTool {
         start: this.startPoint,
         end: this.endPoint,
         sagittaSign: this.lastSagittaSign,
-        historyIndex: useSceneStore.getState().historyIndex,
+        historyRevision: useSceneStore.getState().historyRevision,
       }
     }
 
@@ -299,12 +299,12 @@ export class ArcTool extends BaseTool {
 
     // Just committed: re-apply with the typed radius
     if (this.lastCommit) {
-      const { plane, start, end, sagittaSign, historyIndex } = this.lastCommit
+      const { plane, start, end, sagittaSign, historyRevision } = this.lastCommit
       const points = this.arcPointsForRadius(plane, start, end, radius, sagittaSign * flip)
       if (!points) return false
-      const ok = this.reapplyLastCommit(historyIndex, 'Draw Arc', base => ArcTool.buildArcModel(base, points))
+      const ok = this.reapplyLastCommit(historyRevision, 'Draw Arc', base => ArcTool.buildArcModel(base, points))
       if (!ok) return false
-      this.lastCommit = { plane, start, end, sagittaSign: sagittaSign * flip, historyIndex }
+      this.lastCommit = { plane, start, end, sagittaSign: sagittaSign * flip, historyRevision }
       useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
       return true
     }

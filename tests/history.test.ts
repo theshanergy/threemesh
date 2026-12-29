@@ -30,6 +30,9 @@ class PreviewTool extends SnapshotBasedTool {
   start() { this.saveSnapshot() }
   preview(change: (model: SceneModel) => SceneModel) { this.previewFromSnapshot(change) }
   cancel() { this.restoreSnapshot() }
+  adjust(revision: number, change: (model: SceneModel) => SceneModel) {
+    return this.reapplyLastCommit(revision, 'Adjust', change)
+  }
 }
 
 beforeAll(async () => {
@@ -129,4 +132,54 @@ test('previews share a frozen base, cancel exactly and cannot undo a document re
   scene().resetModel()
   scene().resetModel()
   expect(scene().modelVersion).toBe(version + 3)
+})
+
+test('typed adjustments replace only their own commit, including at the undo limit', () => {
+  const model = sketch()
+  const face = Object.keys(model.faces)[0]
+  const tool = new PreviewTool()
+  scene().loadModel(model)
+  scene().pushPullFaceAction(face, 2)
+  scene().pushToHistory('Extrude')
+  const revision = scene().historyRevision
+  for (const distance of [7, 4]) {
+    expect(tool.adjust(revision, base => {
+      expect(base).toBe(model)
+      return pushPullFace(base, face, distance).model
+    })).toBe(true)
+    expect(scene().history).toHaveLength(2)
+  }
+  scene().undo()
+  expect(scene().model).toBe(model)
+  scene().redo()
+  const stale = () => { throw new Error('stale adjustment') }
+  expect(tool.adjust(revision, stale)).toBe(false)
+  scene().undo()
+  scene().addVertexAction(1, 2, 3)
+  scene().pushToHistory('Replacement')
+  expect(scene().historyIndex).toBe(1)
+  expect(tool.adjust(revision, stale)).toBe(false)
+  for (let i = 0; i < 100; i++) {
+    scene().addVertexAction(i, 10, 4)
+    scene().pushToHistory('Add')
+  }
+  const full = scene()
+  scene().addVertexAction(42, 42, 42)
+  scene().pushToHistory('Add at cap')
+  expect(scene().historyIndex).toBe(full.historyIndex)
+  expect(tool.adjust(full.historyRevision, stale)).toBe(false)
+})
+
+test('opening another edit context invalidates typed adjustments even after returning', () => {
+  const model = sketch()
+  const group = makeGroup(model, Object.keys(model.faces))!
+  scene().loadModel(model)
+  scene().applyModel(group.model)
+  scene().pushToHistory('Group')
+  const revision = scene().historyRevision
+  scene().openEditContext(group.instanceId)
+  const tool = new PreviewTool()
+  expect(tool.adjust(revision, base => base)).toBe(false)
+  scene().closeEditContext()
+  expect(tool.adjust(revision, base => base)).toBe(false)
 })

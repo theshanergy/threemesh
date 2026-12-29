@@ -64,6 +64,7 @@ function restoreHistoryEntry(state: SceneState, historyIndex: number) {
     model,
     selection: sameContext ? selection : { ...selection, ids: [] },
     historyIndex,
+    historyRevision: state.historyRevision + 1,
     editingPath,
     modelVersion: state.modelVersion + 1,
   }
@@ -76,6 +77,9 @@ export interface SceneState {
   selection: Selection
   history: SceneHistoryEntry[]
   historyIndex: number
+  /** Identifies a re-applicable edit. Unlike the undo cursor this never wraps
+   * at the history cap or repeats when a new edit replaces an undone one. */
+  historyRevision: number
 
   // Version counter — increment whenever model changes so subscribers re-render
   modelVersion: number
@@ -218,6 +222,7 @@ export const useSceneStore = create<SceneState>()(
     selection: { ids: [], mode: 'entity' },
     history: [createInitialHistoryEntry(initialModel)],
     historyIndex: 0,
+    historyRevision: 0,
     modelVersion: 0,
     editingPath: [],
 
@@ -231,6 +236,7 @@ export const useSceneStore = create<SceneState>()(
       if (!instance || instance.locked) return
       set({
         editingPath: [...state.editingPath, instanceId],
+        historyRevision: state.historyRevision + 1,
         selection: { ...state.selection, ids: [] },
       })
     },
@@ -241,6 +247,7 @@ export const useSceneStore = create<SceneState>()(
       const popped = state.editingPath[state.editingPath.length - 1]
       set({
         editingPath: state.editingPath.slice(0, -1),
+        historyRevision: state.historyRevision + 1,
         selection: { ...state.selection, ids: [popped] },
       })
     },
@@ -249,6 +256,7 @@ export const useSceneStore = create<SceneState>()(
       const state = get()
       set({
         editingPath: validateEditingPath(state.model, path),
+        historyRevision: state.historyRevision + 1,
         selection: { ...state.selection, ids: [] },
       })
     },
@@ -728,7 +736,7 @@ export const useSceneStore = create<SceneState>()(
 
       if (newHistory.length > MAX_HISTORY) newHistory.shift()
 
-      set({ history: newHistory, historyIndex: newHistory.length - 1 })
+      set({ history: newHistory, historyIndex: newHistory.length - 1, historyRevision: state.historyRevision + 1 })
       // Every model-mutating commit lands here — single choke point for
       // unsaved-changes tracking.
       useUIStore.getState().markUnsaved()
@@ -769,6 +777,7 @@ export const useSceneStore = create<SceneState>()(
         selection: { ids: [], mode: 'entity' },
         history: [createInitialHistoryEntry(model)],
         historyIndex: 0,
+        historyRevision: get().historyRevision + 1,
         editingPath: [],
         modelVersion: get().modelVersion + 1,
       })
@@ -791,6 +800,7 @@ export const useSceneStore = create<SceneState>()(
         selection: { ids: [], mode: 'entity' },
         history: [createInitialHistoryEntry(model)],
         historyIndex: 0,
+        historyRevision: get().historyRevision + 1,
         editingPath: [],
         modelVersion: get().modelVersion + 1,
       })
@@ -830,6 +840,7 @@ useSceneStore.persist.onFinishHydration(() => {
   useSceneStore.setState({
     history: [createInitialHistoryEntry(s.model)],
     historyIndex: 0,
+    historyRevision: s.historyRevision + 1,
     editingPath: [],
     selection: { ids: [], mode: 'entity' },
     modelVersion: s.modelVersion + 1,
