@@ -22,6 +22,7 @@
     "type-check": "tsc --noEmit && tsc --project tsconfig.tests.json",
     "test": "vitest run",
     "bench": "node bench/run.mjs",
+    "bench:assets": "node bench/assets.mjs",
     "profile": "node bench/run.mjs --profile",
     "test:browser": "node bench/smoke.mjs"
   },

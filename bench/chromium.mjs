@@ -15,7 +15,9 @@ const instrument = {
   transform(code, id) {
     if (id !== join(root, 'src/main.tsx')) return
     assert.match(code, /if \(import\.meta\.env\.DEV\)/)
-    return code.replace('if (import.meta.env.DEV)', 'if (true)')
+    return `import * as THREE from 'three'; globalThis.__benchThree = THREE;\n` +
+      `import * as storage from './store/persistStorage'; globalThis.__benchStorage = storage;\n` +
+      code.replace('if (import.meta.env.DEV)', 'if (true)')
   },
 }
 
@@ -25,6 +27,8 @@ export async function withBrowser(check, { hooks = false } = {}) {
   try {
     const outDir = join(scratch, 'dist')
     const config = { root, logLevel: 'error', build: { outDir, emptyOutDir: true } }
+    // Keep function names in diagnostic CPU profiles only.
+    if (hooks && process.env.ASSET_PROFILE) config.build.minify = false
     await build({ ...config, plugins: hooks ? [instrument] : [] })
     server = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, open: false } })
     const url = server.resolvedUrls.local[0]

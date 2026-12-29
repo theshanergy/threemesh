@@ -2,7 +2,7 @@ import '../tests/setup'
 import assert from 'node:assert/strict'
 import * as THREE from 'three'
 import type { SceneModel, Vec3 } from '@/types'
-import { createEmptyModel, moveVertices } from '@/core/GeometryModel'
+import { createEmptyModel, getOrCreateVerticesBatch, moveVertices } from '@/core/GeometryModel'
 import { makeGroup } from '@/core/GroupOperations'
 import { computeConstrainedSnap, computeInference, raycastModelAll } from '@/core/InferenceEngine'
 import { commitLoop } from '@/core/CommitGeometry'
@@ -68,6 +68,15 @@ export async function run() {
   const circle = Array.from({ length: 64 }, (_, i): Vec3 => [Math.cos(i * Math.PI / 32) * 10, 0, Math.sin(i * Math.PI / 32) * 10])
   measure('draw 64-edge loop', () => { assert.ok(commitLoop(createEmptyModel(), circle).loopFaceId) })
 
+  for (const [label, span, origin] of [['dense', .9, 0], ['survey', 80, 1e6]] as const) {
+    const points = Array.from({ length: 1024 }, (_, i): Vec3 => [
+      origin + (i % 32) * span / 32, origin + Math.floor(i / 32) * span / 32, origin,
+    ])
+    measure('weld 1024 vertices / ' + label, () => {
+      assert.equal(getOrCreateVerticesBatch(createEmptyModel(), points)[1].length, points.length)
+    }, 7)
+  }
+  measure('import grid / 6000 triangles', () => { grid(60, 50) }, 9)
   const { model, instance, geometry } = grid(60, 50)
   const repeated = repeat(model, instance)
   const active = useSceneStore.getState()
