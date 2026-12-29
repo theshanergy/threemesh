@@ -24,6 +24,7 @@
 import type { ToolId, Vec3, InferenceResult, SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useToolStore } from '@/store/toolStore'
 import {
 	vec3Distance,
@@ -47,7 +48,7 @@ type TapeCommit =
 	| { kind: 'guideLine'; foot: Vec3; perpDir: Vec3; lineDir: Vec3; historyRevision: number }
 	| { kind: 'guidePoint'; start: Vec3; dir: Vec3; historyRevision: number }
 	/** Vertex-to-vertex measurement — typing a length offers a model rescale. */
-	| { kind: 'measure'; distance: number }
+	| { kind: 'measure'; distance: number; historyRevision: number; modelVersion: number }
 
 export class TapeMeasureTool extends BaseTool {
 	readonly id: ToolId = 'tapemeasure'
@@ -211,7 +212,8 @@ export class TapeMeasureTool extends BaseTool {
 
 		// Vertex-to-vertex: pure measurement, arms the model rescale (root only).
 		if (this.startVertexId && endVertexId && useSceneStore.getState().editingPath.length === 0) {
-			this.lastCommit = { kind: 'measure', distance: straightDist }
+			const { historyRevision, modelVersion } = this.scene
+			this.lastCommit = { kind: 'measure', distance: straightDist, historyRevision, modelVersion }
 			toolStore.setMeasurement(formatLength(straightDist), true)
 			toolStore.setStatusText(
 				`Tape Measure: Distance = ${formatLength(straightDist)}. Type a new length to resize the model, or click to measure again.`,
@@ -381,6 +383,8 @@ export class TapeMeasureTool extends BaseTool {
 		// true immediately (the typed input was consumed either way) and the
 		// rescale applies asynchronously when the user confirms.
 		if (c.kind === 'measure') {
+			const s = this.scene
+			if (s.historyRevision !== c.historyRevision || s.modelVersion !== c.modelVersion) return false
 			if (len <= 1e-9 || c.distance <= 1e-9) return false
 			const factor = len / c.distance
 			if (!Number.isFinite(factor) || factor <= 0) return false
@@ -391,15 +395,15 @@ export class TapeMeasureTool extends BaseTool {
 					`Measured: ${formatLength(c.distance)} → New: ${formatLength(len)}`,
 				confirmLabel: 'Resize',
 			}).then((confirmed) => {
-				if (!confirmed) return
-				const s = useSceneStore.getState()
+				if (!confirmed || this.lastCommit !== c || !isSceneCurrent(s)) return
 				s.applyModel(scaleEntireModel(s.model, factor))
 				s.pushToHistory('Resize Model')
 				useToolStore.getState().setMeasurement(formatLength(len), true)
 				useToolStore.getState().setStatusText(
 					`Tape Measure: Model resized by factor ${factor.toPrecision(6)}.`,
 				)
-				this.lastCommit = { kind: 'measure', distance: len }
+				const { historyRevision, modelVersion } = this.scene
+				this.lastCommit = { kind: 'measure', distance: len, historyRevision, modelVersion }
 			})
 			// A declined confirm still consumed valid input — clear the buffer.
 			return true

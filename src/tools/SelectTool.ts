@@ -1,6 +1,7 @@
 import type { SceneModel, ToolId, Vec3 } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useToolStore } from '@/store/toolStore'
 import { useUIStore } from '@/store/uiStore'
 import { raycastModelAll, isEntitySelectable, type RaycastHit } from '@/core/InferenceEngine'
@@ -355,11 +356,11 @@ export class SelectTool extends BaseTool {
   /**
    * Dialog-edit an annotation's text (P3.10 modal prompt). Dimensions: empty
    * input clears the override (back to the measured length); Cancel leaves it
-   * untouched. The model is re-read after the dialog resolves so a concurrent
-   * undo/delete can't apply the edit to a stale annotation.
+   * untouched. A reopened document may reuse the same annotation ids.
    */
   private editAnnotationText(id: string): void {
-    const ann = getAnnotations(useSceneStore.getState().model)[id]
+    const store = useSceneStore.getState()
+    const ann = getAnnotations(store.model)[id]
     if (!ann) return
 
     if (ann.kind === 'dimension') {
@@ -370,13 +371,10 @@ export class SelectTool extends BaseTool {
         initial: annotationLabelText(ann),
         confirmLabel: 'Apply',
       }).then(input => {
-        if (input === null) return
-        const store = useSceneStore.getState()
-        const current = getAnnotations(store.model)[id]
-        if (!current || current.kind !== 'dimension') return
+        if (input === null || !isSceneCurrent(store)) return
         const trimmed = input.trim()
         const override = trimmed.length === 0 || trimmed === measured ? undefined : trimmed
-        if (override === current.text) return
+        if (override === ann.text) return
         store.applyModel(setDimensionText(store.model, id, override))
         store.setSelection([id])
         store.pushToHistory('Edit Dimension Text')
@@ -388,10 +386,7 @@ export class SelectTool extends BaseTool {
         initial: ann.text,
         confirmLabel: 'Apply',
       }).then(input => {
-        if (input === null || input.trim().length === 0) return
-        const store = useSceneStore.getState()
-        const current = getAnnotations(store.model)[id]
-        if (!current || current.kind !== 'text' || input.trim() === current.text) return
+        if (!input?.trim() || input.trim() === ann.text || !isSceneCurrent(store)) return
         store.applyModel(updateAnnotation(store.model, id, { text: input.trim() }))
         store.setSelection([id])
         store.pushToHistory('Edit Text')

@@ -14,6 +14,7 @@ import * as THREE from 'three'
 import type { ToolId, Vec3, InferenceResult } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useToolStore } from '@/store/toolStore'
 import { addTextAnnotation } from '@/core/Annotations'
 import { getFaceArea } from '@/core/FaceGeometry'
@@ -89,7 +90,8 @@ export class TextTool extends BaseTool {
 
 	onMouseDown(e: MouseEvent): void {
 		if (e.button !== 0) return
-		if (useSceneStore.getState().editingPath.length > 0) {
+		const store = useSceneStore.getState()
+		if (store.editingPath.length > 0) {
 			useToolStore.getState().setStatusText('Text annotations are placed at the root — close the group/component first.')
 			return
 		}
@@ -116,8 +118,7 @@ export class TextTool extends BaseTool {
 		this.ctx.sceneSync.clearTemp()
 		this.reset()
 		void showPromptDialog({ title: 'Text', label: 'Label text', initial: this.defaultText, confirmLabel: 'Place' }).then((text) => {
-			if (text === null || text.trim().length === 0) return // cancelled — abandon placement
-			const store = useSceneStore.getState()
+			if (!text?.trim() || !isSceneCurrent(store)) return
 			const [newModel, id] = addTextAnnotation(store.model, anchor, screenOffset, text.trim(), true)
 			store.applyModel(newModel)
 			store.setSelection([id])

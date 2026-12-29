@@ -14,6 +14,7 @@
 import type { ToolId, Vec3 } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useToolStore } from '@/store/toolStore'
 import { add3DText, DEFAULT_TEXT_HEIGHT } from '@/core/Text3D'
 import { AXIS_Y, vec3Length, vec3Normalize } from '@/utils/math3d'
@@ -25,7 +26,18 @@ export class ThreeDTextTool extends BaseTool {
 	readonly cursor = 'crosshair'
 	readonly statusText = '3D Text: Click a face or the ground to place text (height 12").'
 
-	private placing = false
+	private placement: symbol | null = null
+
+	deactivate(): void {
+		this.placement = null
+		super.deactivate()
+	}
+
+	protected onEscape(): void {
+		this.placement = null
+		super.onEscape()
+		useToolStore.getState().setStatusText(this.statusText)
+	}
 
 	onMouseMove(e: MouseEvent): void {
 		const pos = this.getCanvasPos(e)
@@ -34,7 +46,7 @@ export class ThreeDTextTool extends BaseTool {
 	}
 
 	onMouseDown(e: MouseEvent): void {
-		if (e.button !== 0 || this.placing) return
+		if (e.button !== 0 || this.placement) return
 		if (useSceneStore.getState().editingPath.length > 0) {
 			useToolStore.getState().setStatusText('3D Text is placed at the root — close the group/component first.')
 			return
@@ -49,39 +61,37 @@ export class ThreeDTextTool extends BaseTool {
 				? vec3Normalize(inference.planeNormal)
 				: AXIS_Y
 
-		// Modal prompt (P3.10, replaces window.prompt).
-		void showPromptDialog({ title: '3D Text', label: 'Text (height 12")', initial: '', confirmLabel: 'Place' }).then((text) => {
-			if (text === null || text.trim().length === 0 || this.placing) return
-			this.placing = true
-			useToolStore.getState().setStatusText('3D Text: Generating…')
-			void this.place(text, origin, normal)
-		})
+		void this.place(origin, normal)
 	}
 
-	private async place(text: string, origin: Vec3, normal: Vec3): Promise<void> {
+	private async place(origin: Vec3, normal: Vec3): Promise<void> {
+		const store = useSceneStore.getState()
+		const placement = Symbol()
+		this.placement = placement
 		try {
-			const store = useSceneStore.getState()
+			const text = await showPromptDialog({ title: '3D Text', label: 'Text (height 12")', initial: '', confirmLabel: 'Place' })
+			if (!text?.trim() || this.placement !== placement || !isSceneCurrent(store)) return
+			useToolStore.getState().setStatusText('3D Text: Generating…')
 			const result = await add3DText(store.model, text, origin, normal, DEFAULT_TEXT_HEIGHT)
+			if (this.placement !== placement) return
+			if (!isSceneCurrent(store)) {
+				useToolStore.getState().setStatusText('The model changed while the font loaded. Click to place text again.')
+				return
+			}
 			if (!result) {
 				useToolStore.getState().setStatusText('3D Text: Nothing to place for that text.')
 				return
 			}
-			// Re-read the store — the model may have changed while the font loaded.
-			// (Rare in practice; the font import resolves in one microtask after
-			// the first use. Rebuild against the CURRENT model to stay safe.)
-			const current = useSceneStore.getState()
-			const finalResult =
-				current.model === store.model ? result : await add3DText(current.model, text, origin, normal, DEFAULT_TEXT_HEIGHT)
-			if (!finalResult) return
-			current.applyModel(finalResult.model)
-			current.setSelection([finalResult.instanceId])
-			current.pushToHistory('3D Text')
+			store.applyModel(result.model)
+			store.setSelection([result.instanceId])
+			store.pushToHistory('3D Text')
 			useToolStore.getState().setStatusText('3D Text placed. Click to place more, or Esc.')
 		} catch (err) {
+			if (this.placement !== placement || !isSceneCurrent(store)) return
 			console.warn('[3dtext] failed to generate text geometry', err)
 			useToolStore.getState().setStatusText('3D Text: Failed to generate text geometry.')
 		} finally {
-			this.placing = false
+			if (this.placement === placement) this.placement = null
 		}
 	}
 }
