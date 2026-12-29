@@ -4,6 +4,7 @@ import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { vec3Distance, formatLength } from '@/utils/math3d'
 import { commitLoop } from '@/core/CommitGeometry'
+import { MAX_RING_SEGMENTS } from '@/core/geometryLimits'
 import { drawingPlaneFromInference, projectToDrawingPlane, planeRingPoints, type DrawingPlane } from './drawingPlane'
 import type { ParsedMeasurement } from '@/utils/measurement'
 
@@ -120,7 +121,10 @@ export class CircleTool extends BaseTool {
   applyMeasurement(parsed: ParsedMeasurement): boolean {
     // `Ns` — set segment count (persistent tool default)
     if (parsed.kind === 'segments') {
-      if (parsed.n < 3) return false
+      if (!Number.isSafeInteger(parsed.n) || parsed.n < 3 || parsed.n > MAX_RING_SEGMENTS) {
+        this.tool.setStatusText(`Choose a whole count from 3 to ${MAX_RING_SEGMENTS.toLocaleString()} segments.`)
+        return false
+      }
       this.segments = parsed.n
       // Mid-operation: the preview picks up the new count on next mousemove
       if (this.center) return true

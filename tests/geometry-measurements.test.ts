@@ -330,3 +330,17 @@ test('switching the active layer mid-drag discards the preview before changing d
   expect(scene().model.activeLayerId).toBe(id)
   expect(scene().history[scene().historyIndex].model).toBe(scene().model)
 })
+
+test.each(['circle', 'polygon'] as const)('%s rejects an impossible preview allocation before changing its default', id => {
+  const { at } = activate(id, createEmptyModel())
+  manager.handlePointerDown(at(0, 0))
+  type('64s')
+  const active = manager.getActiveTool()!
+  expect(active.applyMeasurement({ kind: 'segments', n: Number.MAX_SAFE_INTEGER })).toBe(false)
+  expect(tool().statusText).toMatch(/segments/)
+  type('8')
+  expect(Object.keys(scene().model.edges)).toHaveLength(64)
+  const { history } = scene()
+  expect(active.applyMeasurement({ kind: 'segments', n: 1_000_000_000 })).toBe(false)
+  expect(scene().history).toBe(history)
+})
