@@ -73,6 +73,87 @@ function type(value: string) {
   expect(tool().measurementBuffer).toBe('')
 }
 
+function checkCopySelection(count: number) {
+  const { selection, model, history, historyIndex } = scene()
+  expect(historyIndex).toBe(1)
+  expect(history[1].selection).toEqual(selection)
+  expect(new Set(selection.ids).size).toBe(selection.ids.length)
+  expect(selection.ids.every(id => model.edges[id] || model.faces[id])).toBe(true)
+  expect(selection.ids.filter(id => model.faces[id])).toHaveLength(count)
+  expect(selection.ids).not.toContain(base.loopFaceId)
+  expect(Object.keys(model.faces)).toHaveLength(count + 1)
+}
+
+function checkCopyRedo(count: number) {
+  checkCopySelection(count)
+  const { model, selection } = scene()
+  scene().undo()
+  expect(scene().model).toBe(base.model)
+  scene().redo()
+  expect(scene().model).toBe(model)
+  expect(scene().selection).toEqual(selection)
+}
+
+test('Move copy, typed correction and linear array replace one history entry with live selection ids', () => {
+  const { at } = activate('move')
+  manager.handlePointerDown(at(0,0,true))
+  manager.handlePointerMove(at(12,0,true))
+  manager.handlePointerUp(at(12,0,true))
+  checkCopySelection(1)
+  type('304.8mm')
+  checkCopySelection(1)
+  type('3x')
+  checkCopySelection(3)
+  expect(Math.max(...Object.values(scene().model.vertices).map(v => v.x))).toBeCloseTo(46)
+  const { model, history, selection } = scene()
+  expect(manager.getActiveTool()!.applyMeasurement({ kind: 'repeat', n: 1e12 })).toBe(false)
+  expect(scene().model).toBe(model)
+  expect(scene().history).toBe(history)
+  expect(scene().selection).toBe(selection)
+  checkCopyRedo(3)
+})
+
+test('Move copy cancels cleanly on zero drag or Escape and records a typed mid-drag copy', () => {
+  const { at } = activate('move')
+  manager.handlePointerDown(at(0,0,true))
+  manager.handlePointerMove(at(12,0,true))
+  key('Escape')
+  manager.handlePointerDown(at(0,0,true))
+  manager.handlePointerUp(at(0,0,true))
+  expect(scene().model).toBe(base.model)
+  expect(scene().historyIndex).toBe(0)
+  manager.handlePointerDown(at(0,0,true))
+  manager.handlePointerMove(at(12,0,true))
+  type('30"')
+  checkCopySelection(1)
+  type('3/')
+  expect(Object.keys(scene().model.vertices)).toHaveLength(10)
+  checkCopyRedo(3)
+})
+
+test('Rotate copy corrections and angular divisions preserve the selected array on redo', () => {
+  const { at } = activate('rotate')
+  manager.handlePointerDown(at(0,0))
+  manager.handlePointerDown(at(10,0,true))
+  key('Control')
+  expect(scene().model).toBe(base.model)
+  expect(manager.getActiveTool()!.applyMeasurement({ kind: 'length', value: 360 / 25.4, explicitUnit: false })).toBe(false)
+  expect(scene().historyIndex).toBe(0)
+  type('30')
+  checkCopySelection(1)
+  type('90')
+  checkCopySelection(1)
+  type('4x') // The fourth step closes the circle at the source.
+  checkCopySelection(3)
+  const { model, history } = scene()
+  expect(manager.getActiveTool()!.applyMeasurement({ kind: 'divide', n: 1e12 })).toBe(false)
+  expect(scene().model).toBe(model)
+  expect(scene().history).toBe(history)
+  type('2/')
+  expect(Object.values(scene().model.vertices).some(v => Math.abs(v.z + Math.sqrt(50)) < 1e-6)).toBe(true)
+  checkCopyRedo(2)
+})
+
 test('tool corrections replace one entry and preserve unit letters, Escape and camera shortcuts', () => {
   const { at, setView } = activate('rectangle', { ...createEmptyModel(), units })
   manager.handlePointerDown(at(0, 0))

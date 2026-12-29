@@ -24,8 +24,9 @@ function check(depth: number, count: number): void {
   }
 }
 
-/** O(stored definitions + stored instances), even for shared subtrees. */
-export function assertComponentGraph(definitions: Definitions, roots: Instances): void {
+/** Validate and return the expanded placement count. O(stored definitions +
+ * stored instances), even for shared subtrees. */
+export function assertComponentGraph(definitions: Definitions, roots: Instances): number {
   const cached = summaries.get(definitions)
   const sizes = cached ?? new Map<string, Size>()
   const visiting = new Set<string>()
@@ -61,5 +62,5 @@ export function assertComponentGraph(definitions: Definitions, roots: Instances)
     for (const id of Object.keys(definitions)) measure(id, 1)
     summaries.set(definitions, sizes)
   }
-  combine(roots, 0)
+  return combine(roots, 0).count
 }

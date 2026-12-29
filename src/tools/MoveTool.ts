@@ -115,11 +115,10 @@ export class MoveTool extends SnapshotBasedTool {
     if (!this.state.isActive) return
 
     // Only record history if the drag actually moved something
-    if (this.modelSnapshot && this.lastDist > 1e-6 && this.lastDelta) {
+    if (this.modelSnapshot && this.modelSnapshot !== this.scene.model && this.lastDist > 1e-6 && this.lastDelta) {
       if (this.copyMode) {
+        this.scene.setSelection(this.lastCopyIds)
         this.scene.pushToHistory('Copy')
-        // Selection follows the copy (SketchUp behavior)
-        if (this.lastCopyIds.length > 0) this.scene.setSelection(this.lastCopyIds)
         this.lastCopyCommit = {
           ids: this.moveIds,
           delta: this.lastDelta,
@@ -185,7 +184,7 @@ export class MoveTool extends SnapshotBasedTool {
 
     if (parsed.kind !== 'length') return false
     const value = parsed.value
-    if (Math.abs(value) < 1e-6) return false
+    if (!Number.isFinite(value) || Math.abs(value) < 1e-6) return false
 
     // Mid-drag: move exactly the typed distance along the drag direction
     // (negative reverses).
@@ -194,13 +193,10 @@ export class MoveTool extends SnapshotBasedTool {
       const ids = this.moveIds
       const delta = vec3Scale(dir, value)
       if (this.copyMode) {
-        this.previewFromSnapshot(m => {
-          const r = copyMoveSelection(m, ids, delta)
-          this.lastCopyIds = r.newIds
-          return r.model
-        })
+        this.previewDelta(delta, Math.abs(value))
+        if (!this.modelSnapshot || this.modelSnapshot === this.scene.model || !this.lastCopyIds.length) return false
+        this.scene.setSelection(this.lastCopyIds)
         this.scene.pushToHistory('Copy')
-        if (this.lastCopyIds.length > 0) this.scene.setSelection(this.lastCopyIds)
         this.lastCopyCommit = { ids, delta, historyRevision: this.scene.historyRevision }
         this.lastCommit = null
       } else {
@@ -221,17 +217,10 @@ export class MoveTool extends SnapshotBasedTool {
     // Just committed a copy: re-apply at the exact typed distance
     if (this.lastCopyCommit) {
       const { ids, delta, historyRevision } = this.lastCopyCommit
-      const len = Math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
+      const len = Math.hypot(...delta)
       if (len < 1e-9) return false
       const newDelta = vec3Scale(delta, value / len)
-      let copyIds: string[] = []
-      const ok = this.reapplyLastCommit(historyRevision, 'Copy', base => {
-        const r = copyMoveSelection(base, ids, newDelta)
-        copyIds = r.newIds
-        return r.model
-      })
-      if (!ok) return false
-      if (copyIds.length > 0) this.scene.setSelection(copyIds)
+      if (!this.reapplyCopy(historyRevision, 'Copy', base => copyMoveSelection(base, ids, newDelta))) return false
       this.lastCopyCommit = { ids, delta: newDelta, historyRevision }
       useToolStore.getState().setMeasurement(formatLength(Math.abs(value)))
       return true
@@ -260,31 +249,21 @@ export class MoveTool extends SnapshotBasedTool {
   private applyArray(kind: 'repeat' | 'divide', n: number): boolean {
     if (!this.lastCopyCommit || n < 1) return false
     const { ids, delta, historyRevision } = this.lastCopyCommit
-    let copyIds: string[] = []
-    const ok = this.reapplyLastCommit(historyRevision, kind === 'repeat' ? 'Move Array' : 'Move Divide', base => {
-      let m = base
-      copyIds = []
-      for (let k = 1; k <= n; k++) {
-        const step: Vec3 = kind === 'repeat' ? vec3Scale(delta, k) : vec3Scale(delta, k / n)
-        const r = copyMoveSelection(m, ids, step)
-        m = r.model
-        copyIds.push(...r.newIds)
-      }
-      return m
-    })
-    if (!ok) return false
-    if (copyIds.length > 0) this.scene.setSelection(copyIds)
-    useToolStore.getState().setMeasurement(kind === 'repeat' ? `${n}x` : `/${n}`)
+    const description = kind === 'repeat' ? 'Move Array' : 'Move Divide'
+    if (!this.reapplyCopy(historyRevision, description, base => copyMoveSelection(base, ids, delta, { kind, n }))) return false
+    useToolStore.getState().setMeasurement(kind === 'repeat' ? `${n}x` : `${n}/`)
     return true
   }
 
   /** Preview the drag at the given delta, in copy or plain mode. */
   private previewDelta(delta: Vec3, dist: number): void {
     const ids = this.moveIds
+    this.lastCopyIds = []
     if (dist > 1e-6) {
       if (this.copyMode) {
         this.previewFromSnapshot(m => {
           const r = copyMoveSelection(m, ids, delta)
+          if (r.error) this.tool.setStatusText(r.error)
           this.lastCopyIds = r.newIds
           return r.model
         })

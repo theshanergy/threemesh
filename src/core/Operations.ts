@@ -3,6 +3,10 @@
  */
 
 import type { SceneModel, Edge, Face, Vec3 } from '@/types'
+import { Matrix4, Vector3 } from 'three'
+import { genId } from '@/utils/id'
+import { assertComponentGraph, MAX_EXPANDED_INSTANCES } from './ComponentGraph'
+import { EDITABLE_RECORDS } from './geometryLimits'
 import { canonicalCycleKey, edgePairKey as vertexPairKey } from './SpatialIndex'
 import { expandGeometrySelection, mergeGeometry } from './GeometryBatch'
 import { boundariesIntersect, loopRelation, overlappingFaces, resolveLoopPositions } from './FaceGeometry'
@@ -30,7 +34,6 @@ import {
   rotateInstances,
   scaleInstances,
   getInstanceWorldVertexPositions,
-  duplicateInstances,
 } from './GroupOperations'
 
 /** Split a selection into component-instance ids and everything else. */
@@ -496,46 +499,90 @@ export function rotatePoint(point: Vec3, center: Vec3, axis: Vec3, angle: number
 
 export interface CopySelectionResult {
   model: SceneModel
-  /** Ids of the copies: new faces, edges, standalone vertices and instances. */
+  /** Selected copies, including any shared boundary ids, once each. */
   newIds: string[]
+  error?: string
 }
 
-/**
- * Duplicate the selected entities with fresh ids, placing the copies at
- * positions produced by `xformPoint`. SketchUp copy semantics: a face brings
- * its bounding edges and vertices; an edge brings its endpoints. Copied
- * vertices weld with any existing vertex at the destination position
- * (getOrCreateVertex) and copied edges dedupe against existing edges — the
- * normal commit path. Component instances are duplicated and handed to
- * `xformInstances` for their transform.
- */
+interface CopyArray {
+  kind: 'repeat' | 'divide'
+  n: number
+}
+
+/** Expand the original selection once. All copies share one immutable write
+ * and weld against both the original model and earlier array placements. */
 function copySelectionTransformed(
   model: SceneModel,
   selectedIds: string[],
-  xformPoint: (p: Vec3) => Vec3,
-  xformInstances: (m: SceneModel, newInstanceIds: string[]) => SceneModel,
+  array: CopyArray | undefined,
+  pointAt: (factor: number) => ((p: Vec3) => Vec3) | null,
+  matrixAt: (factor: number) => Matrix4,
 ): CopySelectionResult {
+  const n = array?.n ?? 1
   const { faceIds, edgeIds, vertexIds, explicitVertices, instanceIds } = expandGeometrySelection(model, selectedIds)
+  const records = faceIds.size + edgeIds.size + vertexIds.size + instanceIds.size
+  if (!records) return { model, newIds: [] }
+  const limit = Math.floor(EDITABLE_RECORDS / records)
+  if (!limit) return { model, newIds: [], error: `Select at most ${EDITABLE_RECORDS.toLocaleString()} records to copy.` }
+  if (!Number.isSafeInteger(n) || n < 1 || n > limit) {
+    return { model, newIds: [], error: `Choose a whole count from 1 to ${limit.toLocaleString()} for this selection.` }
+  }
+
+  const instances = [...instanceIds].map(id => model.componentInstances[id])
+  if (instances.length) {
+    const current = assertComponentGraph(model.componentDefinitions, model.componentInstances)
+    const selected = Object.fromEntries(instances.map(i => [i.id, i]))
+    const added = assertComponentGraph(model.componentDefinitions, selected)
+    if (current + n * added > MAX_EXPANDED_INSTANCES) {
+      return { model, newIds: [], error: `This copy would exceed ${MAX_EXPANDED_INSTANCES.toLocaleString()} component placements.` }
+    }
+  }
+
+  const transforms: ((p: Vec3) => Vec3)[] = []
+  const instanceCopies: string[] = []
+  const componentInstances = instances.length ? { ...model.componentInstances } : model.componentInstances
+  const scratch = new Matrix4()
+  for (let k = 1; k <= n; k++) {
+    const factor = array?.kind === 'divide' ? k / n : k
+    const transform = pointAt(factor)
+    // A full revolution closes a radial pattern. Further turns retrace it.
+    if (!transform) break
+    if (vertexIds.size) transforms.push(transform)
+    if (!instances.length) continue
+    const world = matrixAt(factor)
+    for (const instance of instances) {
+      const id = genId()
+      const transform = scratch.fromArray(instance.transform).premultiply(world).toArray()
+      if (!transform.every(Number.isFinite)) return { model, newIds: [], error: 'Copy coordinates are too large.' }
+      componentInstances[id] = { ...instance, id, transform }
+      instanceCopies.push(id)
+    }
+  }
+
   const merged = mergeGeometry(model, {
     vertices: [...vertexIds].map(id => model.vertices[id]).filter(Boolean),
     edges: [...edgeIds].map(id => model.edges[id]),
     faces: [...faceIds].map(id => model.faces[id]),
-  }, xformPoint, id => explicitVertices.has(id))
-  const { newIds } = merged
-
-  // Instances: duplicate in place, then transform the duplicates.
-  const copies = duplicateInstances(merged.model, instanceIds)
-  if (copies.newIds.length === 0) return merged
-  return { model: xformInstances(copies.model, copies.newIds), newIds: newIds.concat(copies.newIds) }
+  }, transforms, id => explicitVertices.has(id))
+  const result = instanceCopies.length ? { ...merged.model, componentInstances } : merged.model
+  if (result === model) return { model, newIds: [] }
+  const ids = transforms.length > 1 ? [...new Set(merged.newIds)] : merged.newIds
+  return { model: result, newIds: instanceCopies.length ? ids.concat(instanceCopies) : ids }
 }
 
 /** Copy the selection and move the copies by delta (Ctrl+Move). */
-export function copyMoveSelection(model: SceneModel, selectedIds: string[], delta: Vec3): CopySelectionResult {
+export function copyMoveSelection(
+  model: SceneModel, selectedIds: string[], delta: Vec3, array?: CopyArray,
+): CopySelectionResult {
+  const max = array?.kind === 'repeat' ? array.n : 1
+  if (!delta.every(v => Number.isFinite(v * max)) || !delta.some(Boolean)) return { model, newIds: [] }
   return copySelectionTransformed(
-    model,
-    selectedIds,
-    p => vec3Add(p, delta),
-    (m, ids) => translateInstances(m, ids, delta),
+    model, selectedIds, array,
+    factor => {
+      const offset = vec3Scale(delta, factor)
+      return p => vec3Add(p, offset)
+    },
+    factor => new Matrix4().makeTranslation(...vec3Scale(delta, factor)),
   )
 }
 
@@ -546,13 +593,23 @@ export function copyRotateSelection(
   center: Vec3,
   axis: Vec3,
   angle: number,
+  array?: CopyArray,
 ): CopySelectionResult {
   const n = vec3Normalize(axis)
+  const max = array?.kind === 'repeat' ? array.n : 1
+  if (!Number.isFinite(angle * max) || !center.every(Number.isFinite) || !n.every(Number.isFinite) || !n.some(Boolean)) {
+    return { model, newIds: [] }
+  }
   return copySelectionTransformed(
-    model,
-    selectedIds,
-    p => rotatePoint(p, center, n, angle),
-    (m, ids) => rotateInstances(m, ids, center, axis, angle),
+    model, selectedIds, array,
+    factor => {
+      const radians = angle * factor
+      if (Math.abs(Math.sin(radians / 2)) < 1e-12) return null
+      return p => rotatePoint(p, center, n, radians)
+    },
+    factor => new Matrix4().makeTranslation(...center)
+      .multiply(new Matrix4().makeRotationAxis(new Vector3(...n), angle * factor))
+      .multiply(new Matrix4().makeTranslation(-center[0], -center[1], -center[2])),
   )
 }
 

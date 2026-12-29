@@ -124,6 +124,7 @@ export abstract class BaseTool {
 		expectedRevision: number,
 		description: string,
 		recompute: (baseModel: SceneModel) => SceneModel | null,
+		selection?: () => string[],
 	): boolean {
 		if (!this.canReapply(expectedRevision)) return false
 		const store = this.scene
@@ -135,6 +136,7 @@ export abstract class BaseTool {
 			return recomputed ?? m
 		})
 		if (!recomputed || !store.applyModel(next)) return false
+		if (selection) store.setSelection(selection())
 		store.replaceTopHistoryEntry(description)
 		return true
 	}

@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'vitest'
 import { copySelectionToClipboard, pasteClipboard } from '@/core/Clipboard'
 import { commitLoop } from '@/core/CommitGeometry'
+import { MAX_EXPANDED_INSTANCES } from '@/core/ComponentGraph'
+import { EDITABLE_RECORDS } from '@/core/geometryLimits'
 import { getFaceArea } from '@/core/FaceGeometry'
 import { appendGeometry, createEmptyModel, findEdge, getVertexPos, removeFace } from '@/core/GeometryModel'
 import { explodeInstance, makeGroup } from '@/core/GroupOperations'
@@ -74,6 +76,46 @@ test('copied faces weld to existing boundaries and carry ring metadata in both t
   const rotated = copyRotateSelection(model, [id], [0,0,0], [1,0,0], Math.PI / 2)
   checkPlate(rotated.model, rotated.newIds.find(key => rotated.model.faces[key])!)
   expect(model).toEqual(original)
+})
+
+test('copy arrays weld source and pending boundaries, including explicitly selected vertices', () => {
+  const { model, id } = plate()
+  const source = model.faces[id]
+  const original = structuredClone(model)
+  const copy = copyMoveSelection(model, [id, ...source.vertices], [8,0,0], { kind: 'repeat', n: 3 })
+  expect(Object.keys(copy.model.vertices)).toHaveLength(8 + 3 * 6)
+  expect(Object.keys(copy.model.edges)).toHaveLength(8 + 3 * 7)
+  expect(new Set(copy.newIds).size).toBe(copy.newIds.length)
+  expect(copy.newIds.filter(key => copy.model.vertices[key])).toHaveLength(8)
+  for (const vertex of source.vertices) {
+    if (model.vertices[vertex].x === 8) expect(copy.newIds).toContain(vertex)
+  }
+  for (const face of Object.keys(copy.model.faces)) checkPlate(copy.model, face)
+  expect(model).toEqual(original)
+})
+
+test('array budgets count all boundary records and expanded nested components before copying', () => {
+  const { model, id } = plate()
+  // 8 vertices + 8 edges + one face, even when the selection is just one id.
+  for (const n of [Math.floor(EDITABLE_RECORDS / 17) + 1, Number.MAX_SAFE_INTEGER + 1, 2.5, 0]) {
+    const result = copyMoveSelection(model, [id], [10,0,0], { kind: 'repeat', n })
+    expect(result.model).toBe(model)
+    expect(result.newIds).toEqual([])
+    expect(result.error).toBeTruthy()
+  }
+  const group = makeGroup(model, [id])!
+  const wrapper = makeGroup(group.model, [group.instanceId])!
+  const selection = [wrapper.instanceId]
+  const rejected = copyMoveSelection(wrapper.model, selection, [10,0,0], { kind: 'repeat', n: MAX_EXPANDED_INSTANCES / 2 })
+  expect(rejected.model).toBe(wrapper.model)
+  expect(rejected.error).toContain('placements')
+  const copies = copyRotateSelection(wrapper.model, selection, [5,0,0], [0,1,0], Math.PI, { kind: 'divide', n: 2 })
+  expect(copies.newIds).toHaveLength(2)
+  const transforms = copies.newIds.map(id => copies.model.componentInstances[id].transform)
+  expect(transforms[0][12]).toBeCloseTo(5)
+  expect(transforms[0][14]).toBeCloseTo(5)
+  expect(transforms[1][12]).toBeCloseTo(10)
+  expect(copies.model.componentDefinitions).toBe(wrapper.model.componentDefinitions)
 })
 
 test('clipboard paste transfers complete boundaries and undo preserves the original', () => {

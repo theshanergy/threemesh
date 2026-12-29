@@ -159,12 +159,12 @@ export class RotateTool extends SnapshotBasedTool {
     // Angle: plain number in degrees. Typed lengths ('3m' etc.) don't apply.
     if (parsed.kind !== 'length' || parsed.explicitUnit) return false
     const radians = (unitlessValue(parsed.value) * Math.PI) / 180
-    if (!Number.isFinite(radians) || Math.abs(radians) < 1e-8) return false
+    if (!Number.isFinite(radians) || Math.abs(Math.sin(radians / 2)) < 5e-9) return false
 
     // Mid-operation (end-angle phase): commit at the exact typed angle
     if (this.phase === 'endAngle' && this.center && this.modelSnapshot) {
       this.previewAngle(radians)
-      this.commitPreviewedAngle(radians)
+      if (!this.commitPreviewedAngle(radians)) return false
       this.clearSnapshot()
 
       this.resetOperation()
@@ -177,14 +177,9 @@ export class RotateTool extends SnapshotBasedTool {
     // Just committed a copy-rotate: re-apply at the exact typed angle
     if (this.lastCopyCommit) {
       const { ids, center, axis, historyRevision } = this.lastCopyCommit
-      let copyIds: string[] = []
-      const ok = this.reapplyLastCommit(historyRevision, 'Copy Rotate', base => {
-        const r = copyRotateSelection(base, ids, center, axis, radians)
-        copyIds = r.newIds
-        return r.model
-      })
+      const ok = this.reapplyCopy(historyRevision, 'Copy Rotate', base =>
+        copyRotateSelection(base, ids, center, axis, radians))
       if (!ok) return false
-      if (copyIds.length > 0) this.scene.setSelection(copyIds)
       this.lastCopyCommit = { ids, center, axis, angle: radians, historyRevision }
       useToolStore.getState().setMeasurement(formatAngle(radians))
       return true
@@ -271,9 +266,13 @@ export class RotateTool extends SnapshotBasedTool {
     const center = this.center
     const axis = this.axis
     const ids = this.scene.selection.ids
-    if (this.copyMode) {
+    this.lastCopyIds = []
+    if (Math.abs(angle) < 1e-8) {
+      this.previewFromSnapshot(m => m)
+    } else if (this.copyMode) {
       this.previewFromSnapshot(m => {
         const r = copyRotateSelection(m, ids, center, axis, angle)
+        if (r.error) this.tool.setStatusText(r.error)
         this.lastCopyIds = r.newIds
         return r.model
       })
@@ -284,15 +283,16 @@ export class RotateTool extends SnapshotBasedTool {
   }
 
   /** Push history for the angle already applied by previewAngle. */
-  private commitPreviewedAngle(angle: number): void {
+  private commitPreviewedAngle(angle: number): boolean {
+    if (!this.modelSnapshot || this.modelSnapshot === this.scene.model) return false
     const ids = [...this.scene.selection.ids]
     const center = this.center!
     const axis = this.axis
     // historyRevision is re-read via this.scene AFTER the push — state snapshots
     // returned by getState() are immutable.
     if (this.copyMode) {
+      this.scene.setSelection(this.lastCopyIds)
       this.scene.pushToHistory('Copy Rotate')
-      if (this.lastCopyIds.length > 0) this.scene.setSelection(this.lastCopyIds)
       this.lastCopyCommit = { ids, center, axis, angle, historyRevision: this.scene.historyRevision }
       this.lastCommit = null
     } else {
@@ -300,6 +300,7 @@ export class RotateTool extends SnapshotBasedTool {
       this.lastCommit = { ids, center, axis, historyRevision: this.scene.historyRevision }
       this.lastCopyCommit = null
     }
+    return true
   }
 
   /**
@@ -309,21 +310,11 @@ export class RotateTool extends SnapshotBasedTool {
   private applyArray(kind: 'repeat' | 'divide', n: number): boolean {
     if (!this.lastCopyCommit || n < 1) return false
     const { ids, center, axis, angle, historyRevision } = this.lastCopyCommit
-    let copyIds: string[] = []
-    const ok = this.reapplyLastCommit(historyRevision, kind === 'repeat' ? 'Rotate Array' : 'Rotate Divide', base => {
-      let m = base
-      copyIds = []
-      for (let k = 1; k <= n; k++) {
-        const step = kind === 'repeat' ? angle * k : (angle * k) / n
-        const r = copyRotateSelection(m, ids, center, axis, step)
-        m = r.model
-        copyIds.push(...r.newIds)
-      }
-      return m
-    })
+    const description = kind === 'repeat' ? 'Rotate Array' : 'Rotate Divide'
+    const ok = this.reapplyCopy(historyRevision, description, base =>
+      copyRotateSelection(base, ids, center, axis, angle, { kind, n }))
     if (!ok) return false
-    if (copyIds.length > 0) this.scene.setSelection(copyIds)
-    useToolStore.getState().setMeasurement(kind === 'repeat' ? `${n}x` : `/${n}`)
+    useToolStore.getState().setMeasurement(kind === 'repeat' ? `${n}x` : `${n}/`)
     return true
   }
 

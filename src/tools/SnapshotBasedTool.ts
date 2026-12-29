@@ -7,6 +7,7 @@
 import type { SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
 import { withEditContext } from '@/core/EditContext'
+import type { CopySelectionResult } from '@/core/Operations'
 
 export abstract class SnapshotBasedTool extends BaseTool {
   private snapshot: { base: SceneModel; preview: SceneModel; path: string[] } | null = null
@@ -37,9 +38,32 @@ export abstract class SnapshotBasedTool extends BaseTool {
   protected previewFromSnapshot(transform: (model: SceneModel) => SceneModel): void {
     const base = this.modelSnapshot
     if (!base || !this.snapshot) return
-    const preview = withEditContext(base, this.snapshot.path, transform)
-    this.snapshot.preview = preview
-    if (preview !== this.scene.model) this.scene.applyModel(preview)
+    const snapshot = this.snapshot
+    const preview = withEditContext(base, snapshot.path, transform)
+    snapshot.preview = preview
+    if (preview !== this.scene.model && !this.scene.applyModel(preview)) {
+      // Editing a shared definition can exceed the whole-document placement
+      // limit even if the selection fits in that definition by itself.
+      snapshot.preview = base
+      if (this.snapshot === snapshot && this.scene.model !== base) this.scene.applyModel(base)
+    }
+  }
+
+  /** Capture the new selection only after the complete replacement succeeds. */
+  protected reapplyCopy(
+    revision: number,
+    description: string,
+    copy: (base: SceneModel) => CopySelectionResult,
+  ): boolean {
+    let ids: string[] = []
+    const applied = this.reapplyLastCommit(revision, description, base => {
+      const result = copy(base)
+      if (result.error) this.tool.setStatusText(result.error)
+      ids = result.newIds
+      return ids.length && result.model !== base ? result.model : null
+    }, () => ids)
+    if (applied) this.tool.setStatusText(this.statusText)
+    return applied
   }
 
   /** Restore the snapshot on cancel (Escape). */
