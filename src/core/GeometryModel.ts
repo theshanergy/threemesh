@@ -251,7 +251,7 @@ export function removeEdge(model: SceneModel, id: string): SceneModel {
   return removeOrphanedVertices(pruneBrokenHoleLoops({ ...model, edges, faces }))
 }
 
-export function findEdge(model: SceneModel, v1: string, v2: string): Edge | undefined {
+export function findEdge(model: Pick<SceneModel, 'edges'>, v1: string, v2: string): Edge | undefined {
   if (isSpatialIndexingEnabled()) {
     // Check the record as native ids may themselves contain separators.
     const map = getEdgePairMap(model.edges)
@@ -528,42 +528,33 @@ export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
       ),
     }
   }
-  const vertices = Object.fromEntries(Object.entries(m.vertices).filter(([id]) => !idSet.has(id)))
-  const edges = Object.fromEntries(
-    Object.entries(m.edges).filter(([id, e]) => !idSet.has(id) && !idSet.has(e.v1) && !idSet.has(e.v2)),
+  return removeMeshEntities(m, idSet)
+}
+
+type MeshRecords = Pick<SceneModel, 'vertices' | 'edges' | 'faces'>
+
+/** Delete local mesh records with identical topology rules in root and nested contexts. */
+export function removeMeshEntities<T extends MeshRecords>(model: T, ids: ReadonlySet<string>): T {
+  const vertices = mapRecords(model.vertices, v => ids.has(v.id) ? null : v)
+  const edges = mapRecords(model.edges, edge =>
+    ids.has(edge.id) || ids.has(edge.v1) || ids.has(edge.v2) ? null : edge,
   )
-  const removedEdgeIds = new Set(
-    Object.keys(m.edges).filter(id => {
-      const e = m.edges[id]
-      return idSet.has(id) || idSet.has(e.v1) || idSet.has(e.v2)
-    }),
-  )
-  // P4.2: vertex-pair → edge-id map built ONCE (first edge per pair wins,
-  // matching findEdge's first-match semantics) — replaces the O(F·deg·E)
-  // findEdge-in-loop below with O(E + F·deg).
-  const edgeIdByPair = new Map<string, string>()
-  for (const e of Object.values(m.edges)) {
-    const k = e.v1 < e.v2 ? `${e.v1}|${e.v2}` : `${e.v2}|${e.v1}`
-    if (!edgeIdByPair.has(k)) edgeIdByPair.set(k, e.id)
-  }
-  const faces = Object.fromEntries(
-    Object.entries(m.faces).filter(([id, f]) => {
-      if (idSet.has(id)) return false
-      if (f.vertices.some(vid => idSet.has(vid))) return false
-      // Check if face uses a removed edge
-      for (let i = 0; i < f.vertices.length; i++) {
-        const a = f.vertices[i]
-        const b = f.vertices[(i + 1) % f.vertices.length]
-        const k = a < b ? `${a}|${b}` : `${b}|${a}`
-        const edgeId = edgeIdByPair.get(k)
-        if (edgeId && removedEdgeIds.has(edgeId)) return false
-      }
-      return true
-    }),
-  )
-  // Hole loops whose boundary lost an edge/vertex heal back to solid (P0.4)
-  // BEFORE orphan cleanup, so their vertices don't survive on a stale loop.
-  return removeOrphanedVertices(pruneBrokenHoleLoops({ ...m, vertices, edges, faces }))
+  // First edge per vertex pair wins, matching findEdge's duplicate semantics.
+  // Reuse the source index for the entire deletion, including every face.
+  const edgeIdByPair = edges !== model.edges ? getEdgePairMap(model.edges) : null
+  const faces = mapRecords(model.faces, face => {
+    if (ids.has(face.id) || face.vertices.some(vid => ids.has(vid))) return null
+    if (!edgeIdByPair) return face
+    for (let i = 0; i < face.vertices.length; i++) {
+      const a = face.vertices[i]
+      const b = face.vertices[(i + 1) % face.vertices.length]
+      const edgeId = edgeIdByPair.get(edgePairKey(a, b))
+      if (edgeId && !edges[edgeId]) return null
+    }
+    return face
+  })
+  // Heal broken cutouts before releasing vertices that only their rings used.
+  return removeOrphanedVertices(pruneBrokenHoleLoops({ ...model, vertices, edges, faces }))
 }
 
 /**
@@ -573,7 +564,7 @@ export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
  * hole). The island FACE itself dies through the normal face-uses-removed-
  * edge filters; this covers the hole record on the host. (P0.4)
  */
-export function pruneBrokenHoleLoops(model: SceneModel): SceneModel {
+export function pruneBrokenHoleLoops<T extends MeshRecords>(model: T): T {
   let faces: Record<string, Face> | null = null
   for (const face of Object.values(model.faces)) {
     const holes = face.holes
@@ -687,7 +678,7 @@ export function moveVertices(model: SceneModel, moves: Map<string, Vec3>): Scene
 // ─── Orphan Cleanup ───────────────────────────────────────────────────────────
 
 /** Remove vertices that are not referenced by any edge or face. */
-export function removeOrphanedVertices(model: SceneModel): SceneModel {
+export function removeOrphanedVertices<T extends MeshRecords>(model: T): T {
   const referencedVertexIds = new Set<string>()
   for (const edge of Object.values(model.edges)) {
     referencedVertexIds.add(edge.v1)
@@ -703,10 +694,8 @@ export function removeOrphanedVertices(model: SceneModel): SceneModel {
       for (const vid of loop) referencedVertexIds.add(vid)
     }
   }
-  const vertices = Object.fromEntries(
-    Object.entries(model.vertices).filter(([id]) => referencedVertexIds.has(id)),
-  )
-  return { ...model, vertices }
+  const vertices = mapRecords(model.vertices, v => referencedVertexIds.has(v.id) ? v : null)
+  return vertices === model.vertices ? model : { ...model, vertices }
 }
 
 // ─── Edge Split ───────────────────────────────────────────────────────────────

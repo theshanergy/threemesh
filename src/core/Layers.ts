@@ -14,13 +14,9 @@
 import type { DefinitionGeometry, SceneModel } from '@/types'
 import { useSceneStore } from '@/store/sceneStore'
 import { layerCounts } from './entityCounts'
-import { withEditContext } from './EditContext'
-import {
-	garbageCollectDefinitions,
-	removeEntities,
-	removeLayer,
-	removeOrphanedVertices,
-} from './GeometryModel'
+import { resolveEditContext, withEditContext } from './EditContext'
+import { garbageCollectDefinitions, removeLayer, removeMeshEntities } from './GeometryModel'
+import { mapGeometry, mapRecords } from './mapGeometry'
 
 // ─── Queries ─────────────────────────────────────────────────────────────────
 
@@ -43,161 +39,59 @@ export function countLayerEntities(model: SceneModel, layerId: string): number {
 /** Set layerId on the given faces/edges/instances (unknown ids ignored). */
 export function assignLayerToEntities(model: SceneModel, ids: string[], layerId: string): SceneModel {
 	if (!model.layers[layerId]) return model
-	let changed = false
-	const faces = { ...model.faces }
-	const edges = { ...model.edges }
-	const componentInstances = { ...model.componentInstances }
+	let faces = model.faces
+	let edges = model.edges
+	let componentInstances = model.componentInstances
 	for (const id of ids) {
 		if (faces[id] && faces[id].layerId !== layerId) {
+			if (faces === model.faces) faces = { ...faces }
 			faces[id] = { ...faces[id], layerId }
-			changed = true
 		} else if (edges[id] && edges[id].layerId !== layerId) {
+			if (edges === model.edges) edges = { ...edges }
 			edges[id] = { ...edges[id], layerId }
-			changed = true
 		} else if (componentInstances[id] && componentInstances[id].layerId !== layerId) {
+			if (componentInstances === model.componentInstances) componentInstances = { ...componentInstances }
 			componentInstances[id] = { ...componentInstances[id], layerId }
-			changed = true
 		}
 	}
-	return changed ? { ...model, faces, edges, componentInstances } : model
+	if (faces === model.faces && edges === model.edges && componentInstances === model.componentInstances) return model
+	return { ...model, faces, edges, componentInstances }
 }
 
-/** Rewrite every entity reference from one layer to another (root + defs + annotations). */
-function reassignLayerReferences(model: SceneModel, fromId: string, toId: string): SceneModel {
-	const remapGeo = <G extends Pick<DefinitionGeometry, 'edges' | 'faces' | 'instances'>>(geo: G): [G, boolean] => {
-		let changed = false
-		const faces = Object.fromEntries(
-			Object.entries(geo.faces).map(([id, f]) => {
-				if (f.layerId !== fromId) return [id, f]
-				changed = true
-				return [id, { ...f, layerId: toId }]
-			}),
-		)
-		const edges = Object.fromEntries(
-			Object.entries(geo.edges).map(([id, e]) => {
-				if (e.layerId !== fromId) return [id, e]
-				changed = true
-				return [id, { ...e, layerId: toId }]
-			}),
-		)
-		const instances = Object.fromEntries(
-			Object.entries(geo.instances ?? {}).map(([id, i]) => {
-				if (i.layerId !== fromId) return [id, i]
-				changed = true
-				return [id, { ...i, layerId: toId }]
-			}),
-		)
-		return [{ ...geo, faces, edges, instances }, changed]
-	}
-
-	const [rootGeo] = remapGeo({ edges: model.edges, faces: model.faces, instances: model.componentInstances })
-	const componentDefinitions = Object.fromEntries(
-		Object.entries(model.componentDefinitions).map(([id, def]) => {
-			const [geo, changed] = remapGeo(def.geometry)
-			return [id, changed ? { ...def, geometry: { ...def.geometry, ...geo } } : def]
-		}),
-	)
-	const annotations = Object.fromEntries(
-		Object.entries(model.annotations ?? {}).map(([id, a]) => (a.layerId === fromId ? [id, { ...a, layerId: toId }] : [id, a])),
-	)
-	return {
-		...model,
-		faces: rootGeo.faces,
-		edges: rootGeo.edges,
-		componentInstances: rootGeo.instances,
-		componentDefinitions,
-		annotations,
-	}
+function deleteTaggedMesh(geometry: DefinitionGeometry, layerId: string): DefinitionGeometry {
+	const ids = new Set<string>()
+	for (const face of Object.values(geometry.faces)) if (face.layerId === layerId) ids.add(face.id)
+	for (const edge of Object.values(geometry.edges)) if (edge.layerId === layerId) ids.add(edge.id)
+	return ids.size ? removeMeshEntities(geometry, ids) : geometry
 }
 
-/** Strip a definition geometry of every entity on a layer (edges take their faces along). */
-function stripLayerFromGeometry(geo: DefinitionGeometry, layerId: string): [DefinitionGeometry, boolean] {
-	const removedEdges = new Set(Object.values(geo.edges).filter((e) => e.layerId === layerId).map((e) => e.id))
-	const edgeBetween = (a: string, b: string): boolean => {
-		for (const e of Object.values(geo.edges)) {
-			if (removedEdges.has(e.id) && ((e.v1 === a && e.v2 === b) || (e.v1 === b && e.v2 === a))) return true
-		}
-		return false
-	}
-	let changed = false
-	const faces = Object.fromEntries(
-		Object.entries(geo.faces).filter(([, f]) => {
-			if (f.layerId === layerId) {
-				changed = true
-				return false
-			}
-			for (let i = 0; i < f.vertices.length; i++) {
-				if (edgeBetween(f.vertices[i], f.vertices[(i + 1) % f.vertices.length])) {
-					changed = true
-					return false
-				}
-			}
-			return true
-		}),
-	)
-	const edges = Object.fromEntries(Object.entries(geo.edges).filter(([id]) => !removedEdges.has(id)))
-	if (removedEdges.size > 0) changed = true
-	const instances = Object.fromEntries(
-		Object.entries(geo.instances ?? {}).filter(([, i]) => {
-			if (i.layerId === layerId) {
-				changed = true
-				return false
-			}
-			return true
-		}),
-	)
-	if (!changed) return [geo, false]
-	// Orphan-vertex cleanup (same rule as removeOrphanedVertices).
-	const referenced = new Set<string>()
-	for (const e of Object.values(edges)) {
-		referenced.add(e.v1)
-		referenced.add(e.v2)
-	}
-	for (const f of Object.values(faces)) for (const vid of f.vertices) referenced.add(vid)
-	const vertices = Object.fromEntries(Object.entries(geo.vertices).filter(([id]) => referenced.has(id)))
-	return [{ ...geo, vertices, edges, faces, instances }, true]
-}
-
-/**
- * Delete a layer. `mode` decides what happens to entities still on it:
- * 'reassign' moves them to the default layer, 'delete' removes them
- * (root soup, definition geometry, nested instances and annotations).
- * The default layer itself cannot be deleted.
- */
+/** Remove a tag globally, either reassigning its entities to Untagged or deleting them. */
 export function removeLayerWithEntities(model: SceneModel, layerId: string, mode: 'reassign' | 'delete'): SceneModel {
-	if (!model.layers[layerId] || Object.keys(model.layers).length <= 1) return model
 	const defaultId = getDefaultLayerId(model)
-	if (layerId === defaultId) return model
+	if (!model.layers[layerId] || layerId === defaultId) return model
 
-	let m = model
-	if (mode === 'reassign') {
-		m = reassignLayerReferences(m, layerId, defaultId)
-	} else {
-		// Root entities + annotations on the layer — removeEntities handles
-		// dependent faces, orphaned vertices and definition GC in one pass.
-		const rootIds = [
-			...Object.values(m.faces).filter((f) => f.layerId === layerId).map((f) => f.id),
-			...Object.values(m.edges).filter((e) => e.layerId === layerId).map((e) => e.id),
-			...Object.values(m.componentInstances).filter((i) => i.layerId === layerId).map((i) => i.id),
-			...Object.values(m.annotations ?? {}).filter((a) => a.layerId === layerId).map((a) => a.id),
-		]
-		if (rootIds.length > 0) m = removeEntities(m, rootIds)
-		// Definition-local geometry on the layer.
-		let defsChanged = false
-		const componentDefinitions = Object.fromEntries(
-			Object.entries(m.componentDefinitions).map(([id, def]) => {
-				const [geo, changed] = stripLayerFromGeometry(def.geometry, layerId)
-				if (!changed) return [id, def]
-				defsChanged = true
-				return [id, { ...def, geometry: geo }]
-			}),
-		)
-		if (defsChanged) {
-			m = garbageCollectDefinitions({ ...m, componentDefinitions })
-		}
-		m = removeOrphanedVertices(m)
+	const update = <T extends { layerId: string }>(record: T): T | null => {
+		if (record.layerId !== layerId) return record
+		return mode === 'delete' ? null : { ...record, layerId: defaultId }
 	}
-	return removeLayer(m, layerId)
+	let removedInstances = false
+	let edited = mapGeometry(model, geometry => {
+		const instances = geometry.instances && mapRecords(geometry.instances, update)
+		if (mode === 'delete') {
+			const mesh = deleteTaggedMesh(geometry, layerId)
+			if (instances === geometry.instances) return mesh
+			removedInstances = true
+			return { ...mesh, instances }
+		}
+		const edges = mapRecords(geometry.edges, update)
+		const faces = mapRecords(geometry.faces, update)
+		if (edges === geometry.edges && faces === geometry.faces && instances === geometry.instances) return geometry
+		return { ...geometry, edges, faces, instances }
+	})
+	// Reachability is global, so collect only after every instance table is updated.
+	if (removedInstances) edited = garbageCollectDefinitions(edited)
+	const annotations = mapRecords(model.annotations ?? {}, update)
+	return removeLayer({ ...edited, annotations }, layerId)
 }
 
 // ─── Store-Aware Actions ─────────────────────────────────────────────────────
@@ -206,8 +100,7 @@ export function removeLayerWithEntities(model: SceneModel, layerId: string, mode
 export function assignTagToEntities(ids: string[], layerId: string): boolean {
 	const s = useSceneStore.getState()
 	const next = withEditContext(s.model, s.editingPath, (m) => assignLayerToEntities(m, ids, layerId))
-	if (next === s.model) return false
-	s.applyModel(next)
+	if (next === s.model || !s.applyModel(next)) return false
 	s.pushToHistory('Assign Tag')
 	return true
 }
@@ -218,10 +111,17 @@ export function deleteTag(layerId: string, mode: 'reassign' | 'delete'): boolean
 	// Tags are global — always operate on the ROOT model (the edit-context
 	// funnel is for geometry; removeLayerWithEntities walks definitions itself).
 	const next = removeLayerWithEntities(s.model, layerId, mode)
-	if (next === s.model) return false
-	s.applyModel(next)
-	// Deleted entities may still be selected — drop stale ids.
-	if (mode === 'delete' && s.selection.ids.length > 0) s.setSelection([])
+	if (next === s.model || !s.applyModel(next)) return false
+	// A removed parent invalidates the whole selection. Otherwise retain
+	// selected entities that survived the topology change in this context.
+	if (mode === 'delete' && s.selection.ids.length > 0) {
+		const local = resolveEditContext(next, s.editingPath)?.container
+		const remaining = local ? s.selection.ids.filter(id =>
+			local.faces[id] || local.edges[id] || local.vertices[id] || local.instances[id] ||
+			next.annotations[id] || next.guides[id] || next.sectionPlanes[id],
+		) : []
+		if (remaining.length !== s.selection.ids.length) s.setSelection(remaining)
+	}
 	s.pushToHistory('Delete Tag')
 	return true
 }

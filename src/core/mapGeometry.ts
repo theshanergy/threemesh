@@ -33,12 +33,17 @@ export function mapRecords<T extends { id: string }>(
   update: (record: T) => T | null,
 ): Record<string, T> {
   let result = records
-  for (const record of Object.values(records)) {
+  const values = Object.values(records)
+  for (let i = 0; i < values.length; i++) {
+    const record = values[i]
     const next = update(record)
-    if (next === record) continue
-    if (result === records) result = { ...records }
+    if (result === records) {
+      if (next === record) continue
+      // Copy the unchanged prefix once. Large deletions need no full clone.
+      result = {}
+      for (let j = 0; j < i; j++) result[values[j].id] = values[j]
+    }
     if (next) result[record.id] = next
-    else delete result[record.id]
   }
   return result
 }
