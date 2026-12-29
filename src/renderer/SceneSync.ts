@@ -9,6 +9,7 @@ import { triangulateWithHoles, buildPlaneAxes } from '@/utils/math3d'
 import { GUIDE_EXTENT } from '@/core/GeometryModel'
 import { buildFaceBatches, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
 import { RootFaces } from './RootFaces'
+import { detachChildren } from './detachChildren'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
 import { getAnnotations, isAnnotationVisible, dimensionLayout } from '@/core/Annotations'
 import { computeSmoothNormals, type SmoothNormalMap, type EdgeGeometrySource } from '@/core/SoftenEdges'
@@ -592,6 +593,7 @@ export class SceneSync {
 		const pathKey = path.join('\0')
 
 		// 1) Tear down instance objects that are gone or whose signature changed.
+		const removed = new Set<THREE.Group>()
 		for (const [id, group] of this.instanceObjects) {
 			const instance = model.componentInstances[id]
 			const sig = this.instanceSigs.get(id)
@@ -604,10 +606,11 @@ export class SceneSync {
 			}
 			if (sig?.onPath) this.openInstance = null
 			this.disposeInstanceObject(group)
-			this.instanceGroup.remove(group)
+			removed.add(group)
 			this.instanceObjects.delete(id)
 			this.instanceSigs.delete(id)
 		}
+		detachChildren(this.instanceGroup, removed)
 
 		// 2) Invalidate geometry only when a used input changed. Those changes
 		// also invalidate the instance signatures above, so surviving groups
@@ -1540,7 +1543,7 @@ export class SceneSync {
 			child.geometry.dispose()
 			if (group === this.tempGroup) child.material.dispose()
 		}
-		group.clear()
+		detachChildren(group)
 	}
 
 	clearTemp(): void {
@@ -1748,7 +1751,7 @@ export class SceneSync {
 		this.instanceObjects.clear()
 		this.instanceSigs.clear()
 		this.openInstance = null
-		this.instanceGroup.clear()
+		detachChildren(this.instanceGroup)
 		this.scene.remove(this.instanceGroup)
 		for (const cache of this.defRenderCaches.values()) this.disposeDefRenderCache(cache)
 		this.defRenderCaches.clear()
