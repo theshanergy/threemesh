@@ -3,6 +3,7 @@
  */
 
 import type { SceneModel, Edge, Vec3 } from '@/types'
+import { canonicalCycleKey, edgePairKey as vertexPairKey } from './SpatialIndex'
 import {
   addVertex,
   addEdge,
@@ -68,25 +69,8 @@ function compactLoop(loop: string[]): string[] {
   return compact
 }
 
-/** Orientation/rotation-independent key used only to discard coincident faces. */
-function cycleKey(loop: string[]): string {
-  if (loop.length === 0) return ''
-  const variants: string[] = []
-  for (const source of [loop, [...loop].reverse()]) {
-    for (let i = 0; i < source.length; i++) {
-      variants.push([...source.slice(i), ...source.slice(0, i)].join('\u0000'))
-    }
-  }
-  variants.sort()
-  return variants[0]
-}
-
-function vertexPairKey(v1: string, v2: string): string {
-  return v1 < v2 ? `${v1}|${v2}` : `${v2}|${v1}`
-}
-
 function faceCycleKey(outer: string[], holes: string[][] = []): string {
-  return `${cycleKey(outer)}::${holes.map(cycleKey).sort().join('::')}`
+  return JSON.stringify([canonicalCycleKey(outer), holes.map(canonicalCycleKey).sort()])
 }
 
 /**

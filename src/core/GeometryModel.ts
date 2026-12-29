@@ -108,7 +108,7 @@ export function getOrCreateVertex(model: SceneModel, pos: Vec3, eps = 1e-4): [Sc
   const id = genId()
   const vertices = { ...model.vertices, [id]: { id, x: pos[0], y: pos[1], z: pos[2] } }
   grid.add(id, pos[0], pos[1], pos[2])
-  adoptVertexGrid(vertices, grid)
+  adoptVertexGrid(model.vertices, vertices, grid)
   // A pure vertex addition cannot move any edge — keep the edge grid live.
   refreshEdgeGridVertices(model.edges, model.vertices, vertices)
   return [{ ...model, vertices }, id]
@@ -163,7 +163,7 @@ export function getOrCreateVerticesBatch(
   }
   if (addedCount === 0) return [model, out]
   const vertices = { ...model.vertices, ...added }
-  adoptVertexGrid(vertices, grid)
+  adoptVertexGrid(model.vertices, vertices, grid)
   refreshEdgeGridVertices(model.edges, model.vertices, vertices)
   return [{ ...model, vertices }, out]
 }
@@ -195,7 +195,7 @@ export function addEdge(
   opts: Partial<Omit<Edge, 'id' | 'v1' | 'v2'>> = {},
 ): [SceneModel, string] {
   // Check for existing edge between these vertices. P4.2: O(1) via the
-  // identity-cached pair map (stale hits fall back to findEdge's exact scan).
+  // identity-cached pair map.
   const existing = findEdge(model, v1, v2)
   if (existing) return [model, existing.id]
 
@@ -212,12 +212,10 @@ export function addEdge(
   }
   const edges = { ...model.edges, [id]: edge }
   if (isSpatialIndexingEnabled()) {
-    // Extend + adopt the pair map for the derived dict so edge-by-edge model
-    // building stays O(1) per addEdge. Overwrite is correct here: this pair
-    // has no live edge in THIS dict chain (findEdge above just missed).
+    // Transfer the pair map to keep edge lookup constant time.
     const map = getEdgePairMap(model.edges)
     map.set(edgePairKey(v1, v2), id)
-    adoptEdgePairMap(edges, map)
+    adoptEdgePairMap(model.edges, edges, map)
     // Keep the cached edge box grid + vertex adjacency live too.
     adoptEdgeGridWithEdge(model.edges, edges, edge, model.vertices)
     adoptVertexEdgesIndex(model.edges, edges, edge)
@@ -250,11 +248,7 @@ export function removeEdge(model: SceneModel, id: string): SceneModel {
 
 export function findEdge(model: SceneModel, v1: string, v2: string): Edge | undefined {
   if (isSpatialIndexingEnabled()) {
-    // P4.2: O(1) pair-map lookup, verified against THIS dict (maps can be
-    // shared across branched derived dicts — see SpatialIndex). A hit whose
-    // edge exists here with the right pair is authoritative; a MISSING entry
-    // proves absence (entries are never removed, dict removals rebuild); only
-    // a stale hit (id not in this dict) needs the exact linear fallback.
+    // Check the record as native ids may themselves contain separators.
     const map = getEdgePairMap(model.edges)
     const id = map.get(edgePairKey(v1, v2))
     if (id === undefined) return undefined

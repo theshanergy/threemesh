@@ -1,28 +1,11 @@
 /**
- * SpatialIndex (P4.2) — spatial acceleration structures for the hot geometry
+ * Spatial acceleration structures for the hot geometry
  * paths (vertex welding, edge splitting, per-mousemove inference/raycasting).
  *
- * DESIGN — identity-cached, immutable-friendly:
- * The model is immutable-with-structural-sharing (GeometryModel ops spread-copy
- * dicts and replace only changed records), so every index here is cached in a
- * WeakMap keyed by the DICT OBJECT it was built from (the same pattern SceneSync
- * uses for smooth normals post-P4.1). An unchanged dict reuses its index for
- * free; any mutation produces a new dict object, the WeakMap misses, and the
- * index is rebuilt lazily on next use — per-OPERATION rebuild, never per-call.
- *
- * VertexGrid additionally supports DERIVED-DICT ADOPTION: getOrCreateVertex
- * adds the new vertex into the existing grid and re-keys the cache onto the
- * new (superset) dict, so a chain of getOrCreateVertex calls inside one
- * operation (commitLoop / commitChain / paste / copy-move) shares ONE grid
- * that grows incrementally — O(1) amortized per call instead of O(V).
- * Safety: a grid can end up shared by several derived dicts (branched
- * derivations), so it may contain entries whose id is NOT in the dict being
- * queried. Queries therefore only return CANDIDATE ids — callers must verify
- * each candidate against their own dict (existence + position). Entries can
- * never be MISSING for an adopted dict (adoption only happens on pure
- * addition), so verification makes stale extras harmless and false negatives
- * impossible. Any other dict shape (removals, moves) simply misses the cache
- * and rebuilds.
+ * Each mutable index belongs to one immutable dictionary, keyed by identity.
+ * Pure appends extend the index and transfer it to the derived dictionary.
+ * Keeping the old key would make a long-lived undo snapshot retain every
+ * abandoned drag preview. Returning to an earlier revision rebuilds lazily.
  *
  * A global escape hatch (setSpatialIndexingEnabled) forces the legacy full
  * scans everywhere — kept as a debug/verification tool.
@@ -97,23 +80,34 @@ export class VertexGrid {
 		else this.cells.set(key, [entry])
 	}
 
-	/** All entries in cells overlapping the axis-aligned box (plus the
-	 *  out-of-range overflow entries), seq-sorted. */
+	/** All entries in overlapping cells, plus the out-of-range overflow. */
 	queryBox(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): VertexGridEntry[] {
 		const cs = this.cellSize
-		const ix0 = Math.floor(minX / cs)
-		const iy0 = Math.floor(minY / cs)
-		const iz0 = Math.floor(minZ / cs)
-		const ix1 = Math.floor(maxX / cs)
-		const iy1 = Math.floor(maxY / cs)
-		const iz1 = Math.floor(maxZ / cs)
+		// Clip before incrementing coordinates (i + 1 can equal i at large
+		// magnitudes). Sparse, wide boxes only need a scan of occupied cells.
+		const ix0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minX / cs))
+		const iy0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minY / cs))
+		const iz0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minZ / cs))
+		const ix1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxX / cs))
+		const iy1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxY / cs))
+		const iz1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxZ / cs))
 		const out: VertexGridEntry[] = [...this.overflow]
-		for (let ix = ix0; ix <= ix1; ix++) {
-			for (let iy = iy0; iy <= iy1; iy++) {
-				for (let iz = iz0; iz <= iz1; iz++) {
-					if (!vertexCellInRange(ix) || !vertexCellInRange(iy) || !vertexCellInRange(iz)) continue
-					const arr = this.cells.get(vertexCellKey(ix, iy, iz))
-					if (arr) out.push(...arr)
+		if (!(ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1)) return out
+		const count = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1)
+		if (count > this.cells.size) {
+			for (const cell of this.cells.values()) {
+				const { x, y, z } = cell[0]
+				const ix = Math.floor(x / cs), iy = Math.floor(y / cs), iz = Math.floor(z / cs)
+				if (ix < ix0 || ix > ix1 || iy < iy0 || iy > iy1 || iz < iz0 || iz > iz1) continue
+				for (const entry of cell) out.push(entry)
+			}
+		} else {
+			for (let ix = ix0; ix <= ix1; ix++) {
+				for (let iy = iy0; iy <= iy1; iy++) {
+					for (let iz = iz0; iz <= iz1; iz++) {
+						const cell = this.cells.get(vertexCellKey(ix, iy, iz))
+						if (cell) for (const entry of cell) out.push(entry)
+					}
 				}
 			}
 		}
@@ -135,13 +129,10 @@ export function getVertexGrid(vertices: Record<string, Vertex>): VertexGrid {
 	return grid
 }
 
-/**
- * Re-key an existing grid onto a dict DERIVED from the cached one by pure
- * vertex addition (the new vertex must already be grid.add()ed). See the
- * module docstring for why sharing a grid across derived dicts is safe.
- */
-export function adoptVertexGrid(derivedDict: Record<string, Vertex>, grid: VertexGrid): void {
-	vertexGridCache.set(derivedDict, grid)
+/** Transfer after pure vertex addition. New vertices must already be indexed. */
+export function adoptVertexGrid(oldVertices: Record<string, Vertex>, vertices: Record<string, Vertex>, grid: VertexGrid): void {
+	vertexGridCache.delete(oldVertices)
+	vertexGridCache.set(vertices, grid)
 }
 
 // ─── Edge Vertex-Pair Map ─────────────────────────────────────────────────────
@@ -149,9 +140,7 @@ export function adoptVertexGrid(derivedDict: Record<string, Vertex>, grid: Verte
 // — O(E) per call, O(E²) when building a model edge by edge. This map gives
 // O(1) pair lookups with the same WeakMap-by-dict-identity + derived-dict
 // adoption pattern as VertexGrid. Entries are first-wins (findEdge returns the
-// first match in dict order). Because a map can be shared by branched derived
-// dicts, callers MUST verify the returned id against their own dict; on a
-// stale hit they fall back to a linear scan and may overwrite the entry.
+// first match in dict order).
 
 export const edgePairKey = (v1: string, v2: string): string => (v1 < v2 ? `${v1}|${v2}` : `${v2}|${v1}`)
 
@@ -172,15 +161,12 @@ export function getEdgePairMap(edges: Record<string, Edge>): Map<string, string>
 }
 
 /** Re-key a pair map onto a dict derived by pure edge addition. */
-export function adoptEdgePairMap(derivedDict: Record<string, Edge>, map: Map<string, string>): void {
-	edgePairCache.set(derivedDict, map)
+export function adoptEdgePairMap(oldEdges: Record<string, Edge>, edges: Record<string, Edge>, map: Map<string, string>): void {
+	edgePairCache.delete(oldEdges)
+	edgePairCache.set(edges, map)
 }
 
 // ─── Vertex → Edge-Ids Adjacency Index ───────────────────────────────────────
-// FaceDetection's cycle DFS needs per-vertex neighbor lists; building them
-// fresh was an O(E) sweep per detection call. Same identity + adoption
-// pattern: values are EDGE IDS so consumers can verify each candidate against
-// their own dict (stale ids from branched/shared indexes are skipped).
 
 const vertexEdgesCache = new WeakMap<Record<string, Edge>, Map<string, string[]>>()
 
@@ -220,6 +206,7 @@ export function adoptVertexEdgesIndex(
 		if (b) b.push(edge.id)
 		else map.set(edge.v2, [edge.id])
 	}
+	vertexEdgesCache.delete(oldEdges)
 	vertexEdgesCache.set(newEdges, map)
 }
 
@@ -240,11 +227,9 @@ const edgeCellInRange = (i: number): boolean => i >= -EDGE_KEY_RANGE && i < EDGE
  * Registration padding: splitAllEdgesAtVertex's on-segment test accepts points
  * up to eps beyond the segment ends (t ∈ [−eps, 1+eps]), i.e. up to eps·len
  * outside the endpoint bbox, plus the eps distance tolerance itself. The pad
- * covers both with 2× headroom for the default eps = 1e-4; callers passing a
- * larger eps must fall back to the full scan (see EDGE_GRID_MAX_EPS).
+ * covers both up to EDGE_GRID_MAX_EPS; larger tolerances use the full scan.
  */
 const EDGE_PAD_ABS = 1e-3
-const EDGE_PAD_REL = 2e-4
 export const EDGE_GRID_MAX_EPS = 5e-4
 
 interface EdgeGridData {
@@ -266,7 +251,7 @@ function registerEdge(data: EdgeGridData, e: Edge, vertices: Record<string, Vert
 	const dx = b.x - a.x
 	const dy = b.y - a.y
 	const dz = b.z - a.z
-	const pad = EDGE_PAD_ABS + Math.sqrt(dx * dx + dy * dy + dz * dz) * EDGE_PAD_REL
+	const pad = EDGE_PAD_ABS + Math.sqrt(dx * dx + dy * dy + dz * dz) * EDGE_GRID_MAX_EPS
 	const ix0 = Math.floor((Math.min(a.x, b.x) - pad) / cs)
 	const iy0 = Math.floor((Math.min(a.y, b.y) - pad) / cs)
 	const iz0 = Math.floor((Math.min(a.z, b.z) - pad) / cs)
@@ -301,13 +286,7 @@ function buildEdgeGrid(edges: Record<string, Edge>, vertices: Record<string, Ver
 	return data
 }
 
-/**
- * Adoption hook for addEdge: extend a cached grid with the new edge and
- * re-key it onto the derived edges dict. Queries verify candidates against
- * their own dict (stale entries from removals/branches are skipped there), so
- * sharing an extended grid across derived dicts is safe — MISSING entries
- * cannot occur because adoption only happens on pure addition.
- */
+/** Transfer a cached grid after pure edge addition. */
 export function adoptEdgeGridWithEdge(
 	oldEdges: Record<string, Edge>,
 	newEdges: Record<string, Edge>,
@@ -317,6 +296,7 @@ export function adoptEdgeGridWithEdge(
 	const data = edgeGridCache.get(oldEdges)
 	if (!data || data.verticesRef !== vertices) return
 	registerEdge(data, edge, vertices)
+	edgeGridCache.delete(oldEdges)
 	edgeGridCache.set(newEdges, data)
 }
 
@@ -346,6 +326,7 @@ export function edgesNearPoint(
 	p: Vec3,
 	eps: number,
 ): string[] {
+	if (!(eps >= 0 && eps <= EDGE_GRID_MAX_EPS)) return Object.keys(container.edges)
 	let data = edgeGridCache.get(container.edges)
 	if (!data || data.verticesRef !== container.vertices) {
 		data = buildEdgeGrid(container.edges, container.vertices)
@@ -358,6 +339,9 @@ export function edgesNearPoint(
 	const ix1 = Math.floor((p[0] + eps) / cs)
 	const iy1 = Math.floor((p[1] + eps) / cs)
 	const iz1 = Math.floor((p[2] + eps) / cs)
+	// Only overflow edges can intersect a query entirely outside the grid.
+	if (ix0 >= EDGE_KEY_RANGE || iy0 >= EDGE_KEY_RANGE || iz0 >= EDGE_KEY_RANGE ||
+		ix1 < -EDGE_KEY_RANGE || iy1 < -EDGE_KEY_RANGE || iz1 < -EDGE_KEY_RANGE) return data.overflow.slice()
 	const seen = new Set<string>(data.overflow)
 	for (let ix = ix0; ix <= ix1; ix++) {
 		for (let iy = iy0; iy <= iy1; iy++) {
@@ -373,12 +357,6 @@ export function edgesNearPoint(
 }
 
 // ─── Face Cycle-Key Map ───────────────────────────────────────────────────────
-// findFaceForCycle / cycleAlreadyHasFace scanned EVERY face computing its
-// canonical cycle key per query — O(F·deg·log deg) per commit. This caches a
-// key → face-ids map per faces dict (WeakMap identity + adoption in addFace).
-// Queries verify each candidate id against their own dict AND recompute its
-// key (branch-stale entries are skipped); a missing key proves absence since
-// entries are never removed and removal-dicts rebuild.
 
 /**
  * Canonical rotation/reflection-invariant key for a vertex cycle. (Owned here
@@ -386,27 +364,48 @@ export function edgesNearPoint(
  * would be circular; FaceDetection re-exports it.)
  */
 export function canonicalCycleKey(cycle: string[]): string {
-	// Find all rotations and reflections, take lexicographically smallest
-	const variants: string[] = []
-	for (let i = 0; i < cycle.length; i++) {
-		const rotated = [...cycle.slice(i), ...cycle.slice(0, i)]
-		variants.push(rotated.join(','))
-		variants.push([...rotated].reverse().join(','))
-	}
-	return variants.sort()[0]
+	const forward = leastRotationKey(cycle)
+	const backward = leastRotationKey([...cycle].reverse())
+	return forward < backward ? forward : backward
 }
 
-const faceKeyCache = new WeakMap<Record<string, Face>, Map<string, string[]>>()
+/** Linear minimum rotation. A mismatch after an equal prefix of length k
+ *  eliminates all k+1 starts on the larger side, even for repeated ids. */
+function leastRotationKey(ids: string[]): string {
+	const n = ids.length
+	let a = 0
+	let b = 1
+	let k = 0
+	while (a < n && b < n && k < n) {
+		const left = ids[(a + k) % n]
+		const right = ids[(b + k) % n]
+		if (left === right) {
+			k++
+			continue
+		}
+		if (left > right) {
+			a += k + 1
+			if (a === b) a++
+		} else {
+			b += k + 1
+			if (a === b) b++
+		}
+		k = 0
+	}
+	const start = Math.min(a, b)
+	// Native model ids are arbitrary strings and may contain separators.
+	return JSON.stringify(start === 0 ? ids : ids.slice(start).concat(ids.slice(0, start)))
+}
 
-function getFaceKeyMap(faces: Record<string, Face>): Map<string, string[]> {
+const faceKeyCache = new WeakMap<Record<string, Face>, Map<string, string>>()
+
+function getFaceKeyMap(faces: Record<string, Face>): Map<string, string> {
 	let map = faceKeyCache.get(faces)
 	if (!map) {
 		map = new Map()
 		for (const f of Object.values(faces)) {
 			const k = canonicalCycleKey(f.vertices)
-			const arr = map.get(k)
-			if (arr) arr.push(f.id)
-			else map.set(k, [f.id])
+			if (!map.has(k)) map.set(k, f.id)
 		}
 		faceKeyCache.set(faces, map)
 	}
@@ -422,27 +421,18 @@ export function adoptFaceKeyMap(
 	const map = faceKeyCache.get(oldFaces)
 	if (!map) return
 	const k = canonicalCycleKey(face.vertices)
-	const arr = map.get(k)
-	if (arr) arr.push(face.id)
-	else map.set(k, [face.id])
+	if (!map.has(k)) map.set(k, face.id)
+	faceKeyCache.delete(oldFaces)
 	faceKeyCache.set(newFaces, map)
 }
 
 /**
  * First face in the dict whose vertex cycle matches `cycle` (rotation and
- * reflection invariant), or null. O(1) amortized; candidates are verified
- * against the dict so shared/branched maps stay correct.
+ * reflection invariant), or null.
  */
 export function findFaceIdByCycle(faces: Record<string, Face>, cycle: string[]): string | null {
 	if (cycle.length < 3) return null
-	const key = canonicalCycleKey(cycle)
-	const ids = getFaceKeyMap(faces).get(key)
-	if (!ids) return null
-	for (const id of ids) {
-		const f = faces[id]
-		if (f && f.vertices.length === cycle.length && canonicalCycleKey(f.vertices) === key) return id
-	}
-	return null
+	return getFaceKeyMap(faces).get(canonicalCycleKey(cycle)) ?? null
 }
 
 // ─── Screen-Space Bucket Index (per camera pose) ─────────────────────────────
