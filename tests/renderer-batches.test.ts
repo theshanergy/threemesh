@@ -145,6 +145,42 @@ test('stationary sorted faces retain composed world matrices until an instance m
   sync.dispose()
 })
 
+test.each(['shaded', 'xray'] as const)('%s nested selection only patches changed faces, children and edge overlays', style => {
+  const { model, sync } = fixture(4, 2)
+  const parent = { ...model.componentInstances.copy0, id: 'parent', definitionId: 'parentDef' }
+  model.componentDefinitions.parentDef = {
+    id: 'parentDef', name: 'Assembly', description: '', isGroup: false,
+    geometry: { vertices: {}, faces: {}, edges: {}, instances: model.componentInstances },
+  }
+  model.componentInstances = { parent }
+  sync.setRenderStyle(style)
+  sync.setEditingPath(['parent', 'copy0'])
+  sync.sync(model, new Set(['edge0']))
+  const ghost = fronts(sync, 'copy1')[0]
+  const active = fronts(sync)[0]
+  const base = active.material
+  const lines = visibleLines(sync).find(obj => obj.name === 'instance_edges_selected')!
+  const disposed = vi.fn()
+  lines.geometry.addEventListener('dispose', disposed)
+  sync.updateSelection(new Set(['edge0', 'face0']), model)
+  expect(fronts(sync, 'copy1')[0]).toBe(ghost)
+  expect(fronts(sync)[0]).toBe(active)
+  expect(active.material).not.toBe(base)
+  expect(disposed).not.toHaveBeenCalled()
+  sync.sync(model, new Set())
+  expect(active.material).toBe(base)
+  expect(disposed).toHaveBeenCalledOnce()
+  sync.setEditingPath(['parent'])
+  sync.sync(model, new Set())
+  const child = fronts(sync)[0]
+  const childBase = child.material
+  sync.updateSelection(new Set(['copy0']), model)
+  expect(child.material).not.toBe(childBase)
+  sync.updateSelection(new Set(), model)
+  expect(child.material).toBe(childBase)
+  sync.dispose()
+})
+
 test('color changes reuse buffers, UV changes invalidate, and translucent materials remain depth-sortable', () => {
   const { model, sync } = fixture()
   sync.sync(model, new Set())

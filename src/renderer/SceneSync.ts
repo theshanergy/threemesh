@@ -83,6 +83,21 @@ interface InstanceRenderSig {
 	selection: Set<string> | null
 }
 
+interface InstanceFaceDraw {
+	batch: FaceBatch
+	front: THREE.Mesh
+	back: THREE.Mesh
+}
+
+/** Only one occurrence of a shared definition is editable at a time. */
+interface OpenInstance {
+	group: THREE.Group
+	geometry: DefinitionGeometry
+	faces: Map<string, InstanceFaceDraw>
+	children: Map<string, THREE.Group>
+	edgeOverlay: THREE.LineSegments | null
+}
+
 export class SceneSync {
 	scene: THREE.Scene
 
@@ -125,6 +140,7 @@ export class SceneSync {
 	// built once per definition and shared across instances.
 	private instanceObjects = new Map<string, THREE.Group>()
 	private instanceSigs = new Map<string, InstanceRenderSig>()
+	private openInstance: OpenInstance | null = null
 	private defRenderCaches = new Map<string, DefRenderCache>()
 	// P4.1 — skip guide/annotation rebuilds when their inputs are unchanged.
 	private lastGuidesRef: unknown = null
@@ -501,15 +517,11 @@ export class SceneSync {
 	}
 
 	/**
-	 * Lightweight selection update — only updates face materials and edge segments
-	 * for faces whose selection state changed. Does not rebuild any geometry.
+	 * Update just the affected materials, selection index groups and edge overlays.
 	 */
 	updateSelection(newSelectedIds: Set<string>, model: SceneModel): void {
 		if (this.editingPath.length > 0) {
-			// Editing context: selected ids are context-local (definition faces/
-			// edges/child instances) — re-sync the instance objects (P4.1: only
-			// the open-context instance's signature changes, everything else is
-			// kept), leave the dimmed root soup untouched.
+			// Selection ids belong to the innermost editable occurrence.
 			this.syncInstances(model, newSelectedIds)
 			this.syncEdges(model, newSelectedIds)
 			this.lastSyncedSelection = newSelectedIds
@@ -577,13 +589,20 @@ export class SceneSync {
 	 */
 	private syncInstances(model: SceneModel, selectedIds: Set<string>): void {
 		const path = this.editingPath
-		const pathKey = path.join('>')
+		const pathKey = path.join('\0')
 
 		// 1) Tear down instance objects that are gone or whose signature changed.
 		for (const [id, group] of this.instanceObjects) {
 			const instance = model.componentInstances[id]
 			const sig = this.instanceSigs.get(id)
-			if (instance && sig && this.instanceSigValid(sig, instance, model, selectedIds, pathKey)) continue
+			if (instance && sig && this.instanceSigValid(sig, instance, model, selectedIds, pathKey)) {
+				if (sig.selection && sig.selection !== selectedIds) {
+					this.updateOpenSelection(model, sig.selection, selectedIds)
+					sig.selection = selectedIds
+				}
+				continue
+			}
+			if (sig?.onPath) this.openInstance = null
 			this.disposeInstanceObject(group)
 			this.instanceGroup.remove(group)
 			this.instanceObjects.delete(id)
@@ -662,11 +681,6 @@ export class SceneSync {
 		const selectedAsWhole = path.length === 0 && selectedIds.has(instance.id)
 		if (sig.onPath !== onPath || sig.dimmed !== dimmed || sig.selectedAsWhole !== selectedAsWhole) return false
 		if (sig.pathKey !== (onPath ? pathKey : '')) return false
-		// Only the open-context instance renders selection-dependent content.
-		if (onPath && sig.selection !== selectedIds) {
-			if (sig.selection?.size !== selectedIds.size) return false
-			for (const id of selectedIds) if (!sig.selection.has(id)) return false
-		}
 		return true
 	}
 
@@ -794,6 +808,9 @@ export class SceneSync {
 		const geo = def.geometry
 		const isOpenContext = opts.openPath !== null && opts.openPath.length === 0
 		const isAncestorOfOpen = opts.openPath !== null && opts.openPath.length > 0
+		const open: OpenInstance | null = isOpenContext ? {
+			group, geometry: geo, faces: new Map(), children: new Map(), edgeOverlay: null,
+		} : null
 		// The soup of an ancestor of the open context is outside the context.
 		const soupDimmed = opts.dimmed || isAncestorOfOpen
 
@@ -804,22 +821,12 @@ export class SceneSync {
 		for (const batch of batches) {
 			const face = batch.face
 			const dimmed = soupDimmed || face.hidden
-			const selection = isOpenContext ? partitionSelection(batch, selectedIds) : 'none'
-			const selected = opts.selectedAsWhole || selection === 'all'
-			const partial = selection instanceof THREE.BufferGeometry
-			const geometry = partial ? selection : batch.geometry
-			// Color-by-tag uses the instance's tag; layer visibility inside
-			// the definition was already applied when creating the batches.
-			const front = dimmed && !selected ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected, instance.layerId)
-			const back = dimmed && !selected ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, instance.layerId)
-			const material = partial ? [front, this.highlightMaterial] : front
-			const backMaterial = partial ? [back, this.highlightBackMaterial] : back
-			const metadata = { instanceId: instance.id, tagLayerId: instance.layerId, dimmed, sharedGeo: !partial }
-			const mesh = new THREE.Mesh(geometry, material)
+			const metadata = { instanceId: instance.id, tagLayerId: instance.layerId, dimmed, sharedGeo: true }
+			const mesh = new THREE.Mesh(batch.geometry, this.defaultMaterial)
 			mesh.castShadow = true
 			mesh.receiveShadow = true
 			mesh.userData = { ...metadata, type: 'instance_face', face }
-			const backMesh = new THREE.Mesh(geometry, backMaterial)
+			const backMesh = new THREE.Mesh(batch.geometry, this.defaultBackMaterial)
 			backMesh.userData = { ...metadata, type: 'instance_face_back' }
 			// The instance group owns the transform. Initialize both world
 			// matrices even if bounds are queried before the first render.
@@ -827,6 +834,9 @@ export class SceneSync {
 			mesh.matrixWorldNeedsUpdate = backMesh.matrixWorldNeedsUpdate = true
 			mesh.add(backMesh)
 			group.add(mesh)
+			const draw = { batch, front: mesh, back: backMesh }
+			this.styleInstanceFace(draw, model, open ? selectedIds : null, opts.selectedAsWhole)
+			if (open) for (const { id } of batch.ranges) open.faces.set(id, draw)
 		}
 
 		// Batched edge lines for the definition — shared geometries from the
@@ -858,30 +868,9 @@ export class SceneSync {
 			lines.userData = { instanceId: instance.id, type: 'instance_edges_hidden', sharedGeo: true, dimmed: soupDimmed }
 			group.add(lines)
 		}
-		if (isOpenContext) {
-			const selectedPositions: number[] = []
-			for (const id of selectedIds) {
-				const edge = geo.edges[id]
-				if (!edge || model.layers[edge.layerId]?.visible === false) continue
-				const invisible = edge.hidden || edge.soft
-				if (invisible && !this.hiddenGeometry) continue
-				const v1 = geo.vertices[edge.v1]
-				const v2 = geo.vertices[edge.v2]
-				if (!v1 || !v2) continue
-				selectedPositions.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z)
-			}
-			if (selectedPositions.length > 0) {
-				const lineGeo = new THREE.BufferGeometry()
-				lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(selectedPositions, 3))
-				const lines = new THREE.LineSegments(lineGeo, this.selectedEdgeMaterial)
-				lines.name = 'instance_edges_selected'
-				lines.visible = this.edgeGroup.visible
-				// Drawn after the base batch — the blue overlay covers the shared
-				// base segments at identical depth (LEqual).
-				lines.renderOrder = 1
-				lines.userData = { instanceId: instance.id, type: 'instance_edges_selected' }
-				group.add(lines)
-			}
+		if (open) {
+			this.openInstance = open
+			this.updateOpenEdgeOverlay(open, model, selectedIds)
 		}
 
 		// Nested child instances (matrices compose through the scene graph).
@@ -902,6 +891,7 @@ export class SceneSync {
 			if (child.hidden) childOpts.dimmed = true
 			const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts)
 			group.add(childGroup)
+			open?.children.set(child.id, childGroup)
 		}
 
 		group.matrixAutoUpdate = false
@@ -909,6 +899,71 @@ export class SceneSync {
 		group.matrixWorldNeedsUpdate = true
 
 		return group
+	}
+
+	private styleInstanceFace(
+		{ batch, front, back }: InstanceFaceDraw, model: SceneModel, ids: Set<string> | null, selectedAsWhole: boolean,
+	): void {
+		if (front.geometry !== batch.geometry) front.geometry.dispose()
+		const selection = ids ? partitionSelection(batch, ids) : 'none'
+		const selected = selectedAsWhole || selection === 'all'
+		const partial = selection instanceof THREE.BufferGeometry
+		const ghost = front.userData.dimmed && !selected
+		// Color-by-tag uses the instance's tag. Definition-local layer visibility
+		// has already been applied when creating the batches.
+		const layer = front.userData.tagLayerId
+		const a = ghost ? this.dimmedMaterial : this.getFaceMaterial(batch.face, model, selected, layer)
+		const b = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, layer)
+		front.geometry = back.geometry = partial ? selection : batch.geometry
+		front.userData.sharedGeo = back.userData.sharedGeo = !partial
+		front.material = partial ? [a, this.highlightMaterial] : a
+		back.material = partial ? [b, this.highlightBackMaterial] : b
+	}
+
+	/** Restyle local changes without rebuilding ancestors or dimmed siblings. */
+	private updateOpenSelection(model: SceneModel, previous: Set<string>, next: Set<string>): void {
+		const open = this.openInstance
+		if (!open) return
+		const changed = new Set<InstanceFaceDraw>()
+		let edgesChanged = false
+		const toggle = (id: string, selected: boolean) => {
+			const face = open.faces.get(id)
+			if (face) changed.add(face)
+			if (open.geometry.edges[id]) edgesChanged = true
+			const child = open.children.get(id)
+			if (child) this.applyInstanceMaterials(child, model, selected)
+		}
+		for (const id of previous) if (!next.has(id)) toggle(id, false)
+		for (const id of next) if (!previous.has(id)) toggle(id, true)
+		for (const draw of changed) this.styleInstanceFace(draw, model, next, false)
+		if (edgesChanged) this.updateOpenEdgeOverlay(open, model, next)
+	}
+
+	private updateOpenEdgeOverlay(open: OpenInstance, model: SceneModel, selected: Set<string>): void {
+		if (open.edgeOverlay) {
+			open.group.remove(open.edgeOverlay)
+			open.edgeOverlay.geometry.dispose()
+			open.edgeOverlay = null
+		}
+		const positions: number[] = []
+		for (const id of selected) {
+			const edge = open.geometry.edges[id]
+			if (!edge || model.layers[edge.layerId]?.visible === false) continue
+			if ((edge.hidden || edge.soft) && !this.hiddenGeometry) continue
+			const a = open.geometry.vertices[edge.v1]
+			const b = open.geometry.vertices[edge.v2]
+			if (a && b) positions.push(a.x, a.y, a.z, b.x, b.y, b.z)
+		}
+		if (!positions.length) return
+		const geometry = new THREE.BufferGeometry()
+		geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+		const lines = new THREE.LineSegments(geometry, this.selectedEdgeMaterial)
+		lines.name = 'instance_edges_selected'
+		lines.visible = this.edgeGroup.visible
+		lines.renderOrder = 1 // cover the base segments at identical depth
+		lines.userData = { instanceId: open.group.userData.instanceId, type: 'instance_edges_selected' }
+		open.group.add(lines)
+		open.edgeOverlay = lines
 	}
 
 	/**
@@ -1692,6 +1747,7 @@ export class SceneSync {
 		}
 		this.instanceObjects.clear()
 		this.instanceSigs.clear()
+		this.openInstance = null
 		this.instanceGroup.clear()
 		this.scene.remove(this.instanceGroup)
 		for (const cache of this.defRenderCaches.values()) this.disposeDefRenderCache(cache)
