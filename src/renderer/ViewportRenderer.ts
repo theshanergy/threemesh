@@ -315,33 +315,34 @@ export class ViewportRenderer {
 	 * Switch to a named view. Axis-aligned views (top/bottom/front/back/left/right)
 	 * automatically switch to orthographic projection and lock orbit so the
 	 * orientation stays fixed. Isometric restores perspective and re-enables orbit.
-	 * The camera is then zoomed to fit all scene geometry.
+	 * The fitted camera is mirrored before returning so picks use the new frustum.
 	 */
 	setView(name: Parameters<CameraController['setView']>[0]): void {
 		const locked = name !== 'isometric'
-		// Snap the orbit target to the scene center first so setView orients
-		// the camera in the correct direction before zoomExtents fits the distance.
-		const bounds = this.cameraController.computeSceneBounds()
-		if (bounds) {
-			this.cameraController.target.addVectors(bounds.min, bounds.max).multiplyScalar(0.5)
-		}
 		this.cameraController.setView(name)
+		this.cameraController.zoomExtents(null)
 		if (locked) this.cameraController.lockOrbit()
 		this.setCameraMode(locked ? 'orthographic' : 'perspective')
-		this.cameraController.zoomExtents(null)
+		this.activeCamera.updateMatrixWorld()
 	}
 
 	private _syncOrthoFromPerspective(): void {
-		const dist = this.camera.position.distanceTo(this.cameraController.target)
-		const halfH = Math.tan((this.camera.fov * Math.PI) / 360) * dist
-		const halfW = halfH * (this._width / Math.max(this._height, 1))
-		this.orthoCamera.left = -halfW
-		this.orthoCamera.right = halfW
-		this.orthoCamera.top = halfH
-		this.orthoCamera.bottom = -halfH
-		this.orthoCamera.position.copy(this.camera.position)
-		this.orthoCamera.quaternion.copy(this.camera.quaternion)
-		this.orthoCamera.updateProjectionMatrix()
+		const { camera, cameraController, orthoCamera } = this
+		const distance = camera.position.distanceTo(cameraController.target)
+		const halfH = (distance || cameraController.minDistance) * cameraController.halfHeightRatio
+		const halfW = halfH * camera.aspect
+		orthoCamera.position.copy(camera.position)
+		orthoCamera.quaternion.copy(camera.quaternion)
+		orthoCamera.up.copy(camera.up)
+		if (orthoCamera.top === halfH && orthoCamera.right === halfW &&
+			orthoCamera.near === camera.near && orthoCamera.far === camera.far) return
+		orthoCamera.left = -halfW
+		orthoCamera.right = halfW
+		orthoCamera.top = halfH
+		orthoCamera.bottom = -halfH
+		orthoCamera.near = camera.near
+		orthoCamera.far = camera.far
+		orthoCamera.updateProjectionMatrix()
 	}
 
 	// ─── Visibility toggles ──────────────────────────────────────────────────────

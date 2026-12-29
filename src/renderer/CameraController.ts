@@ -65,11 +65,13 @@ export class CameraController {
 	private _tweenActive = false
 	private _tweenStart = 0
 	private _tweenDuration = 0
-	private readonly _tweenFromPos = new THREE.Vector3()
+	private _tweenFromDistance = 0
+	private _tweenToDistance = 0
+	private readonly _tweenFromRotation = new THREE.Quaternion()
+	private readonly _tweenToRotation = new THREE.Quaternion()
 	private readonly _tweenToPos = new THREE.Vector3()
 	private readonly _tweenFromTarget = new THREE.Vector3()
 	private readonly _tweenToTarget = new THREE.Vector3()
-	private readonly _tweenFromUp = new THREE.Vector3()
 	private readonly _tweenToUp = new THREE.Vector3()
 
 	private _boundHandlers: Map<string, EventListener> = new Map()
@@ -129,50 +131,34 @@ export class CameraController {
 
 	onWheel(e: WheelEvent): void {
 		e.preventDefault()
+		if (!e.deltaY) return
 		this.zoomToward(e.clientX, e.clientY, e.deltaY > 0 ? 1 + this.zoomSpeed : 1 - this.zoomSpeed)
 	}
 
-	/**
-	 * Dolly the camera toward the point under (clientX, clientY) in client
-	 * coordinates. factor multiplies the camera-to-point distance: < 1 zooms
-	 * in, > 1 zooms out. Shared by wheel zoom and pinch zoom (P4.3).
-	 */
+	/** Half the vertical span of the view at unit distance, shared by both projections. */
+	get halfHeightRatio(): number {
+		return Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) / this.camera.zoom
+	}
+
+	/** Dolly along the cursor ray. A factor below one zooms in. */
 	zoomToward(clientX: number, clientY: number, factor: number): void {
 		const rect = this.canvas.getBoundingClientRect()
-		if (!(rect.width > 0) || !(rect.height > 0) || !Number.isFinite(factor)) return
+		if (!(rect.width > 0) || !(rect.height > 0) || !(factor > 0) || !Number.isFinite(factor)) return
+		const distance = this.camera.position.distanceTo(this.target)
+		const next = THREE.MathUtils.clamp(distance * factor, this.minDistance, Math.max(distance, this.maxDistance))
+		if (next === distance) return
+		const x = ((clientX - rect.left) / rect.width) * 2 - 1
+		const y = 1 - ((clientY - rect.top) / rect.height) * 2
+		if (!Number.isFinite(x + y)) return
 		this.notifyUserMove()
 		this.beginGuard()
-		const mx = clientX - rect.left
-		const my = clientY - rect.top
-
-		// Ray from camera through mouse position
-		const ndcX = (mx / rect.width) * 2 - 1
-		const ndcY = -(my / rect.height) * 2 + 1
-
-		const raycaster = new THREE.Raycaster()
-		raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera)
-
-		// Find intersection with ground plane for zoom target
-		const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
-		const intersectPoint = new THREE.Vector3()
-		raycaster.ray.intersectPlane(groundPlane, intersectPoint)
-
-		const zoomTarget = intersectPoint.lengthSq() > 0 ? intersectPoint : this.target.clone()
-
-		const direction = zoomTarget.clone().sub(this.camera.position)
-		const distance = direction.length()
-
-		const newDistance = Math.max(this.minDistance, Math.min(this.maxDistance, distance * factor))
-		const dirNorm = direction.normalize()
-
-		this.camera.position.copy(zoomTarget.clone().sub(dirNorm.clone().multiplyScalar(newDistance)))
-
-		// Keep orbit target at the same depth in front of the camera as before,
-		// so orbiting after zooming doesn't snap to an unrelated ground-plane point.
-		const prevTargetDistance = this.camera.position.distanceTo(this.target)
-		const cameraDir = new THREE.Vector3()
-		this.camera.getWorldDirection(cameraDir)
-		this.target.copy(this.camera.position).addScaledVector(cameraDir, prevTargetDistance)
+		// The two projections agree at the orbit target's depth. Shifting that
+		// plane keeps the cursor anchored even for rays parallel to the ground.
+		const shift = new THREE.Vector3(x * this.camera.aspect, y, 0)
+			.multiplyScalar((distance - next) * this.halfHeightRatio)
+			.applyQuaternion(this.camera.quaternion)
+		this.target.add(shift)
+		this.camera.position.set(0, 0, next).applyQuaternion(this.camera.quaternion).add(this.target)
 		this.endGuard('zoomToward')
 	}
 
@@ -247,6 +233,7 @@ export class CameraController {
 
 		offset.setFromSpherical(spherical)
 		this.camera.position.copy(this.target).add(offset)
+		this.camera.up.set(0, 1, 0)
 		this.camera.lookAt(this.target)
 		this.endGuard('orbit')
 	}
@@ -260,15 +247,8 @@ export class CameraController {
 		this.beginGuard()
 		// Scale so 1px mouse movement = 1px world movement at the target distance.
 		const distance = this.camera.position.distanceTo(this.target)
-		const fovRad = THREE.MathUtils.degToRad(this.camera.fov)
-		const worldPerPixel = (2 * distance * Math.tan(fovRad / 2)) / height
-
-		const forward = new THREE.Vector3()
-		this.camera.getWorldDirection(forward)
-		const right = new THREE.Vector3().crossVectors(forward, this.camera.up).normalize()
-		const up = new THREE.Vector3().crossVectors(right, forward).normalize()
-
-		const panOffset = right.multiplyScalar(-dx * worldPerPixel).add(up.multiplyScalar(dy * worldPerPixel))
+		const worldPerPixel = (2 * distance * this.halfHeightRatio) / height
+		const panOffset = new THREE.Vector3(-dx, dy, 0).multiplyScalar(worldPerPixel).applyQuaternion(this.camera.quaternion)
 		this.camera.position.add(panOffset)
 		this.target.add(panOffset)
 		this.endGuard('pan')
@@ -289,33 +269,44 @@ export class CameraController {
 			case 'isometric':
 			default:         this.camera.position.set(t.x + distance * 0.7, t.y + distance * 0.7, t.z + distance * 0.7); break
 		}
+		// A world-Y up vector is collinear at the poles. Give lookAt an
+		// explicit vertical screen axis to avoid its fallback tilt.
+		if (name === 'top') this.camera.up.set(0, 0, -1)
+		else if (name === 'bottom') this.camera.up.set(0, 0, 1)
+		else this.camera.up.set(0, 1, 0)
 		this.camera.lookAt(this.target)
-		// lookAt bakes orientation into the matrix — reset up so subsequent
-		// orbit/pan spherical math stays correct.
-		this.camera.up.set(0, 1, 0)
-		this.camera.updateProjectionMatrix()
 	}
 
 	zoomExtents(bbox: { min: THREE.Vector3; max: THREE.Vector3 } | null): void {
-		this.notifyUserMove()
 		const resolved = bbox ?? this.computeSceneBounds()
-		if (!resolved) { this.setView('isometric', 20); return }
+		if (!resolved) return
 
 		const center = new THREE.Vector3().addVectors(resolved.min, resolved.max).multiplyScalar(0.5)
-		const maxDim = Math.max(resolved.max.x - resolved.min.x, resolved.max.y - resolved.min.y, resolved.max.z - resolved.min.z, 1)
-
-		// Use whichever FOV axis (vertical or horizontal) requires the greater distance.
-		const vFov = (this.camera.fov * Math.PI) / 180
-		const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.camera.aspect)
-		const distance = Math.max(maxDim / (2 * Math.tan(vFov / 2)), maxDim / (2 * Math.tan(hFov / 2))) * 1.5
-
-		const direction = this.camera.position.clone().sub(center)
-		if (direction.length() < 0.01) direction.set(1, 1, 1)
-
+		const half = new THREE.Vector3().subVectors(resolved.max, center)
+		const inverse = this.camera.quaternion.clone().invert()
+		const corner = new THREE.Vector3()
+		const height = this.halfHeightRatio
+		const width = height * this.camera.aspect
+		let distance = this.minDistance
+		// Fit each corner in camera space with a 10% margin. Positive z is
+		// nearer to the eye, so it needs additional perspective clearance.
+		for (let i = 0; i < 8; i++) {
+			corner.set(i & 1 ? half.x : -half.x, i & 2 ? half.y : -half.y, i & 4 ? half.z : -half.z).applyQuaternion(inverse)
+			const span = Math.max(Math.abs(corner.x) / width, Math.abs(corner.y) / height)
+			distance = Math.max(distance, corner.z + Math.max(this.camera.near * 2, span * 1.1))
+		}
+		if (!Number.isFinite(distance)) return
+		this.notifyUserMove()
+		this.ensureZoomRange(distance)
 		this.target.copy(center)
-		this.camera.position.copy(center).addScaledVector(direction.normalize(), distance)
-		this.camera.up.set(0, 1, 0)
-		this.camera.lookAt(center)
+		this.camera.position.set(0, 0, distance).applyQuaternion(this.camera.quaternion).add(center)
+	}
+
+	/** Leave room to zoom out after fitting or restoring a large model. */
+	private ensureZoomRange(distance: number): void {
+		this.maxDistance = Math.max(this.maxDistance, 2 * distance)
+		if (this.camera.far >= 2 * this.maxDistance) return
+		this.camera.far = 2 * this.maxDistance
 		this.camera.updateProjectionMatrix()
 	}
 
@@ -358,13 +349,27 @@ export class CameraController {
 		up: [number, number, number],
 		duration = 800,
 	): void {
-		this._tweenFromPos.copy(this.camera.position)
+		if (![...position, ...target, ...up, duration].every(Number.isFinite)) return
+		const destination = new THREE.Vector3(...position)
+		const center = new THREE.Vector3(...target)
+		const distance = destination.distanceTo(center)
+		if (!(distance > 0) || !Number.isFinite(distance)) return
+		this.ensureZoomRange(distance)
+		this._tweenFromDistance = this.camera.position.distanceTo(this.target)
+		this._tweenToDistance = distance
+		this._tweenFromRotation.copy(this.camera.quaternion)
 		this._tweenFromTarget.copy(this.target)
-		this._tweenFromUp.copy(this.camera.up)
-		this._tweenToPos.set(position[0], position[1], position[2])
-		this._tweenToTarget.set(target[0], target[1], target[2])
-		this._tweenToUp.set(up[0], up[1], up[2]).normalize()
-		if (this._tweenToUp.lengthSq() < 1e-8) this._tweenToUp.set(0, 1, 0)
+		this._tweenToPos.copy(destination)
+		this._tweenToTarget.copy(center)
+		this._tweenToUp.set(...up).normalize()
+		// Older saved top/bottom scenes used a world-Y up vector even at
+		// the poles. Resolve that ambiguity just as setView does.
+		const axis = new THREE.Vector3().subVectors(destination, center).normalize()
+		if (!this._tweenToUp.lengthSq() || Math.abs(axis.dot(this._tweenToUp)) > 1 - 1e-12) {
+			if (Math.abs(axis.y) > 1 - 1e-12) this._tweenToUp.set(0, 0, -Math.sign(axis.y))
+			else this._tweenToUp.set(0, 1, 0)
+		}
+		this._tweenToRotation.setFromRotationMatrix(new THREE.Matrix4().lookAt(destination, center, this._tweenToUp))
 		this._tweenStart = performance.now()
 		this._tweenDuration = Math.max(1, duration)
 		this._tweenActive = true
@@ -431,10 +436,13 @@ export class CameraController {
 		this.beginGuard()
 		const t = Math.min(1, (performance.now() - this._tweenStart) / this._tweenDuration)
 		const e = t * t * (3 - 2 * t) // smoothstep ease in-out
-		this.camera.position.lerpVectors(this._tweenFromPos, this._tweenToPos, e)
+		// Interpolate direction and distance separately so opposite views
+		// sweep around the target without passing through it mid-flight.
+		const distance = THREE.MathUtils.lerp(this._tweenFromDistance, this._tweenToDistance, e)
 		this.target.lerpVectors(this._tweenFromTarget, this._tweenToTarget, e)
-		this.camera.up.lerpVectors(this._tweenFromUp, this._tweenToUp, e).normalize()
-		this.camera.lookAt(this.target)
+		this.camera.quaternion.slerpQuaternions(this._tweenFromRotation, this._tweenToRotation, e)
+		this.camera.position.set(0, 0, distance).applyQuaternion(this.camera.quaternion).add(this.target)
+		this.camera.up.set(0, 1, 0).applyQuaternion(this.camera.quaternion)
 		if (!this.endGuard('tween')) {
 			// A non-finite tween endpoint can never recover — abort the tween.
 			this._tweenActive = false
@@ -445,7 +453,6 @@ export class CameraController {
 			this.camera.position.copy(this._tweenToPos)
 			this.target.copy(this._tweenToTarget)
 			this.camera.up.copy(this._tweenToUp)
-			this.camera.lookAt(this.target)
 		}
 	}
 
