@@ -136,12 +136,16 @@ function instanceToCsgGeometry(
 	instance: ComponentInstance,
 	{ origin, scale }: CsgFrame,
 	materials: ReadonlyMap<string | null, number>,
+	carryUVs: boolean,
 ): THREE.BufferGeometry | null {
 	const matrix = new THREE.Matrix4().fromArray(instance.transform)
 	const reflected = matrix.determinant() < 0
 	const v = new THREE.Vector3()
 	const coords: number[] = []
 	const paint: number[] | null = materials.size > 1 ? [] : null
+	// The third component distinguishes an explicit (0, 0) from a surface
+	// that should still receive the editor's projected texture coordinates.
+	const mapped: number[] | null = carryUVs ? [] : null
 	for (const face of Object.values(def.geometry.faces)) {
 		// Never silently drop a source face when preparing a solid.
 		let positions: Vec3[]
@@ -160,6 +164,11 @@ function instanceToCsgGeometry(
 			v.set(...positions[idx]).applyMatrix4(matrix).sub(origin).divideScalar(scale)
 			coords.push(v.x, v.y, v.z)
 			paint?.push(material)
+			if (mapped) {
+				if (face.uvs?.length === 6 && positions.length === 3) {
+					mapped.push(face.uvs[idx * 2], face.uvs[idx * 2 + 1], 1)
+				} else mapped.push(0, 0, 0)
+			}
 		}
 	}
 	// The output weld cannot recover an input edge whose ends already
@@ -176,6 +185,7 @@ function instanceToCsgGeometry(
 	const geometry = new THREE.BufferGeometry()
 	geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
 	if (paint) geometry.setAttribute('paint', new THREE.BufferAttribute(new Float32Array(paint), 1))
+	if (mapped) geometry.setAttribute('sourceUV', new THREE.BufferAttribute(new Float32Array(mapped), 3))
 	return geometry
 }
 
@@ -199,6 +209,7 @@ function csgGeometryToDefinitionGeometry(
 	if (!pos || pos.count < 3) return null
 	const index = geometry.index
 	const paint = geometry.getAttribute('paint')
+	const mapped = geometry.getAttribute('sourceUV')
 
 	// Work with short local indices while welding and repairing topology.
 	// Only a successful result needs permanent document ids.
@@ -252,6 +263,13 @@ function csgGeometryToDefinitionGeometry(
 			hidden: false,
 			reversed: false,
 		}
+		if (mapped && mapped.getZ(i0) > 0.5) {
+			faces[id].uvs = [
+				mapped.getX(i0), mapped.getY(i0),
+				mapped.getX(i1), mapped.getY(i1),
+				mapped.getX(i2), mapped.getY(i2),
+			]
+		}
 	}
 	if (!faceCount) return null
 
@@ -261,7 +279,7 @@ function csgGeometryToDefinitionGeometry(
 	// Insert such vertices into the face loops (splitEdgeAtVertex pattern) so
 	// boundary pairs match up again — then the result passes the same solid
 	// check the inputs must pass and can feed a follow-up solid operation.
-	const edgeFaces = healTJunctions(vertices, faces)
+	const edgeFaces = healTJunctions(vertices, faces, faceCount)
 	for (const ids of edgeFaces.values()) {
 		if (ids.length !== 2 || ids[0] === ids[1]) return 'non-manifold'
 	}
@@ -299,6 +317,45 @@ function csgGeometryToDefinitionGeometry(
 }
 
 /**
+ * Explicit UVs belong to triangle corners. Split a mapped triangle into a
+ * fan from the opposite corner, interpolating along its original edge.
+ * Keep the winding even when the edge key is reversed. Other affected
+ * edges on the same triangle are picked up by the next adjacency pass.
+ */
+function splitMappedTriangle(
+	faces: Record<string, Face>, face: Face, a: string, b: string,
+	points: { id: string; t: number }[], nextId: number,
+): number {
+	const uv = face.uvs!
+	const ia = face.vertices.indexOf(a), ib = face.vertices.indexOf(b)
+	if (ia < 0 || ib < 0) return nextId
+	const forward = (ia + 1) % 3 === ib
+	const start = forward ? ia : ib, end = forward ? ib : ia
+	const pivot = (end + 1) % 3
+	const opposite = face.vertices[pivot]
+	if (points.some(p => p.id === opposite)) return nextId
+	let left = face.vertices[start]
+	const u0 = uv[start * 2], v0 = uv[start * 2 + 1]
+	const u1 = uv[end * 2], v1 = uv[end * 2 + 1]
+	let u = u0, v = v0
+	for (let i = 0; i <= points.length; i++) {
+		const point = i === points.length ? null : points[forward ? i : points.length - 1 - i]
+		const t = !point ? 1 : forward ? point.t : 1 - point.t
+		const right = point?.id ?? face.vertices[end]
+		const nextU = u0 * (1 - t) + u1 * t, nextV = v0 * (1 - t) + v1 * t
+		const id = i === 0 ? face.id : String(nextId++)
+		faces[id] = {
+			...face, id, vertices: [left, right, opposite],
+			uvs: [u, v, nextU, nextV, uv[pivot * 2], uv[pivot * 2 + 1]],
+		}
+		left = right
+		u = nextU
+		v = nextV
+	}
+	return nextId
+}
+
+/**
  * Fix T-junctions in a welded triangle soup, in place: for every boundary
  * vertex pair NOT shared by exactly two faces, find welded vertices lying
  * strictly between its endpoints and insert them (ordered along the segment)
@@ -306,7 +363,7 @@ function csgGeometryToDefinitionGeometry(
  * stable (an inserted vertex can expose another mismatched pair). Only the
  * face loops change, so the same vertex index serves every pass.
  */
-function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, Face>): Map<string, string[]> {
+function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, Face>, nextId: number): Map<string, string[]> {
 	const EPS = WELD_TOLERANCE
 	const tree = new BoundsTree(Object.values(vertices), v => [[v.x, v.y, v.z]])
 	const box = new THREE.Box3()
@@ -343,6 +400,12 @@ function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, 
 			onSeg.sort((p, q) => p.t - q.t)
 			for (const fid of faceIds) {
 				const f = faces[fid]
+				if (f.uvs) {
+					const next = splitMappedTriangle(faces, f, va, vb, onSeg, nextId)
+					if (next !== nextId) changed = true
+					nextId = next
+					continue
+				}
 				const loop = f.vertices
 				const newLoop: string[] = []
 				let inserted = false
@@ -395,6 +458,7 @@ export async function performSolidOperation(
 	if (!defA || !defB) return 'Select exactly two solid groups/components.'
 
 	const materials = new Map<string | null, number>()
+	let carryUVs = false
 	const bounds = new THREE.Box3()
 	const point = new THREE.Vector3()
 	for (const [inst, def] of [
@@ -410,6 +474,7 @@ export async function performSolidOperation(
 		}
 		for (const face of Object.values(def.geometry.faces)) {
 			if (!materials.has(face.materialId)) materials.set(face.materialId, materials.size)
+			if (face.uvs) carryUVs = true
 		}
 	}
 
@@ -423,8 +488,8 @@ export async function performSolidOperation(
 	const scale = 2 ** Math.floor(Math.log2(Math.max(size.x, size.y, size.z)))
 	if (!Number.isFinite(scale) || scale <= 0) return 'The solids have invalid bounds.'
 	const frame = { origin: bounds.getCenter(new THREE.Vector3()), scale }
-	const geomA = instanceToCsgGeometry(defA, instA, frame, materials)
-	const geomB = instanceToCsgGeometry(defB, instB, frame, materials)
+	const geomA = instanceToCsgGeometry(defA, instA, frame, materials, carryUVs)
+	const geomB = instanceToCsgGeometry(defB, instB, frame, materials, carryUVs)
 	if (!geomA || !geomB) {
 		geomA?.dispose()
 		geomB?.dispose()
@@ -438,6 +503,7 @@ export async function performSolidOperation(
 
 		const evaluator = new Evaluator()
 		evaluator.attributes = materials.size > 1 ? ['position', 'paint'] : ['position']
+		if (carryUVs) evaluator.attributes.push('sourceUV')
 		evaluator.useGroups = false
 
 		// Subtract and Trim compute B − A. Paint follows the original

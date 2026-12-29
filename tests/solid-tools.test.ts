@@ -1,8 +1,9 @@
-import { Matrix4, Vector3 } from 'three'
+import { BoxGeometry, Matrix4, Mesh, MeshStandardMaterial, Texture, Vector3 } from 'three'
 import { expect, test } from 'vitest'
 import { commitLoop } from '@/core/CommitGeometry'
 import { deserializeModel, serializeModel } from '@/core/fileFormat'
 import { createEmptyModel } from '@/core/GeometryModel'
+import { importMeshSync, packMesh } from '@/core/meshImport'
 import { pushPullFace } from '@/core/Operations'
 import { checkSolidDefinition, performSolidOperation, type SolidOp } from '@/core/SolidTools'
 import { FULL_SCAN_LIMIT, isSpatialIndexingEnabled, setSpatialIndexingEnabled } from '@/core/SpatialIndex'
@@ -97,6 +98,85 @@ test('a union touching only along an edge preserves both original solids', async
   const before = structuredClone(model)
   expect(await performSolidOperation(model, 'a', 'b', 'union')).toMatch(/closed solid/)
   expect(model).toEqual(before)
+})
+
+// A distinct affine mapping per side. The seams give different UVs to the
+// same welded corner, so looking up UVs by vertex id alone would fail.
+function uvAt({ x, y, z }: Vector3, axis: number) {
+  return [axis + x / 10 + z / 25, y / 10 + z / 10 - x / 15] as const
+}
+
+function mapBox(model: SceneModel, id: string) {
+  const geometry = new BoxGeometry(10, 10, 10).translate(5, 5, 5)
+  const texture = new Texture()
+  const material = new MeshStandardMaterial({ map: texture })
+  try {
+    const uv = geometry.getAttribute('uv')
+    for (let i = 0; i < uv.count; i++) {
+      const position = new Vector3().fromBufferAttribute(geometry.getAttribute('position'), i)
+      const normal = new Vector3().fromBufferAttribute(geometry.getAttribute('normal'), i)
+      const axis = normal.toArray().findIndex(n => Math.abs(n) > 0.99)
+      uv.setXY(i, ...uvAt(position, axis))
+    }
+    const packed = packMesh(new Mesh(geometry, material), true, new Map([[texture.source, 'data:image/png;base64,AA==']]))
+    const imported = importMeshSync(packed, model.activeLayerId)
+    model.componentDefinitions[id].geometry = imported.geometry
+    const paint = imported.materials[0]
+    model.materials[paint.id] = paint
+    return paint.id
+  } finally {
+    geometry.dispose()
+    texture.dispose()
+    material.dispose()
+  }
+}
+
+test.each(['union', 'subtract', 'trim', 'intersect'] as const)(
+  '%s interpolates mapped corners and retains outward winding on mirrored and cut walls',
+  async operation => {
+    const offset: Vec3 = [4, 3, 2]
+    const model = operands(offset, true)
+    const paintA = mapBox(model, 'a')
+    const paintB = mapBox(model, 'b')
+    const before = structuredClone(model)
+    const result = await operate(model, operation)
+    const cutter = operation === 'subtract' || operation === 'trim'
+    for (const face of Object.values(result.faces)) {
+      expect(face.vertices).toHaveLength(3)
+      expect(face.uvs).toHaveLength(6)
+      const points = face.vertices.map(id => new Vector3().copy(result.vertices[id]))
+      const axis = face.normal.findIndex(n => Math.abs(n) > 0.99)
+      const coordinate = points[0].getComponent(axis)
+      const fromA = coordinate === 0 || coordinate === 10
+      expect(face.materialId).toBe(fromA ? paintA : paintB)
+      const lowSide = coordinate === (fromA ? 0 : offset[axis])
+      const expected = (lowSide ? -1 : 1) * (fromA && cutter ? -1 : 1)
+      expect(face.normal[axis]).toBeCloseTo(expected, 5)
+      const [a, b, c] = points
+      const winding = b.clone().sub(a).cross(c.clone().sub(a)).normalize()
+      expect(winding.getComponent(axis)).toBeCloseTo(expected, 5)
+      points.forEach((p, i) => {
+        if (!fromA) {
+          p.sub(new Vector3(...offset))
+          p.x = 10 - p.x
+        }
+        const [u, v] = uvAt(p, axis)
+        expect(face.uvs![i * 2]).toBeCloseTo(u, 5)
+        expect(face.uvs![i * 2 + 1]).toBeCloseTo(v, 5)
+      })
+    }
+    expect(model).toEqual(before)
+  },
+)
+
+test('a mapped cutter leaves the other operand’s projected paint intact', async () => {
+  const model = operands([4, 3, 2])
+  const cutter = mapBox(model, 'a')
+  const result = await operate(model, 'subtract')
+  const faces = Object.values(result.faces)
+  expect(faces.some(f => f.materialId === cutter)).toBe(true)
+  expect(faces.some(f => f.materialId !== cutter)).toBe(true)
+  for (const face of faces) expect(!!face.uvs).toBe(face.materialId === cutter)
 })
 
 test('welded faces and edges round-trip with permanent ids and face materials', async () => {
