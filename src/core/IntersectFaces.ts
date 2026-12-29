@@ -1,5 +1,5 @@
 /**
- * IntersectFaces — minimal SketchUp "Intersect Faces > With Model" (P3.2).
+ * IntersectFaces — Intersect Faces With Model.
  *
  * For every selected face F and every OTHER face G in the same context whose
  * plane crosses F, compute the plane∩plane line, clip it to BOTH polygons
@@ -13,8 +13,7 @@
  */
 
 import type { SceneModel, Face, Vec3 } from '@/types'
-import { getFaceVertexPositions } from './GeometryModel'
-import { attachIslandFace } from './FaceGeometry'
+import { attachIslandFace, getFaceHoleLoops, overlappingFaces, resolveLoopPositions } from './FaceGeometry'
 import { commitChain } from './CommitGeometry'
 import {
   vec3Add,
@@ -23,11 +22,10 @@ import {
   vec3Length,
   vec3Scale,
   vec3Sub,
-  buildPlaneAxes,
 } from '@/utils/math3d'
 
 const EPS = 1e-6
-const MIN_SEGMENT = 1e-3
+const MIN_SEGMENT = 1e-4 // vertex welding tolerance
 
 interface Segment {
   a: Vec3
@@ -37,104 +35,86 @@ interface Segment {
 type Interval = [number, number]
 
 /**
- * Inside-intervals of the line L(t) = p0 + t·dir within a polygon that lies
- * in the same plane as the line. Crossing parity: intersect the line with
- * every polygon edge (in the polygon plane's 2D basis), sort the t values,
- * and pair them up.
+ * In the face plane, measure signed distance across the cut and position
+ * along it. All loops participate in one crossing parity, independent of
+ * hole winding. A half-open sign test counts a through-vertex once and a
+ * tangency zero or twice. Collinear boundary spans can imprint another face.
  */
-function lineIntervalsInPolygon(points: Vec3[], normal: Vec3, p0: Vec3, dir: Vec3): Interval[] {
-  const { xAxis, yAxis } = buildPlaneAxes(normal)
-  const origin = points[0]
-  const to2D = (p: Vec3): [number, number] => {
-    const d = vec3Sub(p, origin)
-    return [vec3Dot(d, xAxis), vec3Dot(d, yAxis)]
+function lineIntervalsInFace(
+  model: SceneModel, face: Face, outer: Vec3[], origin: Vec3, direction: Vec3,
+): Interval[] {
+  const side = vec3Cross(face.normal, direction)
+  const crossings: number[] = []
+  const spans: Interval[] = []
+  const distance = (p: Vec3) => {
+    const d = vec3Dot(p, side)
+    return Math.abs(d) < EPS ? 0 : d
   }
-
-  const P = to2D(p0)
-  const D: [number, number] = [vec3Dot(dir, xAxis), vec3Dot(dir, yAxis)]
-  const dLen = Math.hypot(D[0], D[1])
-  if (dLen < EPS) return []
-
-  const ts: number[] = []
-  for (let i = 0; i < points.length; i++) {
-    const A = to2D(points[i])
-    const B = to2D(points[(i + 1) % points.length])
-    const E: [number, number] = [B[0] - A[0], B[1] - A[1]]
-    // Solve P + t·D = A + s·E (Cramer on [D, -E][t,s]ᵀ = A - P)
-    const denom = D[0] * E[1] - D[1] * E[0]
-    if (Math.abs(denom) < EPS * Math.max(1, dLen)) continue
-    const dx = A[0] - P[0]
-    const dy = A[1] - P[1]
-    const t = (dx * E[1] - dy * E[0]) / denom
-    const s = (D[0] * dy - D[1] * dx) / -denom
-    if (s >= -1e-9 && s <= 1 + 1e-9) ts.push(t)
-  }
-  ts.sort((a, b) => a - b)
-
-  // Dedupe near-equal crossings (line through a polygon vertex hits both
-  // adjacent edges). Collapsing them keeps the parity pairing sane for the
-  // common cases; exotic tangencies may drop a sliver — acceptable here.
-  const dedup: number[] = []
-  for (const t of ts) {
-    if (dedup.length === 0 || Math.abs(t - dedup[dedup.length - 1]) > 1e-7) dedup.push(t)
-  }
-  if (dedup.length < 2) return []
-
-  const intervals: Interval[] = []
-  for (let i = 0; i + 1 < dedup.length; i += 2) {
-    intervals.push([dedup[i], dedup[i + 1]])
-  }
-  return intervals
-}
-
-/** Overlap of two sorted interval lists. */
-function intersectIntervals(a: Interval[], b: Interval[]): Interval[] {
-  const out: Interval[] = []
-  for (const [a0, a1] of a) {
-    for (const [b0, b1] of b) {
-      const lo = Math.max(a0, b0)
-      const hi = Math.min(a1, b1)
-      if (hi > lo) out.push([lo, hi])
+  const holes = getFaceHoleLoops(model, face).points
+  for (const loop of [outer, ...holes]) {
+    let prev = vec3Sub(loop[loop.length - 1], origin)
+    let before = distance(prev)
+    for (const point of loop) {
+      const next = vec3Sub(point, origin)
+      const after = distance(next)
+      if ((before > 0) !== (after > 0)) {
+        const along = vec3Dot(prev, direction)
+        crossings.push(along + (vec3Dot(next, direction) - along) * (before / (before - after)))
+      } else if (before === 0 && after === 0) {
+        const a = vec3Dot(prev, direction), b = vec3Dot(next, direction)
+        spans.push([Math.min(a, b), Math.max(a, b)])
+      }
+      prev = next
+      before = after
     }
   }
-  return out
+  const collinear = spans.length > 0
+  crossings.sort((a, b) => a - b)
+  for (let i = 1; i < crossings.length; i += 2) {
+    if (crossings[i] > crossings[i - 1]) spans.push([crossings[i - 1], crossings[i]])
+  }
+  if (!collinear) return spans
+
+  const merged: Interval[] = []
+  for (const span of spans.sort((a, b) => a[0] - b[0])) {
+    const last = merged[merged.length - 1]
+    if (last && last[1] > span[0]) last[1] = Math.max(last[1], span[1])
+    else merged.push(span)
+  }
+  return merged
 }
 
-/** Intersection segments between two faces (empty when parallel/disjoint). */
-function faceFaceSegments(model: SceneModel, f: Face, g: Face): Segment[] {
-  let fPts: Vec3[], gPts: Vec3[]
-  try {
-    fPts = getFaceVertexPositions(model, f)
-    gPts = getFaceVertexPositions(model, g)
-  } catch {
-    return []
+/** Intersect sorted spans with a linear merge. */
+function faceFaceSegments(model: SceneModel, f: Face, fPts: Vec3[], g: Face): Segment[] {
+  const cross = vec3Cross(f.normal, g.normal)
+  const length = vec3Length(cross)
+  if (length < 1e-10) return []
+  const gPts = resolveLoopPositions(model, g.vertices)
+  if (!gPts || gPts.length < 3) return []
+  const direction = vec3Scale(cross, 1 / length)
+
+  // Start at a nearby vertex on f, and travel across f to g. This avoids
+  // intersecting planes relative to a potentially remote world origin.
+  const step = vec3Cross(direction, f.normal)
+  const offset = vec3Dot(g.normal, vec3Sub(gPts[0], fPts[0])) / length
+  const origin = vec3Add(fPts[0], vec3Scale(step, offset))
+  const a = lineIntervalsInFace(model, f, fPts, origin, direction)
+  if (!a.length) return []
+  const b = lineIntervalsInFace(model, g, gPts, origin, direction)
+  const segments: Segment[] = []
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    const start = Math.max(a[i][0], b[j][0])
+    const end = Math.min(a[i][1], b[j][1])
+    if (end - start >= MIN_SEGMENT) {
+      segments.push({
+        a: vec3Add(origin, vec3Scale(direction, start)),
+        b: vec3Add(origin, vec3Scale(direction, end)),
+      })
+    }
+    if (a[i][1] < b[j][1]) i++
+    else j++
   }
-  if (fPts.length < 3 || gPts.length < 3) return []
-
-  const nF = f.normal as Vec3
-  const nG = g.normal as Vec3
-  const dir = vec3Cross(nF, nG)
-  const dirLen = vec3Length(dir)
-  if (dirLen < 1e-4) return [] // parallel or coplanar — nothing to cut
-
-  // Point on both planes: p0 = (dF·(nG×u) + dG·(u×nF)) / |u|²
-  const dF = vec3Dot(nF, fPts[0])
-  const dG = vec3Dot(nG, gPts[0])
-  const u = dir
-  const uu = vec3Dot(u, u)
-  const p0 = vec3Scale(vec3Add(vec3Scale(vec3Cross(nG, u), dF), vec3Scale(vec3Cross(u, nF), dG)), 1 / uu)
-
-  const inF = lineIntervalsInPolygon(fPts, nF, p0, dir)
-  if (inF.length === 0) return []
-  const inG = lineIntervalsInPolygon(gPts, nG, p0, dir)
-  if (inG.length === 0) return []
-
-  const segs: Segment[] = []
-  for (const [t0, t1] of intersectIntervals(inF, inG)) {
-    if ((t1 - t0) * dirLen < MIN_SEGMENT) continue
-    segs.push({ a: vec3Add(p0, vec3Scale(dir, t0)), b: vec3Add(p0, vec3Scale(dir, t1)) })
-  }
-  return segs
+  return segments
 }
 
 export interface IntersectFacesResult {
@@ -149,18 +129,20 @@ export interface IntersectFacesResult {
  * edges that split the crossed faces.
  */
 export function intersectFacesWithModel(model: SceneModel, faceIds: string[]): IntersectFacesResult {
-  const selected = faceIds.map(id => model.faces[id]).filter((f): f is Face => !!f)
-  if (selected.length === 0) return { model, segmentCount: 0 }
   const selectedSet = new Set(faceIds)
+  const selected = [...selectedSet].map(id => model.faces[id]).filter((f): f is Face => !!f)
+  if (selected.length === 0) return { model, segmentCount: 0 }
 
   // Scan phase (against the unmodified model).
   const segments: Segment[] = []
   for (const f of selected) {
-    for (const g of Object.values(model.faces)) {
+    const points = resolveLoopPositions(model, f.vertices)
+    if (!points || points.length < 3) continue
+    for (const g of overlappingFaces(model, points)) {
       if (g.id === f.id) continue
       // Avoid double-processing selected↔selected pairs.
       if (selectedSet.has(g.id) && g.id < f.id) continue
-      segments.push(...faceFaceSegments(model, f, g))
+      for (const segment of faceFaceSegments(model, f, points, g)) segments.push(segment)
     }
   }
 
