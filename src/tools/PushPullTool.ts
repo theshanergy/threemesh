@@ -3,6 +3,7 @@ import { SnapshotBasedTool } from './SnapshotBasedTool'
 import { useToolStore } from '@/store/toolStore'
 import { formatLength, vec3Dot, vec3Sub, vec3Scale, vec3Add, vec3Centroid } from '@/utils/math3d'
 import { getFaceVertexPositions } from '@/core/GeometryModel'
+import { getFocusModel } from '@/core/EditContext'
 import { pushPullFace } from '@/core/Operations'
 import { raycastModel, computeConstrainedSnap } from '@/core/InferenceEngine'
 import type { ParsedMeasurement } from '@/utils/measurement'
@@ -70,28 +71,33 @@ export class PushPullTool extends SnapshotBasedTool {
     const pos = this.getCanvasPos(e)
 
     if (this.state.isActive && this.state.activeFaceId) {
+      const snapshot = this.modelSnapshot
+      if (!snapshot) {
+        this.resetState()
+        return
+      }
       const { width, height } = this.ctx.getCanvasSize()
       const ray = this.getRay(pos.x, pos.y, width, height)
       let distance = this.projectOntoNormalAxis(ray) - this.state.startAxisDistance
 
-      // Check for constrained snaps (screen proximity + distance) against snapshot geometry
-      const snap = this.modelSnapshot
-        ? computeConstrainedSnap({
-            startPoint: this.state.faceOrigin!,
-            axis: this.state.faceNormal!,
-            currentDistance: distance,
-            model: this.modelSnapshot,
-            excludeFaceId: this.state.activeFaceId!,
-            excludeVertexIds: this.state.activeFaceVertexIds,
-            camera: this.ctx.camera,
-            canvasWidth: width,
-            canvasHeight: height,
-            mouseX: pos.x,
-            mouseY: pos.y,
-            screenSnapRadius: 20,
-            worldSnapThreshold: 0.25,
-          })
-        : null
+      // Pick, snap and highlight in the same open context, using its world
+      // coordinates from before the preview displaced any geometry.
+      const focus = getFocusModel(snapshot, this.scene.editingPath)
+      const snap = computeConstrainedSnap({
+        startPoint: this.state.faceOrigin!,
+        axis: this.state.faceNormal!,
+        currentDistance: distance,
+        model: focus,
+        excludeFaceId: this.state.activeFaceId,
+        excludeVertexIds: this.state.activeFaceVertexIds,
+        camera: this.ctx.camera,
+        canvasWidth: width,
+        canvasHeight: height,
+        mouseX: pos.x,
+        mouseY: pos.y,
+        screenSnapRadius: 20,
+        worldSnapThreshold: 0.25,
+      })
 
       if (snap) distance = snap.distance
 
@@ -117,10 +123,10 @@ export class PushPullTool extends SnapshotBasedTool {
           // Highlight the reference face (from snapshot) in magenta
           if (snap.guideEntityType === 'face' && snap.guideFacePoints) {
             this.ctx.sceneSync.addTempPolygon(snap.guideFacePoints, 0xcc00cc, 0.25)
-          } else if (snap.guideEntityType === 'face' && snap.guideEntityId && this.modelSnapshot) {
-            const refFace = this.modelSnapshot.faces[snap.guideEntityId]
+          } else if (snap.guideEntityType === 'face' && snap.guideEntityId) {
+            const refFace = focus.faces[snap.guideEntityId]
             if (refFace) {
-              const pts = getFaceVertexPositions(this.modelSnapshot, refFace)
+              const pts = getFaceVertexPositions(focus, refFace)
               this.ctx.sceneSync.addTempPolygon(pts as Vec3[], 0xcc00cc, 0.25)
             }
           }
@@ -248,7 +254,7 @@ export class PushPullTool extends SnapshotBasedTool {
 
   private commitOperation(): void {
     // Only record history if the face was actually pushed/pulled
-    if (Math.abs(this.lastDistance) > 1e-6) {
+    if (this.modelSnapshot && Math.abs(this.lastDistance) > 1e-6) {
       this.scene.pushToHistory('Push/Pull')
       // Retain params so a typed distance can re-apply this commit. The
       // pre-op model (history[index-1]) still contains the original face id.
