@@ -42,6 +42,8 @@ export interface Face {
 	 * normalize on use. Optional: absent/empty = solid face.
 	 */
 	holes?: string[][]
+	/** Interleaved UV pairs for an imported triangle. Clear when remeshing. */
+	uvs?: number[]
 }
 
 // ─── Groups & Components ────────────────────────────────────────────────────
@@ -93,6 +95,10 @@ export interface Material {
 	textureUrl?: string
 	textureScaleU?: number
 	textureScaleV?: number
+	/** Imported surface properties. Omitted on ordinary editor paint. */
+	doubleSided?: boolean
+	alphaCutoff?: number
+	blendTexture?: boolean
 }
 
 // ─── Layer / Tag ─────────────────────────────────────────────────────────────

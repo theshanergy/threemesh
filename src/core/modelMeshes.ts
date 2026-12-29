@@ -69,7 +69,8 @@ function buildMeshes(
 				material = new THREE.MeshStandardMaterial({
 					color: new THREE.Color(mat?.color ?? '#d4d4d4'),
 					opacity: mat?.opacity ?? 1,
-					transparent: (mat?.opacity ?? 1) < 1,
+					transparent: (mat?.opacity ?? 1) < 1 || !!mat?.blendTexture,
+					alphaTest: mat?.alphaCutoff ?? 0,
 					side: THREE.DoubleSide,
 				})
 				if (textureCtx && mat?.textureUrl) material.map = getExportTexture(textureCtx, mat.textureUrl)

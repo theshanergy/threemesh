@@ -20,6 +20,7 @@ import { genId } from '@/utils/id'
 import { formatLength } from '@/utils/math3d'
 import { startImport } from '@/store/importStore'
 import { importMesh, importMeshSync, packMesh, type MeshImport } from './meshImport'
+import { embeddedPaint } from './importTextures'
 import { readMesh } from './meshLoaders'
 import { buildExportGroup, type ExportTextureContext } from './modelMeshes'
 import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
@@ -543,7 +544,9 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 		}
 		ensureCurrent()
 		const baseName = file.name.replace(/\.[^.]+$/, '')
-		const packed = packMesh(parsed.object, true)
+		const images = /\.(?:glb|gltf)$/i.test(file.name) ? await embeddedPaint(parsed.object, job.signal) : undefined
+		ensureCurrent()
+		const packed = packMesh(parsed.object, true, images)
 		const mesh = await importMesh(packed, start.model.activeLayerId, fraction => {
 			ensureCurrent()
 			job.update(fraction)

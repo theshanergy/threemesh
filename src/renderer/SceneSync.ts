@@ -24,9 +24,7 @@ const EDIT_BOUNDARY_EDGES: ReadonlyArray<readonly [number, number]> = [
 /** Cache record for a model material's built THREE material. */
 interface CachedMaterial {
 	material: THREE.MeshLambertMaterial
-	color: string
-	opacity: number
-	textureUrl: string | undefined
+	source: Material
 }
 
 /** Cache record for a texture loaded from a data URL (shared across materials). */
@@ -151,7 +149,7 @@ export class SceneSync {
 	// back per color; pruned when no layer carries the color anymore.
 	private tagColorMaterials = new Map<string, { front: THREE.MeshLambertMaterial; back: THREE.MeshLambertMaterial }>()
 	// Keyed by material ID — one entry per model material. Each entry remembers
-	// the (color, opacity, textureUrl) it was built from; on mismatch the old
+	// the immutable material it was built from; on mismatch the old
 	// THREE material is disposed and rebuilt (no unbounded growth on edits).
 	// Texture scale is baked into face UVs, not the material, so scale changes
 	// don't require a material rebuild.
@@ -369,7 +367,7 @@ export class SceneSync {
 		this.faceGroup.matrixAutoUpdate = false
 		this.rootFaces = new RootFaces(this.faceGroup, (face, model, selected, dimmed) => {
 			if (dimmed && !selected) return [this.dimmedMaterial, this.dimmedBackMaterial]
-			return [this.getFaceMaterial(face, model, selected), this.getBackFaceMaterial(selected, model, face.layerId)]
+			return [this.getFaceMaterial(face, model, selected), this.getBackFaceMaterial(selected, model, face.layerId, face)]
 		})
 		this.edgeGroup = new THREE.Group()
 		this.edgeGroup.name = 'edges'
@@ -850,7 +848,7 @@ export class SceneSync {
 			mesh.receiveShadow = true
 			mesh.userData = { ...metadata, type: 'instance_face', face }
 			const backMesh = new THREE.Mesh(batch.geometry, this.defaultBackMaterial)
-			backMesh.userData = { ...metadata, type: 'instance_face_back' }
+			backMesh.userData = { ...metadata, type: 'instance_face_back', face }
 			// The instance group owns the transform. Initialize both world
 			// matrices even if bounds are queried before the first render.
 			mesh.matrixAutoUpdate = backMesh.matrixAutoUpdate = false
@@ -936,7 +934,7 @@ export class SceneSync {
 		// has already been applied when creating the batches.
 		const layer = front.userData.tagLayerId
 		const a = ghost ? this.dimmedMaterial : this.getFaceMaterial(batch.face, model, selected, layer)
-		const b = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, layer)
+		const b = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, layer, batch.face)
 		front.geometry = back.geometry = partial ? selection : batch.geometry
 		front.userData.sharedGeo = back.userData.sharedGeo = !partial
 		front.material = partial ? [a, this.highlightMaterial] : a
@@ -1014,7 +1012,7 @@ export class SceneSync {
 					const face = child.userData.face as Face | undefined
 					if (face) child.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected, tagLayerId)
 				} else if (child.userData.type === 'instance_face_back') {
-					child.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, tagLayerId)
+					child.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, tagLayerId, child.userData.face)
 				}
 			}
 		})
@@ -1067,7 +1065,7 @@ export class SceneSync {
 	 * Back material. `model`/`tagLayerId` feed the color-by-tag style; call
 	 * sites that can't resolve a layer fall back to the default back material.
 	 */
-	private getBackFaceMaterial(selected: boolean, model?: SceneModel, tagLayerId?: string): THREE.Material {
+	private getBackFaceMaterial(selected: boolean, model: SceneModel, tagLayerId: string | undefined, face?: Face): THREE.Material {
 		if (selected) return this.highlightBackMaterial
 
 		switch (this.currentRenderStyle) {
@@ -1082,8 +1080,11 @@ export class SceneSync {
 			case 'colorbytag':
 				if (model && tagLayerId) return this.getTagColorMaterials(model, tagLayerId).back
 				return this.defaultBackMaterial
-			default: // 'shaded'
-				return this.defaultBackMaterial
+			default: { // A solid back would fill masked foliage and windows.
+				const paint = face?.materialId ? model.materials[face.materialId] : undefined
+				return paint?.doubleSided || paint?.alphaCutoff || paint?.blendTexture
+					? this.invisibleMaterial : this.defaultBackMaterial
+			}
 		}
 	}
 
@@ -1102,7 +1103,7 @@ export class SceneSync {
 
 	private getOrCreateMaterial(mat: Material): THREE.MeshLambertMaterial {
 		const cached = this.materialCache.get(mat.id)
-		if (cached && cached.color === mat.color && cached.opacity === mat.opacity && cached.textureUrl === mat.textureUrl) {
+		if (cached?.source === mat) {
 			return cached.material
 		}
 
@@ -1119,14 +1120,18 @@ export class SceneSync {
 			color: new THREE.Color(mat.color),
 			opacity: mat.opacity,
 			transparent: mat.opacity < 1,
-			side: THREE.FrontSide,
+			// A coverage texture may span thousands of overlapping leaf
+			// cards. Hash per-pixel coverage for order-independent display.
+			alphaHash: !!mat.blendTexture && mat.opacity === 1,
+			alphaTest: mat.alphaCutoff ?? 0,
+			side: mat.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
 			polygonOffset: true,
 			polygonOffsetFactor: 1,
 			polygonOffsetUnits: 1,
 			clippingPlanes: this.activeClippingPlanes,
 		})
 		if (mat.textureUrl) this.attachTexture(threeMat, mat.textureUrl)
-		this.materialCache.set(mat.id, { material: threeMat, color: mat.color, opacity: mat.opacity, textureUrl: mat.textureUrl })
+		this.materialCache.set(mat.id, { material: threeMat, source: mat })
 		return threeMat
 	}
 
@@ -1172,10 +1177,10 @@ export class SceneSync {
 	private disposeCachedMaterial(id: string, cached: CachedMaterial): void {
 		cached.material.dispose()
 		this.materialCache.delete(id)
-		const url = cached.textureUrl
+		const url = cached.source.textureUrl
 		if (!url) return
 		for (const [otherId, other] of this.materialCache) {
-			if (otherId !== id && other.textureUrl === url) return // still shared
+			if (otherId !== id && other.source.textureUrl === url) return // still shared
 		}
 		const tex = this.textureCache.get(url)
 		if (tex) {

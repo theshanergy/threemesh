@@ -292,6 +292,7 @@ function faceRecord(
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
     reversed: opts.reversed ?? false,
+    ...(opts.uvs && vertexIds.length === 3 ? { uvs: [...opts.uvs] } : {}),
     // Hole loops (P0.4 island support) — copied defensively; empty = solid.
     ...(opts.holes && opts.holes.length > 0 ? { holes: opts.holes.map(l => [...l]) } : {}),
   }
@@ -357,6 +358,7 @@ export function reverseFaces(model: SceneModel, ids: string[]): SceneModel {
     faces[id] = {
       ...face,
       vertices: [...face.vertices].reverse(),
+      ...(face.uvs ? { uvs: [...face.uvs.slice(4), ...face.uvs.slice(2, 4), ...face.uvs.slice(0, 2)] } : {}),
       normal: [-nx, -ny, -nz],
       reversed: !face.reversed,
     }
@@ -766,6 +768,7 @@ export function splitEdgeAtVertex(
         ? {
             ...face,
             vertices: newVerts ?? face.vertices,
+            ...(newVerts && face.uvs ? { uvs: undefined } : {}),
             ...(newHoles ? { holes: newHoles } : {}),
           }
         : face

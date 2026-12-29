@@ -76,7 +76,7 @@ function isDict(v: unknown): v is Dict {
 	return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function isFinite3(v: unknown): boolean {
+function isFinite3(v: unknown): v is number {
 	return typeof v === 'number' && Number.isFinite(v)
 }
 
@@ -188,9 +188,13 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 				holes.push([...loop])
 			}
 		}
+		if (f.uvs !== undefined && (!Array.isArray(f.uvs) || f.uvs.length !== 6 || !f.uvs.every(isFinite3))) {
+			throw new Error(`Face "${id}" has invalid texture coordinates.`)
+		}
 		faces[id] = {
 			id,
 			vertices: loop,
+			...(Array.isArray(f.uvs) && loop.length === 3 ? { uvs: [...f.uvs] } : {}),
 			normal,
 			materialId: typeof f.materialId === 'string' ? f.materialId : null,
 			layerId: typeof f.layerId === 'string' ? f.layerId : '',
@@ -302,6 +306,9 @@ function validateSceneModel(raw: unknown): SceneModel {
 			name: typeof m.name === 'string' ? m.name : 'Material',
 			color: typeof m.color === 'string' ? m.color : '#d4d4d4',
 			opacity,
+			...(m.doubleSided === true ? { doubleSided: true } : {}),
+			...(m.blendTexture === true ? { blendTexture: true } : {}),
+			...(isFinite3(m.alphaCutoff) && m.alphaCutoff > 0 && m.alphaCutoff <= 1 ? { alphaCutoff: m.alphaCutoff } : {}),
 			...(typeof m.textureUrl === 'string' ? { textureUrl: m.textureUrl } : {}),
 			...(scaleValid(m.textureScaleU) ? { textureScaleU: m.textureScaleU } : {}),
 			...(scaleValid(m.textureScaleV) ? { textureScaleV: m.textureScaleV } : {}),

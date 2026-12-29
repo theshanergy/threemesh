@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import type { DefinitionGeometry, Edge, Face, Material, Vertex } from '@/types'
+import { baseColorMap } from './importTextures'
 import { genId } from '@/utils/id'
 
 // The old 50,000-triangle ceiling implicitly admitted 350,000 editable
@@ -13,6 +14,7 @@ export interface TriangleMesh {
   positions: Float64Array
   indices: Uint32Array
   paint?: Uint32Array
+  uvs?: Float32Array
   materials: Material[]
 }
 
@@ -31,11 +33,14 @@ export class MeshBudgetError extends Error {
 type Mesh = THREE.Mesh<THREE.BufferGeometry>
 
 /** Flatten static world coordinates once, preserving indexed sharing. */
-export function packMesh(object: THREE.Object3D, retainColors = false): TriangleMesh {
+export function packMesh(
+  object: THREE.Object3D, retainColors = false, images?: Map<THREE.Texture['source'], string>,
+): TriangleMesh {
   object.updateMatrixWorld(true)
   const meshes: Mesh[] = []
   let vertices = 0, corners = 0
   const materials: Material[] = []
+  const maps = new Map<number, THREE.Texture>()
   const paintIds = new Map<THREE.Material, number>()
   function paintId(source: THREE.Material | undefined): number {
     if (!retainColors || !source || !('color' in source) || !(source.color instanceof THREE.Color)) return 0
@@ -43,10 +48,20 @@ export function packMesh(object: THREE.Object3D, retainColors = false): Triangle
     if (cached !== undefined) return cached
     const color = '#' + source.color.getHexString()
     const opacity = source.transparent ? THREE.MathUtils.clamp(source.opacity, 0, 1) : 1
-    if (!source.name && color === '#ffffff' && opacity === 1) return 0
+    const map = baseColorMap(source)
+    const textureUrl = map && images?.get(map.source)
+    if (!textureUrl && !source.name && color === '#ffffff' && opacity === 1) return 0
     const index = materials.push({
       id: genId(), name: source.name || 'Imported ' + color, color, opacity,
+      ...(source.side === THREE.DoubleSide ? { doubleSided: true } : {}),
+      ...(textureUrl ? { textureUrl } : {}),
+      ...(textureUrl && source.alphaTest > 0 ? { alphaCutoff: source.alphaTest } : {}),
+      ...(textureUrl && source.transparent ? { blendTexture: true } : {}),
     })
+    if (textureUrl && map) {
+      if (map.matrixAutoUpdate) map.updateMatrix()
+      maps.set(index, map)
+    }
     paintIds.set(source, index)
     return index
   }
@@ -64,7 +79,7 @@ export function packMesh(object: THREE.Object3D, retainColors = false): Triangle
     if (!copies || !n) return
     vertices += pos.count * copies
     corners += n * copies
-    if (vertices * 24 + corners * (retainColors ? 6 : 4) > MESH_BUFFER_BYTES) {
+    if (vertices * 24 + corners * (images?.size ? 14 : retainColors ? 6 : 4) > MESH_BUFFER_BYTES) {
       throw new Error('Expanded mesh buffers exceed the 256 MiB conversion budget. Split the model into parts.')
     }
     meshes.push(child)
@@ -73,6 +88,8 @@ export function packMesh(object: THREE.Object3D, retainColors = false): Triangle
   const positions = new Float64Array(vertices * 3)
   const indices = new Uint32Array(corners)
   const paint = retainColors ? new Uint32Array(corners / 3) : undefined
+  const uvs = images?.size ? new Float32Array(corners * 2) : undefined
+  const uv = new THREE.Vector2()
   const transform = new THREE.Matrix4()
   const point = new THREE.Vector3()
   let vertex = 0, corner = 0
@@ -106,12 +123,24 @@ export function packMesh(object: THREE.Object3D, retainColors = false): Triangle
         if (!Number.isInteger(k) || k < 0 || k >= pos.count) throw new Error('Mesh contains an invalid triangle index.')
         const dest = mirrored && i % 3 ? i + (i % 3 === 1 ? 1 : -1) : i
         indices[corner + dest] = vertex + k
+        if (uvs && paint) {
+          const map = maps.get(paint[Math.floor((corner + dest) / 3)])
+          if (!map) continue
+          const attr = geom.getAttribute(map.channel ? 'uv' + map.channel : 'uv')
+          if (!attr || k >= attr.count) throw new Error('Missing texture coordinates for a mapped surface.')
+          uv.set(attr.getX(k), attr.getY(k)).applyMatrix3(map.matrix)
+          // The editor uses bottom-left texture coordinates. Bake the
+          // texture transform before flipping, without wrapping seam values.
+          if (!map.flipY) uv.y = 1 - uv.y
+          if (!Number.isFinite(uv.x + uv.y)) throw new Error('Invalid texture coordinates.')
+          uv.toArray(uvs, (corner + dest) * 2)
+        }
       }
       vertex += pos.count
       corner += count
     }
   }
-  return { positions, indices, paint, materials }
+  return { positions, indices, paint, uvs, materials }
 }
 
 /** A single random namespace keeps batch IDs unique across documents
@@ -199,9 +228,11 @@ export function* editableMesh(mesh: TriangleMesh, layerId: string): Generator<nu
     addEdge(c, a)
     if (++records > EDITABLE_RECORDS) throw new MeshBudgetError()
     const id = newId()
+    const mat = paint ? materials[paint[i / 3] - 1] : undefined
     faces[id] = {
       id, vertices: [va, vb, vc], normal: [normal.x, normal.y, normal.z],
-      materialId: paint ? materials[paint[i / 3] - 1]?.id ?? null : null,
+      materialId: mat?.id ?? null,
+      ...(mat?.textureUrl && mesh.uvs ? { uvs: Array.from(mesh.uvs.subarray(i * 2, i * 2 + 6)) } : {}),
       layerId, hidden: false, reversed: false,
     }
     triangles++

@@ -41,7 +41,8 @@ export function buildFaceBatch(
 		const tri = getFaceTriangulation(source, face)
 		ranges.push({ id: face.id, start: indices.length, count: tri.indices.length })
 		for (const index of tri.indices) indices.push(offset + index)
-		uvs.set(planarFaceUVs(tri.positions, face.normal, scaleU, scaleV), offset * 2)
+		const baked = tri.positions.length === 3 && face.uvs?.length === 6 ? face.uvs : null
+		uvs.set(baked ?? planarFaceUVs(tri.positions, face.normal, scaleU, scaleV), offset * 2)
 		for (let i = 0; i < tri.positions.length; i++) {
 			const point = tri.positions[i]
 			positions[offset * 3] = point[0]
