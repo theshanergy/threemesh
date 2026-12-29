@@ -37,6 +37,8 @@ interface ClipboardData {
   instances: ComponentInstance[]
   /** Every definition (deep) the instances reference, immutable at copy time. */
   definitions: Record<string, ComponentDefinition>
+  layers: SceneModel['layers']
+  materials: SceneModel['materials']
 }
 
 let clipboard: ClipboardData | null = null
@@ -98,6 +100,8 @@ export function copySelectionToClipboard(): boolean {
     })),
     instances,
     definitions,
+    layers: s.model.layers,
+    materials: s.model.materials,
   }
   return true
 }
@@ -135,6 +139,38 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
     }
   }
   if (defsChanged) m = { ...m, componentDefinitions }
+
+  // Cross-document paste (or restoring a deleted tag) must also restore
+  // referenced appearances. Retain live changes to existing IDs. Traverse
+  // only newly installed definitions, never unrelated geometry or textures.
+  if (clip.materials !== m.materials || clip.layers !== m.layers) {
+    let { materials, layers } = m
+    const bringTag = (item: Edge | Face | ComponentInstance) => {
+      const id = item.layerId
+      if (!layers[id] && clip.layers[id]) {
+        if (layers === m.layers) layers = { ...layers }
+        layers[id] = clip.layers[id]
+      }
+    }
+    const bringFace = (face: Face) => {
+      bringTag(face)
+      const id = face.materialId
+      if (id && !materials[id] && clip.materials[id]) {
+        if (materials === m.materials) materials = { ...materials }
+        materials[id] = clip.materials[id]
+      }
+    }
+    clip.edges.forEach(bringTag)
+    clip.faces.forEach(bringFace)
+    clip.instances.forEach(bringTag)
+    for (const [id, { geometry }] of Object.entries(clip.definitions)) {
+      if (model.componentDefinitions[id]) continue
+      Object.values(geometry.edges).forEach(bringTag)
+      Object.values(geometry.faces).forEach(bringFace)
+      Object.values(geometry.instances ?? {}).forEach(bringTag)
+    }
+    if (layers !== m.layers || materials !== m.materials) m = { ...m, materials, layers }
+  }
 
   // Paste selects the new faces, edges and isolated vertices.
   const referenced = new Set<string>()

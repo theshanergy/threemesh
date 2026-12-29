@@ -116,3 +116,24 @@ test('invalid dictionaries and incompatible bare models cannot replace local wor
   Object.assign(model.componentDefinitions.d0.geometry, { brep: {} })
   expect(() => validateStoredModel(model)).toThrow(/BRep/)
 })
+
+test('cross-document paste brings nested paint and tags without importing unused textures', () => {
+  const source = nested(2)
+  source.materials.used = { id: 'used', name: 'Oak', color: '#745739', opacity: 1 }
+  source.materials.unused = { id: 'unused', name: 'Other', color: '#ffffff', opacity: 1 }
+  source.layers.custom = { ...source.layers[source.activeLayerId], id: 'custom', name: 'Furniture' }
+  const leaf = source.componentDefinitions.d1.geometry
+  Object.assign(Object.values(leaf.faces)[0], { layerId: 'custom', materialId: 'used' })
+  scene().loadModel(source)
+  scene().setSelection(['root'])
+  copySelectionToClipboard()
+  scene().resetModel()
+  const blank = scene().model
+  expect(pasteClipboard({ inPlace: true })).toBe(true)
+  expect(scene().model.materials.used).toEqual(source.materials.used)
+  expect(scene().model.layers.custom).toEqual(source.layers.custom)
+  expect(scene().model.materials.unused).toBeUndefined()
+  scene().undo()
+  expect(scene().model).toBe(blank)
+  expect(blank.layers.custom).toBeUndefined()
+})
