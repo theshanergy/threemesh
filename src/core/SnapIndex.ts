@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { ComponentInstance, DefinitionGeometry, SceneModel, Vec3 } from '@/types'
 import type { Ray } from '@/utils/math3d'
-import { polygonNormal, vec3Dot, vec3Sub } from '@/utils/math3d'
+import { polygonNormal, triangulateWithHoles, vec3Dot, vec3Normalize, vec3Sub } from '@/utils/math3d'
 import { BoundsTree } from './BoundsTree'
 import { getActiveSectionPlane } from './SectionPlanes'
 
@@ -24,6 +24,19 @@ export interface SnapFace {
   holes: Vec3[][]
   normal: Vec3
   selectable: boolean
+  /** Only a warped face needs the renderer's local triangulation. */
+  triangles?: number[]
+  mirrored?: boolean
+}
+
+function warped(points: Vec3[], holes: Vec3[][], normal: Vec3): boolean {
+  const [x, y, z] = points[0]
+  const offPlane = (p: Vec3) => {
+    const dx = p[0] - x, dy = p[1] - y, dz = p[2] - z
+    return Math.abs(dx * normal[0] + dy * normal[1] + dz * normal[2]) >
+      1e-10 * (1 + Math.abs(dx) + Math.abs(dy) + Math.abs(dz))
+  }
+  return points.some(offPlane) || holes.some(loop => loop.some(offPlane))
 }
 
 export interface SnapGeometry {
@@ -81,23 +94,28 @@ function geometryFor(source: DefinitionGeometry, layers: SceneModel['layers'], h
     if (visible && a && b) segments.push({ id: edge.id, a, b, selectable })
   }
 
+  function resolve(loop: string[], visible: boolean, selectable: boolean): Vec3[] {
+    const result: Vec3[] = []
+    for (const id of loop) {
+      const pos = reference(id, visible, selectable)
+      if (pos) result.push(pos)
+    }
+    return result.length === loop.length && result.length >= 3 ? result : []
+  }
+
   const polygons: SnapFace[] = []
   for (const face of Object.values(faces)) {
     const layer = layers[face.layerId]
     const visible = (hidden || !face.hidden) && layer?.visible !== false
     const selectable = !layer?.locked
-    const resolve = (loop: string[]): Vec3[] => {
-      const result: Vec3[] = []
-      for (const id of loop) {
-        const pos = reference(id, visible, selectable)
-        if (pos) result.push(pos)
-      }
-      return result.length === loop.length && result.length >= 3 ? result : []
-    }
-    const points = resolve(face.vertices)
-    const holes = face.holes?.map(resolve).filter(loop => loop.length) ?? []
+    const points = resolve(face.vertices, visible, selectable)
+    const holes = face.holes?.map(loop => resolve(loop, visible, selectable)).filter(loop => loop.length) ?? []
     if (visible && points.length && vec3Dot(face.normal, face.normal) > 0.5) {
-      polygons.push({ id: face.id, points, normal: face.normal, holes, selectable })
+      const polygon: SnapFace = { id: face.id, points, normal: face.normal, holes, selectable }
+      if ((points.length > 3 || holes.length) && warped(points, holes, face.normal)) {
+        polygon.triangles = triangulateWithHoles(points, holes, face.normal)
+      }
+      polygons.push(polygon)
     }
   }
 
@@ -109,7 +127,8 @@ function geometryFor(source: DefinitionGeometry, layers: SceneModel['layers'], h
   const geometry: SnapGeometry = {
     points: new BoundsTree(points, point => [point.pos]),
     segments: new BoundsTree(segments, edge => [edge.a, edge.b]),
-    polygons: new BoundsTree(polygons, face => face.points),
+    polygons: new BoundsTree(polygons, face =>
+      face.triangles && face.holes.length ? face.points.concat(face.holes.flat()) : face.points),
     edges: segments,
   }
   localIndexes.set(vertices, { edges, faces, layers, hidden, geometry })
@@ -122,8 +141,10 @@ interface Placement {
   geometry: SnapGeometry
   matrix?: THREE.Matrix4
   inverse?: THREE.Matrix4
+  mirrored?: boolean
 }
 
+const identity = new THREE.Matrix4()
 let last: { model: SceneModel; hidden: boolean; placements: Placement[] } | undefined
 
 export function clearSnapPlacements(): void {
@@ -142,11 +163,16 @@ function placementsFor(model: SceneModel, hidden: boolean): Placement[] {
     if (!def || path.has(def.id)) return
     const matrix = new THREE.Matrix4().fromArray(instance.transform)
     if (parent?.matrix) matrix.premultiply(parent.matrix)
+    // Imported meshes often already use world coordinates. Keep their
+    // instance identity for selection while bypassing per-hit transforms.
+    const transformed = !matrix.equals(identity)
+    const determinant = transformed ? matrix.determinant() : 1
     const placement = {
       instanceId: parent?.instanceId ?? instance.id,
       selectable: parent?.selectable ?? !(instance.locked || layer?.locked),
-      geometry: local(def.geometry), matrix,
-      inverse: matrix.determinant() === 0 ? undefined : matrix.clone().invert(),
+      geometry: local(def.geometry), matrix: transformed ? matrix : undefined,
+      inverse: transformed && determinant !== 0 ? matrix.clone().invert() : undefined,
+      mirrored: determinant < 0,
     }
     placements.push(placement)
     if (def.geometry.instances) {
@@ -160,33 +186,11 @@ function placementsFor(model: SceneModel, hidden: boolean): Placement[] {
   return placements
 }
 
-/** The screen window, pick ray and distance constraint all query the same
- * local tree. Only shortlisted elements are transformed to world space. */
-export class SnapQuery {
-  readonly root: SnapGeometry
-  private readonly placements: Placement[]
-  private readonly crop: THREE.Matrix4
-  private readonly projection: THREE.Matrix4
-  private readonly cut: ReturnType<typeof getActiveSectionPlane>
-  private readonly ray: THREE.Ray
-
-  constructor(
-    model: SceneModel, hidden: boolean, sectionCuts: boolean, ray: Ray, camera: THREE.Camera,
-    width: number, height: number, x: number, y: number, radius: number,
-  ) {
-    this.placements = placementsFor(model, hidden)
-    this.root = this.placements[0].geometry
-    this.ray = new THREE.Ray(new THREE.Vector3(...ray.origin), new THREE.Vector3(...ray.direction))
-    this.cut = sectionCuts ? getActiveSectionPlane(model) : null
+/** Guides share the camera clip range but stay visible across section cuts. */
+export class CameraClip {
+  protected readonly projection: THREE.Matrix4
+  constructor(camera: THREE.Camera, private readonly cut: ReturnType<typeof getActiveSectionPlane> = null) {
     this.projection = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    // Scale and offset the cursor's pixel rectangle to the full clip volume.
-    const r = Math.max(0.001, radius)
-    this.crop = new THREE.Matrix4().set(
-      width / (2 * r), 0, 0, (width / 2 - x) / r,
-      0, height / (2 * r), 0, (y - height / 2) / r,
-      0, 0, 1, 0,
-      0, 0, 0, 1,
-    ).multiply(this.projection)
   }
 
   /** Signed margins against both camera planes and the active section. */
@@ -197,17 +201,17 @@ export class SnapQuery {
     return w + sign * z
   }
 
-  private section(p: Vec3) {
-    return this.cut ? vec3Dot(this.cut.normal, vec3Sub(this.cut.origin, p)) : Infinity
+  private section(p: Vec3, cut: NonNullable<typeof this.cut>) {
+    return vec3Dot(cut.normal, vec3Sub(cut.origin, p))
   }
 
-  visible(p: Vec3): boolean {
-    return this.depth(p, 1) >= -1e-8 && this.depth(p, -1) >= -1e-8 && this.section(p) >= -1e-8
+  visible(p: Vec3, cut = this.cut): boolean {
+    return this.depth(p, 1) >= -1e-8 && this.depth(p, -1) >= -1e-8 && (!cut || this.section(p, cut) >= -1e-8)
   }
 
   /** Clip before projection. A segment straddling the eye plane otherwise
    * projects backwards and attracts clicks on the wrong side of the view. */
-  clip(a: Vec3, b: Vec3): [Vec3, Vec3] | null {
+  clip(a: Vec3, b: Vec3, cut = this.cut): [Vec3, Vec3] | null {
     let t0 = 0, t1 = 1
     const accept = (da: number, db: number) => {
       if (da < 0 && db < 0) return false
@@ -216,11 +220,38 @@ export class SnapQuery {
       return t0 <= t1
     }
     if (!accept(this.depth(a, 1), this.depth(b, 1)) || !accept(this.depth(a, -1), this.depth(b, -1)) ||
-        (this.cut && !accept(this.section(a), this.section(b)))) return null
+        (cut && !accept(this.section(a, cut), this.section(b, cut)))) return null
     const at = (t: number): Vec3 => [
       a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t,
     ]
     return [t0 === 0 ? a : at(t0), t1 === 1 ? b : at(t1)]
+  }
+}
+
+/** The screen window, pick ray and distance constraint all query the same
+ * local tree. Only shortlisted elements are transformed to world space. */
+export class SnapQuery extends CameraClip {
+  readonly root: SnapGeometry
+  private readonly placements: Placement[]
+  private readonly crop: THREE.Matrix4
+  private readonly ray: THREE.Ray
+
+  constructor(
+    model: SceneModel, hidden: boolean, sectionCuts: boolean, ray: Ray, camera: THREE.Camera,
+    width: number, height: number, x: number, y: number, radius: number,
+  ) {
+    super(camera, sectionCuts ? getActiveSectionPlane(model) : null)
+    this.placements = placementsFor(model, hidden)
+    this.root = this.placements[0].geometry
+    this.ray = new THREE.Ray(new THREE.Vector3(...ray.origin), new THREE.Vector3(...ray.direction))
+    // Scale and offset the cursor's pixel rectangle to the full clip volume.
+    const r = Math.max(0.001, radius)
+    this.crop = new THREE.Matrix4().set(
+      width / (2 * r), 0, 0, (width / 2 - x) / r,
+      0, height / (2 * r), 0, (y - height / 2) / r,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ).multiply(this.projection)
   }
 
   forEach(
@@ -261,9 +292,20 @@ export class SnapQuery {
     return polygons.query(box => localRay.intersectsBox(box))
   }
 
-  worldFace(face: SnapFace, instanceId: string | undefined, toWorld: (pos: Vec3) => Vec3): SnapFace {
+  worldFace(face: SnapFace, { instanceId, matrix, inverse, mirrored }: Placement, toWorld: (pos: Vec3) => Vec3): SnapFace {
     if (instanceId === undefined) return face
+    if (!matrix) return { ...face, id: instanceId }
     const points = face.points.map(toWorld)
-    return { ...face, id: instanceId, points, normal: polygonNormal(points), holes: face.holes.map(loop => loop.map(toWorld)) }
+    // Apply the inverse transpose, as the renderer does. Recomputing a
+    // normal from world winding reverses the front of a mirrored instance.
+    const m = inverse?.elements
+    const [x, y, z] = face.normal
+    const normal = m ? vec3Normalize([
+      m[0] * x + m[1] * y + m[2] * z,
+      m[4] * x + m[5] * y + m[6] * z,
+      m[8] * x + m[9] * y + m[10] * z,
+    ]) : polygonNormal(points)
+    const holes = face.holes.length ? face.holes.map(loop => loop.map(toWorld)) : face.holes
+    return { id: instanceId, points, holes, normal, selectable: face.selectable, triangles: face.triangles, mirrored }
   }
 }

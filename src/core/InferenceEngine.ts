@@ -4,7 +4,7 @@
  */
 
 import * as THREE from 'three'
-import type { SceneModel, InferenceResult, InferenceType, Vec3 } from '@/types'
+import type { Guide, SceneModel, InferenceResult, InferenceType, Vec3 } from '@/types'
 import {
 	vec3Distance,
 	vec3Sub,
@@ -27,7 +27,7 @@ import {
 import { getModelAxes } from './Axes'
 import { getVertexPos, GUIDE_EXTENT } from './GeometryModel'
 import { FULL_SCAN_LIMIT, edgesNearPoint, isSpatialIndexingEnabled } from './SpatialIndex'
-import { clearSnapPlacements, SnapQuery, type SnapGeometry, type SnapEdge, type SnapFace } from './SnapIndex'
+import { CameraClip, clearSnapPlacements, SnapQuery, type SnapGeometry, type SnapEdge, type SnapFace } from './SnapIndex'
 
 let sectionCuts = true
 export function setPickingSectionCuts(enabled: boolean): void {
@@ -219,12 +219,12 @@ export function computeConstrainedSnap(opts: {
 		const { geometry, instanceId } = part
 		for (const local of query.faces(part)) {
 			if (instanceId === undefined && local.id === excludeFaceId) continue
-			const face = query.worldFace(local, instanceId, world)
-			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
-			const hit = intersectFace(ray, face)
-			if (hit && query.visible(hit)) {
-				consider(vec3Centroid(face.points), face.id, 'face', 0, vec3Distance(ray.origin, hit), instanceId !== undefined ? face : undefined)
-			}
+			const face = query.worldFace(local, part, world)
+			if (!face.triangles && Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
+			const hit = intersectFace(ray, face, query)
+			if (!hit || (face.triangles && Math.abs(vec3Dot(hit.normal, axis)) < 0.95)) continue
+			const source = face.triangles ? hit.point : vec3Centroid(face.points)
+			consider(source, face.id, 'face', 0, vec3Distance(ray.origin, hit.point), instanceId !== undefined ? face : undefined)
 		}
 		if (priority === 0) return
 		const screen = (p: Vec3, id: string, type: 'vertex' | 'midpoint') => {
@@ -246,10 +246,12 @@ export function computeConstrainedSnap(opts: {
 		const delta = (p: Vec3) => Math.abs(vec3Dot(vec3Sub(p, startPoint), axis) - currentDistance)
 		for (const local of geometry.polygons.query(inSlab)) {
 			if (instanceId === undefined && local.id === excludeFaceId) continue
+			// A warped polygon has no single plane to attract a distance-only snap.
+			if (local.triangles) continue
 			const center = world(vec3Centroid(local.points))
 			const diff = delta(center)
 			if (diff >= threshold || !query.visible(center)) continue
-			const face = query.worldFace(local, instanceId, world)
+			const face = query.worldFace(local, part, world)
 			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
 			consider(center, face.id, 'face', 2, diff, instanceId !== undefined ? face : undefined)
 			if (priority === 2 && error === 0) break
@@ -404,20 +406,12 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 
 	// Guide snaps — guide points behave like endpoints, guide lines like edges.
 	for (const guide of Object.values(opts.model.guides ?? {})) {
-		if (guide.type === 'point') {
-			const pos: Vec3 = [guide.x, guide.y, guide.z]
-			const screenDist = screenDistanceToPoint(pos, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-			if (screenDist < opts.snapRadius) {
-				results.push({ type: 'endpoint', position: pos, entityId: guide.id, description: 'Guide Point' })
-			}
-		} else {
-			const a = vec3Add(guide.origin as Vec3, vec3Scale(guide.direction as Vec3, -GUIDE_EXTENT))
-			const b = vec3Add(guide.origin as Vec3, vec3Scale(guide.direction as Vec3, GUIDE_EXTENT))
-			const closest = closestPointOnSegmentToRay(ray, a, b)
-			const screenDist = screenDistanceToPoint(closest, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-			if (screenDist < opts.snapRadius * 0.7) {
-				results.push({ type: 'onEdge', position: closest, entityId: guide.id, description: 'On Guide Line' })
-			}
+		const position = guidePoint(guide, ray, query)
+		if (!position) continue
+		const point = guide.type === 'point'
+		if (distance(position) < snapRadius * (point ? 1 : 0.7)) {
+			results.push({ type: point ? 'endpoint' : 'onEdge', position, entityId: guide.id,
+				description: point ? 'Guide Point' : 'On Guide Line' })
 		}
 	}
 
@@ -453,13 +447,13 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 	let nearest = Infinity
 	query.forEach(false, (part, world) => {
 		for (const local of query.faces(part)) {
-			const face = query.worldFace(local, part.instanceId, world)
-			const hit = intersectFace(ray, face)
-			if (!hit || !query.visible(hit)) continue
-			const d = vec3Distance(ray.origin, hit)
+			const face = query.worldFace(local, part, world)
+			const hit = intersectFace(ray, face, query)
+			if (!hit) continue
+			const d = vec3Distance(ray.origin, hit.point)
 			if (d >= nearest) continue
 			nearest = d
-			closest = { type: 'onFace', position: hit, entityId: face.id, planeNormal: face.normal }
+			closest = { type: 'onFace', position: hit.point, entityId: face.id, planeNormal: hit.normal }
 		}
 	})
 	if (closest) return rememberResult(closest, model)
@@ -918,7 +912,10 @@ function intersectGroundPlane(ray: { origin: Vec3; direction: Vec3 }): Vec3 | nu
 	return [ray.origin[0] + ray.direction[0] * t, 0, ray.origin[2] + ray.direction[2] * t]
 }
 
-function intersectFace(ray: { origin: Vec3; direction: Vec3 }, face: SnapFace): Vec3 | null {
+interface SurfaceHit { point: Vec3; normal: Vec3 }
+
+function intersectFace(ray: { origin: Vec3; direction: Vec3 }, face: SnapFace, query: SnapQuery): SurfaceHit | null {
+	if (face.triangles) return intersectWarpedFace(ray, face, face.triangles, query)
 	const { points, normal, holes } = face
 	const d = vec3Dot(normal, ray.direction)
 	if (Math.abs(d) < 1e-10) return null
@@ -927,7 +924,34 @@ function intersectFace(ray: { origin: Vec3; direction: Vec3 }, face: SnapFace): 
 	const hit = vec3Add(ray.origin, vec3Scale(ray.direction, t))
 	if (!pointInPlanarPolygon(hit, points, normal, true)) return null
 	for (const hole of holes) if (pointInPlanarPolygon(hit, hole, normal, true)) return null
-	return hit
+	return query.visible(hit) ? { point: hit, normal } : null
+}
+
+// Moving a corner can fold a polygon. A single plane will then invent depth
+// and can obscure a deeper, visible triangle behind a clipped one.
+function intersectWarpedFace(
+	ray: { origin: Vec3; direction: Vec3 }, face: SnapFace, indices: number[], query: SnapQuery,
+): SurfaceHit | null {
+	const points = face.holes.length ? face.points.concat(face.holes.flat()) : face.points
+	const cast = new THREE.Ray(new THREE.Vector3(...ray.origin), new THREE.Vector3(...ray.direction))
+	const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3()
+	const hit = new THREE.Vector3()
+	let best: SurfaceHit | null = null
+	let nearest = Infinity
+	for (let i = 0; i < indices.length; i += 3) {
+		a.fromArray(points[indices[i]])
+		b.fromArray(points[indices[i + 1]])
+		c.fromArray(points[indices[i + 2]])
+		if (!cast.intersectTriangle(a, b, c, false, hit)) continue
+		const distance = hit.distanceToSquared(cast.origin)
+		if (distance >= nearest) continue
+		const point = hit.toArray()
+		if (!query.visible(point)) continue
+		nearest = distance
+		const normal = THREE.Triangle.getNormal(a, b, c, hit).toArray()
+		best = { point, normal: face.mirrored ? vec3Negate(normal) : normal }
+	}
+	return best
 }
 
 // ─── Raycasting for Selection ─────────────────────────────────────────────────
@@ -981,8 +1005,8 @@ export function raycastModelAll(
 		}
 		for (const face of query.faces(part)) {
 			if (!face.selectable) continue
-			const hit = intersectFace(ray, query.worldFace(face, instanceId, world))
-			if (hit && query.visible(hit)) record('face', face.id, hit)
+			const hit = intersectFace(ray, query.worldFace(face, part, world), query)
+			if (hit) record('face', face.id, hit.point)
 		}
 		if (instanceId !== undefined && instances.get(instanceId)?.type === 'face') return
 		for (const edge of geometry.segments.query(near)) {
@@ -993,7 +1017,7 @@ export function raycastModelAll(
 			const s1 = worldToScreenUtil(a, camera, width, height)
 			const s2 = worldToScreenUtil(b, camera, width, height)
 			if (pointToLineSegment2D([mouseX, mouseY], s1, s2) < pixelRadius) {
-				record('edge', edge.id, midpoint(a, b))
+				record('edge', edge.id, closestPointOnSegmentToRay(ray, a, b))
 			}
 		}
 		if (instanceId !== undefined) return
@@ -1021,6 +1045,17 @@ export function raycastModelAll(
 
 // ─── Guide Picking (Eraser) ───────────────────────────────────────────────────
 
+function guidePoint(guide: Guide, ray: { origin: Vec3; direction: Vec3 }, view: CameraClip): Vec3 | null {
+	// The guide materials ignore section cuts, but the camera still clips them.
+	if (guide.type === 'point') {
+		const pos: Vec3 = [guide.x, guide.y, guide.z]
+		return view.visible(pos, null) ? pos : null
+	}
+	const offset = vec3Scale(guide.direction, GUIDE_EXTENT)
+	const segment = view.clip(vec3Sub(guide.origin, offset), vec3Add(guide.origin, offset), null)
+	return segment ? closestPointOnSegmentToRay(ray, segment[0], segment[1]) : null
+}
+
 export interface GuideHit {
 	id: string
 	guideType: 'point' | 'line'
@@ -1043,29 +1078,15 @@ export function raycastGuides(
 	mouseY: number,
 	pixelRadius = 8,
 ): GuideHit | null {
+	const guides = Object.values(model.guides ?? {})
+	if (!guides.length) return null
+	const view = new CameraClip(camera)
 	let best: GuideHit | null = null
-	for (const guide of Object.values(model.guides ?? {})) {
-		if (guide.type === 'point') {
-			const pos: Vec3 = [guide.x, guide.y, guide.z]
-			const sd = screenDistanceToPoint(pos, camera, width, height, mouseX, mouseY)
-			if (sd < pixelRadius) {
-				const dist = vec3Distance(ray.origin, pos)
-				if (!best || dist < best.distance) {
-					best = { id: guide.id, guideType: 'point', distance: dist, point: pos }
-				}
-			}
-		} else {
-			const a = vec3Add(guide.origin as Vec3, vec3Scale(guide.direction as Vec3, -GUIDE_EXTENT))
-			const b = vec3Add(guide.origin as Vec3, vec3Scale(guide.direction as Vec3, GUIDE_EXTENT))
-			const closest = closestPointOnSegmentToRay(ray, a, b)
-			const sd = screenDistanceToPoint(closest, camera, width, height, mouseX, mouseY)
-			if (sd < pixelRadius) {
-				const dist = vec3Distance(ray.origin, closest)
-				if (!best || dist < best.distance) {
-					best = { id: guide.id, guideType: 'line', distance: dist, point: closest }
-				}
-			}
-		}
+	for (const guide of guides) {
+		const point = guidePoint(guide, ray, view)
+		if (!point || screenDistanceToPoint(point, camera, width, height, mouseX, mouseY) >= pixelRadius) continue
+		const distance = vec3Distance(ray.origin, point)
+		if (!best || distance < best.distance) best = { id: guide.id, guideType: guide.type, distance, point }
 	}
 	return best
 }

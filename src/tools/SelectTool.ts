@@ -6,6 +6,7 @@ import { useToolStore } from '@/store/toolStore'
 import { useUIStore } from '@/store/uiStore'
 import { raycastModelAll, isEntitySelectable, type RaycastHit } from '@/core/InferenceEngine'
 import { allConnectedIds, surfaceFaceIds, surfaceBoundaryEdgeIds } from '@/core/Connectivity'
+import { findEdge } from '@/core/GeometryModel'
 import { getInstanceWorldVertexPositions } from '@/core/GroupOperations'
 import { raycastSectionPlanes, toggleSectionPlaneActive, type SectionPlaneHit } from '@/core/SectionPlanes'
 import { annotationLabelText, getAnnotations, hitTestAnnotations, setDimensionText, updateAnnotation, type AnnotationHit } from '@/core/Annotations'
@@ -26,6 +27,7 @@ export class SelectTool extends BaseTool {
   // Multi-click tracking
   private clickCount = 0
   private lastClickTime = 0
+  private lastModelVersion = -1
   private lastClickX = 0
   private lastClickY = 0
   private lastHit: RaycastHit | null = null
@@ -78,7 +80,10 @@ export class SelectTool extends BaseTool {
     const now = Date.now()
     const dx = pos.x - this.lastClickX
     const dy = pos.y - this.lastClickY
-    const isSamePosition = Math.sqrt(dx * dx + dy * dy) <= 5
+    // Layer changes and replacement documents invalidate cached picks.
+    const { modelVersion } = useSceneStore.getState()
+    const isSamePosition = this.lastModelVersion === modelVersion && Math.sqrt(dx * dx + dy * dy) <= 5
+    this.lastModelVersion = modelVersion
     const isQuickRepeat = now - this.lastClickTime < 400 && isSamePosition
 
     if (isQuickRepeat) {
@@ -151,6 +156,7 @@ export class SelectTool extends BaseTool {
    * the user pick individual member faces (soft edges render dashed then).
    */
   private expandFaceToSurface(model: SceneModel, faceId: string): string[] {
+    if (!isEntitySelectable(model, faceId)) return []
     if (useUIStore.getState().viewOptions.hiddenGeometry) return [faceId]
     return surfaceFaceIds(model, faceId)
   }
@@ -334,19 +340,20 @@ export class SelectTool extends BaseTool {
       return
     }
 
-    // Surface double-click: all welded member faces + the surface's bounding
-    // (non-soft) edges. A lone face keeps the original behavior — the face
-    // plus every edge spanning its vertices (includes its soft edges, which
-    // matters when Hidden Geometry mode picks an individual member).
+    // A visible face can border edges on a different, locked layer.
+    // Follow actual boundary pairs, including cutouts and excluding chords.
     const surface = this.expandFaceToSurface(model, faceId)
-    let ids: string[]
+    const ids = [...surface]
     if (surface.length > 1) {
-      ids = [...surface, ...surfaceBoundaryEdgeIds(model, surface)]
+      for (const id of surfaceBoundaryEdgeIds(model, surface)) ids.push(id)
     } else {
-      const faceVertices = new Set(model.faces[faceId].vertices)
-      ids = [faceId, ...Object.values(model.edges)
-        .filter(e => faceVertices.has(e.v1) && faceVertices.has(e.v2))
-        .map(e => e.id)]
+      const face = model.faces[faceId]
+      for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+        for (let i = 0; i < loop.length; i++) {
+          const edge = findEdge(model, loop[i], loop[(i + 1) % loop.length])
+          if (edge && isEntitySelectable(model, edge.id)) ids.push(edge.id)
+        }
+      }
     }
 
     useSceneStore.getState().setSelection(ids)
@@ -396,13 +403,19 @@ export class SelectTool extends BaseTool {
 
   /** Find the face that owns a hit entity (face → itself, edge/vertex → containing face). */
   private resolveFace(model: ReturnType<typeof useSceneStore.getState>['model'], hit: RaycastHit): string | null {
-    if (hit.type === 'face') return hit.id
-    if (hit.type === 'edge') {
-      const { v1, v2 } = model.edges[hit.id] ?? {}
-      return Object.values(model.faces).find(f => f.vertices.includes(v1) && f.vertices.includes(v2))?.id ?? null
+    if (hit.type === 'face') return isEntitySelectable(model, hit.id) ? hit.id : null
+    const edge = model.edges[hit.id]
+    for (const face of Object.values(model.faces)) {
+      if (!isEntitySelectable(model, face.id)) continue
+      for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+        if (hit.type === 'vertex' && loop.includes(hit.id)) return face.id
+        if (!edge) continue
+        const i = loop.indexOf(edge.v1)
+        if (i >= 0 && (loop[(i + 1) % loop.length] === edge.v2 ||
+          loop[(i + loop.length - 1) % loop.length] === edge.v2)) return face.id
+      }
     }
-    // vertex
-    return Object.values(model.faces).find(f => f.vertices.includes(hit.id))?.id ?? null
+    return null
   }
 
   /** Escape pops the innermost edit context (SketchUp behavior). */

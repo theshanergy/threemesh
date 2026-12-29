@@ -1,14 +1,15 @@
 import * as THREE from 'three'
 import { afterEach, expect, test } from 'vitest'
 import {
-  clearInferenceMemory, computeConstrainedSnap, computeInference, raycastModelAll,
+  clearInferenceMemory, computeConstrainedSnap, computeInference, raycastGuides, raycastModelAll,
   setHiddenGeometryPickable, setPickingSectionCuts,
 } from '@/core/InferenceEngine'
 import { setSpatialIndexingEnabled } from '@/core/SpatialIndex'
 import { commitLoop } from '@/core/CommitGeometry'
 import { surfaceFaceIds } from '@/core/Connectivity'
-import { createEmptyModel, findEdge, removeFace } from '@/core/GeometryModel'
-import { duplicateInstance, makeGroup, translateInstances } from '@/core/GroupOperations'
+import { createEmptyModel, findEdge, moveVertices, removeFace } from '@/core/GeometryModel'
+import { duplicateInstance, makeGroup, scaleInstances, translateInstances } from '@/core/GroupOperations'
+import { buildExportGroup } from '@/core/modelMeshes'
 import { addSectionPlane } from '@/core/SectionPlanes'
 import { rayFromCamera, screenToNDC, worldToScreen } from '@/utils/math3d'
 import type { SceneModel, Vec3 } from '@/types'
@@ -29,6 +30,7 @@ function at(model: SceneModel, point: Vec3, view: THREE.Camera = camera, radius 
   const ray = rayFromCamera(...screenToNDC(mouseX, mouseY, 800, 800), view)
   const opts = { model, camera: view, mouseX, mouseY, canvasWidth: 800, canvasHeight: 800 }
   return {
+    guide: () => raycastGuides(model, ray, view, 800, 800, mouseX, mouseY, radius),
     hits: () => raycastModelAll(model, ray, view, 800, 800, mouseX, mouseY, radius),
     infer: () => computeInference({ ...opts, axisLock: 'none', snapRadius: radius }),
     snap: () => computeConstrainedSnap({
@@ -175,4 +177,62 @@ test('tree queries match full scans through orbit, nested reflection, scale, tra
       expect(run(true)).toEqual(run(false))
     }
   }
+})
+
+test.each(['root', 'reflected', 'reflected warp'])('picking matches exported triangle depth and winding for %s', mode => {
+  const original = square()
+  let model = mode === 'reflected' ? original.model :
+    moveVertices(original.model, new Map([[original.vertexIds[2], [9,9,9]]]))
+  const x = mode === 'root' ? 7 : -7
+  if (mode !== 'root') {
+    const group = makeGroup(model, [original.loopFaceId!])!
+    model = scaleInstances(group.model, [group.instanceId], [0,0,0], -1, 1, 1)
+  }
+  const mesh = buildExportGroup(model)
+  const ray = new THREE.Raycaster(new THREE.Vector3(x, 2, 20), new THREE.Vector3(0,0,-1))
+  const reference = ray.intersectObject(mesh)[0]
+  const attr = (reference.object as THREE.Mesh).geometry.getAttribute('position')
+  const world = (i: number) => new THREE.Vector3().fromBufferAttribute(attr, i).applyMatrix4(reference.object.matrixWorld)
+  const { a, b, c } = reference.face!
+  const normal = THREE.Triangle.getNormal(world(a), world(b), world(c), new THREE.Vector3())
+  const [cut] = addSectionPlane(model, [0,0,2], [0,0,1])
+  for (const scene of [model, cut]) {
+    const cursor = at(scene, [x,2,1])
+    expect(cursor.hits()[0].point[2]).toBeCloseTo(reference.point.z)
+    expect(cursor.infer().position[2]).toBeCloseTo(reference.point.z)
+    expect(new THREE.Vector3(...cursor.infer().planeNormal!).distanceTo(normal)).toBeLessThan(1e-9)
+    expect(cursor.snap()?.distance).toBeCloseTo(reference.point.z + 2)
+  }
+})
+
+test('crossing edges use cursor depth instead of midpoint depth', () => {
+  const model = createEmptyModel()
+  function line(id: string, a: Vec3, b: Vec3) {
+    for (const [i, [x,y,z]] of [a,b].entries()) model.vertices[id+i] = { id: id+i, x,y,z }
+    model.edges[id] = { id, v1: id+0, v2: id+1, soft: false, smooth: false, hidden: false, layerId: model.activeLayerId }
+  }
+  line('near', [-1,0,9], [9,0,-11])
+  line('far', [0,-1,1], [0,1,1])
+  const hits = at(model, [0,0,7]).hits()
+  expect(hits.map(h => h.id)).toEqual(['near', 'far'])
+  expect(hits[0].point[2]).toBeCloseTo(7)
+})
+
+test('guide inference and erasing share camera clipping, independent of section cuts', () => {
+  const view = new THREE.PerspectiveCamera(60, 1, 0.1, 100)
+  view.updateMatrixWorld()
+  const [model] = addSectionPlane(createEmptyModel(), [0,0,-5], [0,0,1])
+  model.guides = {
+    point: { id: 'point', type: 'point', x: 1, y: 1, z: 4 },
+    line: { id: 'line', type: 'line', origin: [1,1,4], direction: [0,1,0] },
+    front: { id: 'front', type: 'point', x: 1, y: 1, z: -4 },
+    crossing: { id: 'crossing', type: 'line', origin: [1,0,0], direction: [0,0,1] },
+  }
+  const behind = at(model, [-1,-1,-4], view)
+  expect(behind.guide()).toBeNull()
+  expect(behind.infer().entityId).toBeUndefined()
+  const front = at(model, [1,1,-4], view)
+  expect(front.guide()?.id).toBe('front')
+  expect(front.infer().entityId).toBe('front')
+  expect(at(model, [1,0,-4], view).guide()?.id).toBe('crossing')
 })
