@@ -44,70 +44,87 @@ interface VertexGridEntry {
 	seq: number
 }
 
-/** Packed numeric cell keys cover ±VERTEX_KEY_RANGE cells per axis (≈ ±65k
- *  world units at cell size 1); vertices outside land in an overflow list
- *  that every query returns. */
-const VERTEX_KEY_RANGE = 65536 // 2^16
-const vertexCellKey = (ix: number, iy: number, iz: number): number =>
-	((ix + VERTEX_KEY_RANGE) * 131072 + (iy + VERTEX_KEY_RANGE)) * 131072 + (iz + VERTEX_KEY_RANGE)
+/** Pack nearby coordinates without collisions. Far survey coordinates use
+ * string keys rather than one overflow list scanned by every weld. */
+const VERTEX_KEY_RANGE = 65536
 const vertexCellInRange = (i: number): boolean => i >= -VERTEX_KEY_RANGE && i < VERTEX_KEY_RANGE
+function vertexCellKey(x: number, y: number, z: number): number | string {
+	if (vertexCellInRange(x) && vertexCellInRange(y) && vertexCellInRange(z)) {
+		return ((x + VERTEX_KEY_RANGE) * 131072 + (y + VERTEX_KEY_RANGE)) * 131072 + z + VERTEX_KEY_RANGE
+	}
+	return x + ',' + y + ',' + z
+}
+
+// Drawing queries need coarse cells along long segments. When an imported
+// part fits in a single cell, refine just that bucket for narrow weld tests.
+const DENSE_CELL = 32
+const FINE_CELL_SIZE = 1e-3
 
 export class VertexGrid {
-	private cells = new Map<number, VertexGridEntry[]>()
-	private overflow: VertexGridEntry[] = []
+	private cells = new Map<number | string, VertexGridEntry[]>()
+	private fine = new WeakMap<VertexGridEntry[], VertexGrid>()
 	private seq = 0
 
 	constructor(private cellSize = VERTEX_CELL_SIZE) {}
 
 	add(id: string, x: number, y: number, z: number): void {
-		const cs = this.cellSize
-		const ix = Math.floor(x / cs)
-		const iy = Math.floor(y / cs)
-		const iz = Math.floor(z / cs)
-		const entry: VertexGridEntry = { id, x, y, z, seq: this.seq++ }
-		if (!Number.isFinite(ix + iy + iz) || !vertexCellInRange(ix) || !vertexCellInRange(iy) || !vertexCellInRange(iz)) {
-			this.overflow.push(entry)
-			return
-		}
-		const key = vertexCellKey(ix, iy, iz)
-		const arr = this.cells.get(key)
-		if (arr) arr.push(entry)
-		else this.cells.set(key, [entry])
+		this.insert({ id, x, y, z, seq: this.seq++ })
 	}
 
-	/** All entries in overlapping cells, plus the out-of-range overflow. */
-	queryBox(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): VertexGridEntry[] {
+	private insert(entry: VertexGridEntry): void {
+		const { x, y, z } = entry
 		const cs = this.cellSize
-		// Clip before incrementing coordinates (i + 1 can equal i at large
-		// magnitudes). Sparse, wide boxes only need a scan of occupied cells.
-		const ix0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minX / cs))
-		const iy0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minY / cs))
-		const iz0 = Math.max(-VERTEX_KEY_RANGE, Math.floor(minZ / cs))
-		const ix1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxX / cs))
-		const iy1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxY / cs))
-		const iz1 = Math.min(VERTEX_KEY_RANGE - 1, Math.floor(maxZ / cs))
-		const out: VertexGridEntry[] = [...this.overflow]
-		if (!(ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1)) return out
-		const count = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1)
-		if (count > this.cells.size) {
+		const key = vertexCellKey(Math.floor(x / cs), Math.floor(y / cs), Math.floor(z / cs))
+		const cell = this.cells.get(key)
+		if (!cell) this.cells.set(key, [entry])
+		else {
+			cell.push(entry)
+			if (cell.length > DENSE_CELL) this.fine.get(cell)?.insert(entry)
+		}
+	}
+
+	queryBox(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): VertexGridEntry[] {
+		const out: VertexGridEntry[] = []
+		this.collect(minX, minY, minZ, maxX, maxY, maxZ, out)
+		if (out.length > 1) out.sort((a, b) => a.seq - b.seq)
+		return out
+	}
+
+	private collect(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, out: VertexGridEntry[]): void {
+		const cs = this.cellSize
+		const x0 = Math.floor(minX / cs), nx = Math.floor(maxX / cs) - x0 + 1
+		const y0 = Math.floor(minY / cs), ny = Math.floor(maxY / cs) - y0 + 1
+		const z0 = Math.floor(minZ / cs), nz = Math.floor(maxZ / cs) - z0 + 1
+		const refine = cs > FINE_CELL_SIZE && maxX - minX <= FINE_CELL_SIZE &&
+			maxY - minY <= FINE_CELL_SIZE && maxZ - minZ <= FINE_CELL_SIZE
+		const append = (cell: VertexGridEntry[]) => {
+			if (refine && cell.length >= DENSE_CELL) {
+				let index = this.fine.get(cell)
+				if (!index) {
+					index = new VertexGrid(FINE_CELL_SIZE)
+					for (const entry of cell) index.insert(entry)
+					this.fine.set(cell, index)
+				}
+				index.collect(minX, minY, minZ, maxX, maxY, maxZ, out)
+			} else for (const entry of cell) out.push(entry)
+		}
+		// Offset iteration also terminates when cell coordinates exceed the
+		// safe integer range and incrementing a world coordinate would stall.
+		if (nx * ny * nz <= this.cells.size && nx > 0 && ny > 0 && nz > 0 &&
+			(nx === 1 || Number.isSafeInteger(x0)) && (ny === 1 || Number.isSafeInteger(y0)) &&
+			(nz === 1 || Number.isSafeInteger(z0))) {
+			for (let x = 0; x < nx; x++) for (let y = 0; y < ny; y++) for (let z = 0; z < nz; z++) {
+				const cell = this.cells.get(vertexCellKey(x0 + x, y0 + y, z0 + z))
+				if (cell) append(cell)
+			}
+		} else {
+			const x1 = Math.floor(maxX / cs), y1 = Math.floor(maxY / cs), z1 = Math.floor(maxZ / cs)
 			for (const cell of this.cells.values()) {
 				const { x, y, z } = cell[0]
 				const ix = Math.floor(x / cs), iy = Math.floor(y / cs), iz = Math.floor(z / cs)
-				if (ix < ix0 || ix > ix1 || iy < iy0 || iy > iy1 || iz < iz0 || iz > iz1) continue
-				for (const entry of cell) out.push(entry)
-			}
-		} else {
-			for (let ix = ix0; ix <= ix1; ix++) {
-				for (let iy = iy0; iy <= iy1; iy++) {
-					for (let iz = iz0; iz <= iz1; iz++) {
-						const cell = this.cells.get(vertexCellKey(ix, iy, iz))
-						if (cell) for (const entry of cell) out.push(entry)
-					}
-				}
+				if (ix >= x0 && ix <= x1 && iy >= y0 && iy <= y1 && iz >= z0 && iz <= z1) append(cell)
 			}
 		}
-		if (out.length > 1) out.sort((a, b) => a.seq - b.seq)
-		return out
 	}
 }
 

@@ -47,7 +47,7 @@ test('large coordinates and sparse wide queries finish with candidates in insert
   grid.add('c', 12, 12, 10)
   grid.add('d', -400, -400, 0)
   expect(grid.queryBox(-1e30,-1e30,-1e30,1e30,1e30,1e30).map(v => v.id)).toEqual(['a','b','c','d'])
-  expect(grid.queryBox(-30,-30,-30,30,30,30).map(v => v.id)).toEqual(['a','b','c'])
+  expect(grid.queryBox(-30,-30,-30,30,30,30).map(v => v.id)).toEqual(['a','c'])
   expect(grid.queryBox(1e30,0,0,1e30,0,0).map(v => v.id)).toEqual(['b'])
   const [m, ids] = getOrCreateVerticesBatch(createEmptyModel(), [[1e30,0,0], [1e30,1,0], [1e30,0,0]])
   expect(ids[2]).toBe(ids[0])
@@ -59,4 +59,18 @@ test('the edge grid covers the full supported endpoint tolerance across cell bou
   const [m, ids] = getOrCreateVerticesBatch(createEmptyModel(), [[-84.03,0,0], [15.97,0,0]])
   const [model, edge] = addEdge(m, ids[0], ids[1])
   expect(edgesNearPoint(model, [16.01,0,0], 5e-4)).toContain(edge)
+})
+
+test('dense survey coordinates refine narrow queries and preserve insertion order across cells', () => {
+  for (const offset of [0, 1e6, -1e6]) {
+    const grid = new VertexGrid()
+    for (let i = 0; i < 500; i++) grid.add(String(i), offset + i * .0018, 0, 0)
+    const x = offset + .4
+    expect(grid.queryBox(x-.0001,-.0001,-.0001,x+.0001,.0001,.0001).length).toBeLessThan(4)
+    grid.add('a', x + .00005, 0, 0)
+    grid.add('b', x - .00005, 0, 0)
+    const local = grid.queryBox(x-.0001,-.0001,-.0001,x+.0001,.0001,.0001)
+    expect(local.slice(-2).map(v => v.id)).toEqual(['a','b'])
+    expect(grid.queryBox(offset - .1, -1, -1, offset + 1, 1, 1)).toHaveLength(502)
+  }
 })
