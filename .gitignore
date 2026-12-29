@@ -50,3 +50,14 @@ coverage/
 
 # Local benchmark and profiling output
 .profiles/
+
+# Native kernel checkout, compiler cache and verification artifacts
+/vendor/usd-brep/
+/.artifacts/
+
+# Python build helpers
+__pycache__/
+*.pyc
+
+# Standalone JavaScript/WASM distribution
+/dist-kernel/
