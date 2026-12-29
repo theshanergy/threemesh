@@ -45,27 +45,38 @@ interface GeometrySource {
 export function mergeGeometry(
   model: SceneModel,
   source: GeometrySource,
-  transform: (p: Vec3) => Vec3,
+  transform: ((p: Vec3) => Vec3) | readonly ((p: Vec3) => Vec3)[],
   selectVertex?: (id: string) => boolean,
 ): { model: SceneModel; newIds: string[] } {
-  if (!source.vertices.length) return { model, newIds: [] }
-  const points = source.vertices.map(v => transform([v.x, v.y, v.z]))
-  const [welded, ids] = getOrCreateVerticesBatch(model, points)
+  const transforms = typeof transform === 'function' ? [transform] : transform
+  const stride = source.vertices.length
+  if (!stride || !transforms.length) return { model, newIds: [] }
+  const points: Vec3[] = []
+  for (const apply of transforms) {
+    for (const v of source.vertices) points.push(apply([v.x, v.y, v.z]))
+  }
+  // Prefer exact reuse on transfer; drawing's 1e-4 inch tolerance can erase
+  // small features in an existing part. All array copies use one writer.
+  const [welded, ids] = getOrCreateVerticesBatch(model, points, 1e-8, stride)
   const vidMap = new Map<string, string>()
   const newIds: string[] = []
-  source.vertices.forEach((v, i) => {
-    vidMap.set(v.id, ids[i])
-    if (selectVertex?.(v.id)) newIds.push(ids[i])
-  })
   const result = appendGeometry(welded, add => {
-    for (const e of source.edges) {
-      const a = vidMap.get(e.v1), b = vidMap.get(e.v2)
-      if (a && b && a !== b) newIds.push(add.edge(a, b, e))
-    }
-    for (const f of source.faces) {
-      const mapped = f.vertices.map(id => vidMap.get(id))
-      if (mapped.some(id => !id) || new Set(mapped).size < 3) continue
-      newIds.push(add.face(mapped as string[], { ...f, holes: mapFaceHoles(f, vidMap) }))
+    for (let start = 0; start < ids.length; start += stride) {
+      for (let i = 0; i < stride; i++) {
+        const v = source.vertices[i]
+        const id = ids[start + i]
+        vidMap.set(v.id, id)
+        if (selectVertex?.(v.id)) newIds.push(id)
+      }
+      for (const e of source.edges) {
+        const a = vidMap.get(e.v1), b = vidMap.get(e.v2)
+        if (a && b && a !== b) newIds.push(add.edge(a, b, e))
+      }
+      for (const f of source.faces) {
+        const mapped = f.vertices.map(id => vidMap.get(id))
+        if (mapped.some(id => !id) || new Set(mapped).size < 3) continue
+        newIds.push(add.face(mapped as string[], { ...f, holes: mapFaceHoles(f, vidMap) }))
+      }
     }
   })
   return { model: result, newIds }

@@ -127,8 +127,9 @@ export function getOrCreateVerticesBatch(
   model: SceneModel,
   points: Vec3[],
   eps = 1e-4,
+  distinctPerCopy = 0,
 ): [SceneModel, string[]] {
-  if (!isSpatialIndexingEnabled()) {
+  if (!isSpatialIndexingEnabled() && !distinctPerCopy) {
     let m = model
     const out: string[] = []
     for (const p of points) {
@@ -142,10 +143,16 @@ export function getOrCreateVerticesBatch(
   const added: Record<string, Vertex> = {}
   let addedCount = 0
   const out: string[] = []
+  // Mesh transfers must never collapse two distinct source vertices even
+  // when the input is smaller than the default drawing tolerance. Reuse
+  // coincident targets once per placement, including across array copies.
+  const used = distinctPerCopy ? new Set<string>() : null
   for (const p of points) {
+    if (used && out.length % distinctPerCopy === 0) used.clear()
     const candidates = grid.queryBox(p[0] - eps, p[1] - eps, p[2] - eps, p[0] + eps, p[1] + eps, p[2] + eps)
     let found: string | null = null
     for (const c of candidates) {
+      if (used?.has(c.id)) continue
       const v = model.vertices[c.id] ?? added[c.id]
       if (v && vec3Equal([v.x, v.y, v.z], p, eps)) {
         found = v.id
@@ -153,6 +160,7 @@ export function getOrCreateVerticesBatch(
       }
     }
     if (found) {
+      used?.add(found)
       out.push(found)
       continue
     }
@@ -160,6 +168,7 @@ export function getOrCreateVerticesBatch(
     added[id] = { id, x: p[0], y: p[1], z: p[2] }
     addedCount++
     grid.add(id, p[0], p[1], p[2])
+    used?.add(id)
     out.push(id)
   }
   if (addedCount === 0) return [model, out]
@@ -339,6 +348,16 @@ export function updateFaceNormal(model: SceneModel, faceId: string): SceneModel 
   }
 }
 
+/** Reorder corner attributes together when a reflected coordinate frame
+ * is baked into geometry. The caller supplies the resulting normal. */
+export function flipWinding(face: Face): Face {
+  return {
+    ...face,
+    vertices: [...face.vertices].reverse(),
+    ...(face.uvs ? { uvs: [...face.uvs.slice(4), ...face.uvs.slice(2, 4), ...face.uvs.slice(0, 2)] } : {}),
+  }
+}
+
 /**
  * Reverse a face's winding order (and thus its normal).
  * Reversing vertex order negates the normal, so we flip it directly.
@@ -356,9 +375,7 @@ export function reverseFaces(model: SceneModel, ids: string[]): SceneModel {
     if (faces === model.faces) faces = { ...faces }
     const [nx, ny, nz] = face.normal
     faces[id] = {
-      ...face,
-      vertices: [...face.vertices].reverse(),
-      ...(face.uvs ? { uvs: [...face.uvs.slice(4), ...face.uvs.slice(2, 4), ...face.uvs.slice(0, 2)] } : {}),
+      ...flipWinding(face),
       normal: [-nx, -ny, -nz],
       reversed: !face.reversed,
     }

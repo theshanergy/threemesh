@@ -29,7 +29,7 @@ import { updateEdges, softenEdgesByAngle } from '@/core/SoftenEdges'
 import { moveSelection, rotateSelection, scaleSelection, pushPullFace } from '@/core/Operations'
 import { makeGroup, makeComponent, explodeInstance, duplicateInstance } from '@/core/GroupOperations'
 import { applySectionActiveState } from '@/core/SectionPlanes'
-import { withEditContext, withEditContextR, validateEditingPath } from '@/core/EditContext'
+import { withEditContext, withEditContextR, clearFocusMemory, validateEditingPath } from '@/core/EditContext'
 import { useUIStore } from '@/store/uiStore'
 import { pauseSceneAutosave, sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
 import { assertComponentGraph } from '@/core/ComponentGraph'
@@ -86,6 +86,7 @@ function restoreHistoryEntry(state: SceneState, historyIndex: number) {
 
 function replaceDocument(state: SceneState, model: SceneModel) {
   clearInferenceMemory()
+  clearFocusMemory()
   const initial = createInitialHistoryEntry(model)
   return {
     model,
@@ -529,7 +530,7 @@ export const useSceneStore = create<SceneState>()(
             const result = explodeInstance(model, iid)
             if (result) {
               model = result.model
-              ids.push(...result.newIds)
+              for (const id of result.newIds) ids.push(id)
             }
           }
           return [model, ids]

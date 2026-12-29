@@ -1,8 +1,10 @@
 import * as THREE from 'three'
 import { beforeAll, beforeEach, expect, test, vi } from 'vitest'
 import { commitLoop } from '@/core/CommitGeometry'
-import { insertInstance } from '@/core/EditContext'
-import { createEmptyModel } from '@/core/GeometryModel'
+import { getFocusModel, insertInstance, withEditContext } from '@/core/EditContext'
+import { copyMoveSelection } from '@/core/Operations'
+import { explodeInstance, scaleInstances } from '@/core/GroupOperations'
+import { createEmptyModel, setFaceMaterial } from '@/core/GeometryModel'
 import { importForeignFile, importObjectAsComponent } from '@/core/fileIO'
 import { buildExportGroup } from '@/core/modelMeshes'
 import { useSceneStore } from '@/store/sceneStore'
@@ -157,3 +159,37 @@ test('both glTF containers reject external buffers and images before loader crea
   new DataView(embedded).setUint32(12, 0xffffffff, true)
   expect(() => inspectGltf(embedded)).toThrow(/Truncated/)
 })
+
+test('fine detail and face orientation survive reflected editing, explode and copy', () => {
+  const instance = importObjectAsComponent(new THREE.Mesh(new THREE.PlaneGeometry(1e-5, 1e-5)), 'mini')
+  const reflected = scaleInstances(scene().model, [instance], [0,0,0], -1,1,1)
+  const local = reflected.componentDefinitions[reflected.componentInstances[instance].definitionId].geometry
+  const id = Object.keys(local.faces)[0]
+  local.faces[id].uvs = [0,0, 0,1, 1,0]
+  const focus = getFocusModel(reflected, [instance])
+  expect(focus.faces[id].uvs).toEqual([1,0, 0,1, 0,0])
+  expect(focus.faces[id].normal[2]).toBeCloseTo(1)
+  const painted = withEditContext(reflected, [instance], m => setFaceMaterial(m, id, 'color-blue'))
+  const def = painted.componentDefinitions[painted.componentInstances[instance].definitionId]
+  expect(def.geometry.faces[id].uvs).toEqual(local.faces[id].uvs)
+  const flat = explodeInstance(painted, instance)!.model
+  expect(Object.values(flat.vertices)).toHaveLength(4)
+  expect(Object.values(flat.faces)).toHaveLength(2)
+  for (const face of Object.values(flat.faces)) expect(face.normal[2]).toBeCloseTo(1)
+  const copy = copyMoveSelection(flat, Object.keys(flat.faces), [1,0,0]).model
+  expect(Object.values(copy.faces)).toHaveLength(4)
+  expect(Object.values(copy.vertices)).toHaveLength(8)
+})
+
+test('explode accepts more selected entities than the JS argument limit', () => {
+  const id = importObjectAsComponent(new THREE.Mesh(new THREE.PlaneGeometry(160,160,160,160)), 'grid')
+  const state = scene()
+  try {
+    expect(state.selection.ids).toEqual([id])
+    expect(state.explodeSelectedAction()).toBe(true)
+    expect(Object.keys(scene().model.faces)).toHaveLength(51_200)
+    expect(scene().selection.ids).toHaveLength(128_320)
+  } finally {
+    state.resetModel()
+  }
+}, 15000)

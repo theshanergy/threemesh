@@ -33,6 +33,7 @@ import {
   removeOrphanedVertices,
   garbageCollectDefinitions,
   mapFaceHoles,
+  flipWinding,
 } from './GeometryModel'
 
 // ─── Mat4 Helpers ─────────────────────────────────────────────────────────────
@@ -270,7 +271,11 @@ export function explodeInstance(model: SceneModel, instanceId: string): ExplodeR
   const def = getInstanceDefinition(model, instance)
   if (!def) return null
 
+  const parentMatrix = new THREE.Matrix4().fromArray(instance.transform)
+  const determinant = parentMatrix.determinant()
+  if (!determinant) return null
   const xform = makePointTransformer(instance.transform)
+  const faces = Object.values(def.geometry.faces)
 
   // Remove the instance WITHOUT garbage-collecting definitions yet — nested
   // child instances re-parented below may still reference them.
@@ -280,14 +285,13 @@ export function explodeInstance(model: SceneModel, instanceId: string): ExplodeR
   const merged = mergeGeometry(m, {
     vertices: Object.values(def.geometry.vertices),
     edges: Object.values(def.geometry.edges),
-    faces: Object.values(def.geometry.faces),
+    faces: determinant < 0 ? faces.map(flipWinding) : faces,
   }, xform)
   m = merged.model
   const { newIds } = merged
 
   // Re-parent nested child instances into the current context with composed
   // transforms (parentT * childLocalT).
-  const parentMatrix = new THREE.Matrix4().fromArray(instance.transform)
   const reparented: Record<string, ComponentInstance> = { ...m.componentInstances }
   const children = Object.values(def.geometry.instances ?? {})
   const shared = children.length > 0 && countDefinitionInstances(model, def.id) > 1

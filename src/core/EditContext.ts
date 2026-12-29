@@ -27,7 +27,7 @@ import type {
   DefinitionGeometry,
   Vec3,
 } from '@/types'
-import { garbageCollectDefinitions } from './GeometryModel'
+import { garbageCollectDefinitions, flipWinding } from './GeometryModel'
 import { polygonNormal } from '@/utils/math3d'
 
 // ─── Containers ───────────────────────────────────────────────────────────────
@@ -261,6 +261,11 @@ export function countDefinitionInstances(model: SceneModel, definitionId: string
  * (InferenceEngine snap cache, SpatialIndex grids).
  */
 let focusMemo: { model: SceneModel; pathKey: string; focus: SceneModel } | null = null
+const identity = new THREE.Matrix4()
+
+export function clearFocusMemory(): void {
+  focusMemo = null
+}
 
 export function getFocusModel(model: SceneModel, path: string[]): SceneModel {
   if (path.length === 0) return model
@@ -277,7 +282,13 @@ function buildFocusModel(model: SceneModel, path: string[]): SceneModel {
   const resolved = resolveEditContext(model, path)
   if (!resolved || !resolved.definitionId) return model
   const { container, matrix } = resolved
-
+  // Most imported components are placed at the origin. Their immutable
+  // dictionaries are already in world space and can share all indices.
+  if (matrix.equals(identity)) {
+    const { vertices, edges, faces, instances } = container
+    return { ...model, vertices, edges, faces, componentInstances: instances }
+  }
+  const mirrored = matrix.determinant() < 0
   const v = new THREE.Vector3()
   const vertices: Record<string, Vertex> = {}
   for (const vert of Object.values(container.vertices)) {
@@ -286,7 +297,8 @@ function buildFocusModel(model: SceneModel, path: string[]): SceneModel {
   }
 
   const faces: Record<string, Face> = {}
-  for (const f of Object.values(container.faces)) {
+  for (const original of Object.values(container.faces)) {
+    const f = mirrored ? flipWinding(original) : original
     const pts: Vec3[] = []
     let ok = true
     for (const vid of f.vertices) {
@@ -349,6 +361,7 @@ export function withEditContextR<T>(
   if (edited === focus) return [model, out]
 
   const { container, matrix } = resolved
+  const mirrored = matrix.determinant() < 0
   const inv = matrix.clone().invert()
   const v = new THREE.Vector3()
 
@@ -372,11 +385,12 @@ export function withEditContextR<T>(
   // Faces: recompute normals from local positions; untouched faces whose
   // vertices are all untouched reuse the original object.
   const faces: Record<string, Face> = {}
-  for (const f of Object.values(edited.faces)) {
+  for (const editedFace of Object.values(edited.faces)) {
+    const f = mirrored ? flipWinding(editedFace) : editedFace
     const origFace = container.faces[f.id]
     if (
       origFace &&
-      focus.faces[f.id] === f &&
+      focus.faces[f.id] === editedFace &&
       f.vertices.every(vid => vertices[vid] === container.vertices[vid])
     ) {
       faces[f.id] = origFace

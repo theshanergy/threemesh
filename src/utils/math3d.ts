@@ -74,7 +74,7 @@ export interface Plane {
 export function planeFromPoints(points: Vec3[]): Plane | null {
   if (points.length < 3) return null
 
-  const normal = vec3Normalize(polygonAreaVector(points))
+  const normal = unitAreaVector(points)
   if (vec3Length(normal) < 1e-10) return null
 
   return { normal, constant: -vec3Dot(normal, polygonCentroid(points)) }
@@ -201,6 +201,15 @@ function polygonAreaVector(points: Vec3[]): Vec3 {
   return [ax, ay, az]
 }
 
+// An area vector has squared units. A small nonzero triangle is still
+// well-defined even below the length tolerance used for tool directions.
+function unitAreaVector(points: Vec3[]): Vec3 {
+  const v = polygonAreaVector(points)
+  const length = vec3Length(v)
+  if (!length || !Number.isFinite(length)) return [0, 0, 0]
+  return [v[0] / length, v[1] / length, v[2] / length]
+}
+
 export function polygonArea(points: Vec3[]): number {
   return vec3Length(polygonAreaVector(points)) / 2
 }
@@ -215,7 +224,7 @@ export function polygonCentroid(points: Vec3[]): Vec3 {
 }
 
 export function polygonNormal(points: Vec3[]): Vec3 {
-  const normal = vec3Normalize(polygonAreaVector(points))
+  const normal = unitAreaVector(points)
   return vec3Dot(normal, normal) > 0 ? normal : [0, 1, 0]
 }
 
