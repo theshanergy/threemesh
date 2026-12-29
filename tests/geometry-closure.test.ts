@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { commitChain, commitLoop } from '@/core/CommitGeometry'
-import { addLayer, createEmptyModel, removeFace } from '@/core/GeometryModel'
+import { addLayer, createEmptyModel, removeFace, reverseFace } from '@/core/GeometryModel'
 import { getFaceArea } from '@/core/FaceGeometry'
 import type { Vec3 } from '@/types'
 
@@ -137,4 +137,36 @@ test('crossing contours stay editable as linework without covering a concavity',
   expect(across.loopFaceId).toBeNull()
   expect(across.newFaceIds).toHaveLength(0)
   expect(across.model.faces[u.loopFaceId!]).toBe(u.model.faces[u.loopFaceId!])
+})
+
+test('a bent chord preserves the painted face, its winding and intact cutouts on the correct side', () => {
+  const [empty, layerId] = addLayer(createEmptyModel(), 'Profiles')
+  const outer = commitLoop(empty, square(), { layerId })
+  const inner = commitLoop(outer.model, [[4,0,4], [6,0,4], [6,0,6], [4,0,6]])
+  const id = outer.loopFaceId!
+  const base = reverseFace(removeFace(inner.model, inner.loopFaceId!), id)
+  base.faces[id] = { ...base.faces[id], materialId: 'color-red' }
+  const split = commitChain(base, [[0,0,2], [5,0,3], [10,0,2]]).model
+  expect(split.faces[id]).toBeUndefined()
+  const faces = Object.values(split.faces)
+  expect(faces.map(f => getFaceArea(split, f)).sort()).toEqual([25,71])
+  expect(faces.find(f => f.holes?.length)?.holes).toEqual(base.faces[id].holes)
+  for (const f of faces) {
+    expect(f).toMatchObject({ materialId: 'color-red', layerId, reversed: true })
+    expect(f.normal[1]).toBeCloseTo(1)
+  }
+  const crossing = commitChain(base, [[0,0,2], [5,0,5], [10,0,2]]).model
+  expect(Object.values(crossing.faces)).toHaveLength(1)
+  expect(getFaceArea(crossing, crossing.faces[id])).toBe(96)
+})
+
+test('two cuts from the perimeter to an opening produce two notched regions', () => {
+  const shape = commitLoop(createEmptyModel(), square())
+  const inner = commitLoop(shape.model, [[4,0,4], [6,0,4], [6,0,6], [4,0,6]])
+  const empty = removeFace(inner.model, inner.loopFaceId!)
+  const first = commitChain(empty, [[0,0,5],[4,0,5]]).model
+  expect(first.faces[shape.loopFaceId!].holes).toHaveLength(1)
+  const next = commitChain(first, [[6,0,5],[10,0,5]]).model
+  expect(Object.values(next.faces).map(f => getFaceArea(next, f))).toEqual([48,48])
+  expect(Object.values(next.faces).every(f => !f.holes)).toBe(true)
 })

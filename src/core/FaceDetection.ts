@@ -3,10 +3,10 @@
  * Called after any edge addition to check if new faces should be created.
  */
 
-import type { SceneModel } from '@/types'
+import type { Face, SceneModel, Vec3 } from '@/types'
 import {
-  addEdge,
   addFace,
+  appendGeometry,
   findEdge,
   getFacesForVertexPair,
   getVertexPos,
@@ -14,12 +14,11 @@ import {
   splitAllEdgesAtVertex,
 } from './GeometryModel'
 import {
-  arePointsCoplanar, pointInPlanarPolygon, polygonArea, polygonCentroid,
+  arePointsCoplanar, pointInPlanarPolygon, polygonArea, polygonCentroid, polygonNormal,
   vec3Cross, vec3Dot, vec3Length, vec3Negate, vec3Normalize, vec3Sub,
 } from '@/utils/math3d'
-import type { Vec3 } from '@/types'
-import { boundariesIntersect, integrateDrawnFace, resolveLoopPositions } from './FaceGeometry'
-import { canonicalCycleKey, findFaceIdByCycle, getVertexEdgesIndex } from './SpatialIndex'
+import { boundariesIntersect, integrateDrawnFace, loopRelation, overlappingFaces, resolveLoopPositions } from './FaceGeometry'
+import { canonicalCycleKey, edgePairKey, findFaceIdByCycle, getVertexEdgesIndex } from './SpatialIndex'
 
 // Re-export: canonicalCycleKey historically lived here (CommitGeometry and
 // others import it from FaceDetection); the implementation moved to
@@ -40,7 +39,25 @@ export function detectFacesAfterEdge(
   let updatedModel = model
 
   // A planar edge has at most two immediate regions on each supporting plane.
-  const cycles = findCyclesContainingEdge(model, newEdgeV1, newEdgeV2)
+  const cycles: string[][] = []
+  regions: for (const regions of findAdjacentRegions(model, newEdgeV1, newEdgeV2)) {
+    // A completed arc or multi-segment cut can partition a host even when
+    // neither endpoint of its final segment belongs to the outer loop.
+    if (regions.length === 2) {
+      const [a, b] = regions
+      const boundary = pairBoundary(a, b)
+      const candidates = overlappingFaces(model, a.map(id => getVertexPos(model, id)))
+      for (const host of candidates) {
+        if (!hasBoundary(host.vertices, boundary)) continue
+        const split = partitionFace(updatedModel, host, a, b, boundary, newEdgeV1, newEdgeV2)
+        if (split) {
+          updatedModel = split
+          continue regions
+        }
+      }
+    }
+    cycles.push(...regions)
+  }
 
   // Sort smallest cycles first (prefer smaller faces)
   cycles.sort((a, b) => cycleArea(model, a) - cycleArea(model, b))
@@ -48,8 +65,7 @@ export function detectFacesAfterEdge(
   for (const cycle of cycles) {
     const points = cycle.map(id => getVertexPos(updatedModel, id))
     if (findFaceIdByCycle(updatedModel.faces, cycle) !== null) continue
-    // P0.4 hole support: a cycle that would partially re-tile a HOLED face
-    // (chord-chain across it) is skipped — see cycleBlockedByHoledHost.
+    // An unmatched cycle must not cover an opening.
     if (cycleBlockedByHoledHost(updatedModel, cycle, points)) continue
 
     const [newModel] = addFace(updatedModel, cycle, {
@@ -64,11 +80,8 @@ export function detectFacesAfterEdge(
 /**
  * True when the cycle shares at least one vertex with a coplanar face that
  * HAS hole loops and lies inside that face's outer boundary. Such a cycle is
- * a partial re-tiling of the holed face (a chord/chain split): the split
- * path refuses holed faces when a hole would be crossed (splitFaceWithEdge),
- * and creating the covering cycle faces here would stack solid faces over
- * the holes — so those cycles are skipped too. Annotated limitation: the
- * chain-closed region on a holed face stays un-subdivided (loose edges).
+ * a partial re-tiling of the holed face. Complete partitions have already
+ * been handled, so these unmatched cycles could cover an existing opening.
  * Island cycles (no shared vertices) are unaffected.
  */
 function cycleBlockedByHoledHost(model: SceneModel, cycle: string[], points: Vec3[]): boolean {
@@ -99,11 +112,11 @@ function cycleBlockedByHoledHost(model: SceneModel, cycle: string[], points: Vec
  * Enumerating simple graph cycles also finds every union of adjacent regions,
  * stacking larger faces over their subdivisions, and grows exponentially.
  */
-function findCyclesContainingEdge(
+function findAdjacentRegions(
   model: SceneModel,
   v1: string,
   v2: string,
-): string[][] {
+): string[][][] {
   const adjacency = getVertexEdgesIndex(model.edges)
   if ((adjacency.get(v1)?.length ?? 0) < 2 || (adjacency.get(v2)?.length ?? 0) < 2) return []
   if (!findEdge(model, v1, v2)) return []
@@ -191,22 +204,24 @@ function findCyclesContainingEdge(
     return null
   }
 
-  const cycles: string[][] = []
+  const regions: string[][][] = []
   for (const n of planes) {
     if (checksLeft <= 0) break
+    const cycles: string[][] = []
     for (const normal of [n, vec3Negate(n)]) {
       const cycle = walk(normal)
       if (cycle) cycles.push(cycle)
     }
+    if (cycles.length) regions.push(cycles)
   }
-  return cycles
+  return regions
 }
 
 /** Can a drawn perimeter be refilled without covering a subdivision? */
 export function isFaceBoundary(model: SceneModel, loop: string[]): boolean {
   if (loop.length < 3) return false
   const key = canonicalCycleKey(loop)
-  return findCyclesContainingEdge(model, loop[0], loop[1]).some(cycle =>
+  return findAdjacentRegions(model, loop[0], loop[1]).flat().some(cycle =>
     canonicalCycleKey(cycle) === key &&
     !cycleBlockedByHoledHost(model, cycle, cycle.map(id => getVertexPos(model, id))),
   )
@@ -222,81 +237,93 @@ function cycleArea(model: SceneModel, cycle: string[]): number {
 
 // ─── Face Subdivision ────────────────────────────────────────────────────────
 
+/** The shared arc cancels. The remaining edges must be the host perimeter
+ * and any complete cutout boundaries opened into the new regions. */
+function pairBoundary(a: string[], b: string[]): Set<string> {
+  const keys = new Set<string>()
+  for (const loop of [a, b]) {
+    for (let i = 0; i < loop.length; i++) {
+      const key = edgePairKey(loop[i], loop[(i + 1) % loop.length])
+      if (!keys.delete(key)) keys.add(key)
+    }
+  }
+  return keys
+}
+
+function hasBoundary(ids: string[], keys: Set<string>): boolean {
+  return ids.every((v, i) => keys.has(edgePairKey(v, ids[(i + 1) % ids.length])))
+}
+
 /**
- * When a new edge is drawn across an existing face, split the face into two.
- * Returns model with original face removed and two new faces added.
+ * Replace exactly one face with two regions. Intact holes belong wholly to
+ * one region. A cut through an annulus can instead make the full hole
+ * perimeter part of the two outer loops. Reject partial or crossing cuts.
+ * Null means these regions do not describe this host's boundary.
  */
+function partitionFace(
+  model: SceneModel, face: Face, a: string[], b: string[], boundary: Set<string>, v1: string, v2: string,
+): SceneModel | null {
+  let edgeCount = face.vertices.length
+  const original = resolveLoopPositions(model, face.vertices)
+  if (!original) return null
+  let area = polygonArea(original)
+  const intact: string[][] = []
+  for (const hole of face.holes ?? []) {
+    if (!hasBoundary(hole, boundary)) {
+      intact.push(hole)
+      continue
+    }
+    const loop = resolveLoopPositions(model, hole)
+    if (!loop) return model
+    edgeCount += hole.length
+    area -= polygonArea(loop)
+  }
+  if (edgeCount !== boundary.size) return null
+
+  const p = resolveLoopPositions(model, a), q = resolveLoopPositions(model, b)
+  if (!p || !q || !arePointsCoplanar([...p, ...q])) return null
+  const sum = polygonArea(p) + polygonArea(q)
+  if (Math.abs(sum - area) > Math.max(1e-8, area * 1e-7)) return null
+
+  const left: string[][] = [], right: string[][] = []
+  for (const hole of intact) {
+    const points = resolveLoopPositions(model, hole)
+    if (!points) return model
+    if (loopRelation(points, p, face.normal) === 'inside') left.push(hole)
+    else if (loopRelation(points, q, face.normal) === 'inside') right.push(hole)
+    else return model
+  }
+
+  const oriented = (ids: string[], points: Vec3[]) =>
+    vec3Dot(polygonNormal(points), face.normal) < 0 ? [...ids].reverse() : ids
+  const { layerId, materialId, hidden, reversed } = face
+  const attrs = { layerId, materialId, hidden, reversed }
+  const next = appendGeometry(model, add => {
+    add.edge(v1, v2, { layerId })
+    add.face(oriented(a, p), { ...attrs, holes: left })
+    add.face(oriented(b, q), { ...attrs, holes: right })
+  })
+  delete next.faces[face.id]
+  return next
+}
+
+/** Split an existing face by a direct chord between two boundary vertices. */
 export function splitFaceWithEdge(
-  model: SceneModel,
-  faceId: string,
-  splitV1: string,
-  splitV2: string,
+  model: SceneModel, faceId: string, splitV1: string, splitV2: string,
 ): SceneModel {
   const face = model.faces[faceId]
   if (!face) return model
-
-  const verts = face.vertices
-  const idx1 = verts.indexOf(splitV1)
-  const idx2 = verts.indexOf(splitV2)
-
-  if (idx1 === -1 || idx2 === -1) return model
-
-  // Check that the two vertices are not adjacent in the cycle
-  const n = verts.length
-  const fwd = (idx2 - idx1 + n) % n
-  const bwd = (idx1 - idx2 + n) % n
-  if (fwd <= 1 || bwd <= 1) return model
-
-  // Split the vertex loop into two new loops
-  let i1 = idx1, i2 = idx2
-  if (i1 > i2) [i1, i2] = [i2, i1]
-
-  const loop1 = verts.slice(i1, i2 + 1)
-  const loop2 = [...verts.slice(i2), ...verts.slice(0, i1 + 1)]
-
-  // P0.4 hole support: distribute each hole loop to the half that fully
-  // contains it. A chord that would CROSS a hole (the hole is not fully
-  // inside either half) refuses the whole split and keeps the face intact —
-  // splitting the outer loop while a hole straddles the chord would produce
-  // solid faces covering the hole (annotated limitation).
-  const holes1: string[][] = []
-  const holes2: string[][] = []
-  if (face.holes && face.holes.length > 0) {
-    const pts1 = resolveLoopPositions(model, loop1)
-    const pts2 = resolveLoopPositions(model, loop2)
-    if (!pts1 || !pts2) return model
-    const normal = face.normal as Vec3
-    for (const hole of face.holes) {
-      const holePts = resolveLoopPositions(model, hole)
-      if (!holePts) continue // broken loop — drop it with the split
-      if (holePts.every(p => pointInPlanarPolygon(p, pts1, normal))) holes1.push(hole)
-      else if (holePts.every(p => pointInPlanarPolygon(p, pts2, normal))) holes2.push(hole)
-      else return model // chord crosses the hole — refuse the split
-    }
+  const vertices = face.vertices
+  const i = vertices.indexOf(splitV1), j = vertices.indexOf(splitV2)
+  const first = Math.min(i, j), last = Math.max(i, j)
+  if (first < 0 || last - first <= 1 || last - first === vertices.length - 1) return model
+  const a = vertices.slice(first, last + 1)
+  const b = [...vertices.slice(last), ...vertices.slice(0, first + 1)]
+  for (const loop of [a, b]) {
+    const points = resolveLoopPositions(model, loop)
+    if (!points || boundariesIntersect(points, face.normal)) return model
   }
-
-  // Ensure the splitting edge exists in the model
-  let updatedModel = model
-  if (!findEdge(updatedModel, splitV1, splitV2)) {
-    const [m] = addEdge(updatedModel, splitV1, splitV2, { layerId: face.layerId })
-    updatedModel = m
-  }
-
-  // Remove old face
-  const { [faceId]: _, ...faces } = updatedModel.faces
-  updatedModel = { ...updatedModel, faces }
-
-  // Add two new faces (each carrying the holes it contains)
-  if (loop1.length >= 3) {
-    const [m1] = addFace(updatedModel, loop1, { ...face, holes: holes1 })
-    updatedModel = m1
-  }
-  if (loop2.length >= 3) {
-    const [m2] = addFace(updatedModel, loop2, { ...face, holes: holes2 })
-    updatedModel = m2
-  }
-
-  return updatedModel
+  return partitionFace(model, face, a, b, pairBoundary(a, b), splitV1, splitV2) ?? model
 }
 
 // ─── Detect Subdivisions ─────────────────────────────────────────────────────
@@ -340,12 +367,7 @@ function subdivideFaces(model: SceneModel, v1: string, v2: string): SceneModel {
  * Full face detection pass after adding edge (v1, v2).
  * 1. Check for face subdivision (splits existing faces crossed by the new edge)
  * 2. Check for new loop faces (fills closed planar loops)
- * 3. Drop pre-existing faces exactly partitioned by the faces created here
- *    (an open chain — arc/freehand/multi-click line — whose intermediate
- *    vertices are interior to a host face never triggers subdivision; its
- *    closing segment makes cycle detection fill BOTH regions, and without
- *    this cleanup the original full-size host face would survive underneath
- *    and z-fight its own subdivision).
+ * 3. Drop any remaining pre-existing faces exactly tiled by new regions.
  */
 export function runFaceDetection(
   model: SceneModel,
@@ -363,9 +385,8 @@ export function runFaceDetection(
 
   // Step 3: remove any pre-existing face that the faces created by THIS
   // pass exactly tile (strict coplanarity/boundary/area conditions — see
-  // removePartitionedFaces). Subdivision removes its host itself; this
-  // covers the cycle-detection path, where the two region faces of a chord
-  // chain are created while the host face survives.
+  // removePartitionedFaces). Simple chord and paired-region splits already
+  // removed their host and preserved its attributes.
   const newFaceIds = Object.keys(m.faces).filter(id => !split.faces[id])
   if (newFaceIds.length > 1) m = removePartitionedFaces(m, new Set(Object.keys(split.faces)), newFaceIds)
 
@@ -410,9 +431,7 @@ export function removePartitionedFaces(
   for (const fid of preExistingIds) {
     const face = m.faces[fid]
     if (!face) continue
-    // P0.4 hole support: a HOLED face is never re-tiled — its area math
-    // excludes the holes and replacing it with solid tiles would cover them
-    // (splitFaceWithEdge handles holed splits; cycle re-tiling is blocked).
+    // Only partitionFace can safely redistribute or open cutouts.
     if (face.holes && face.holes.length > 0) continue
     if (!face.vertices.every(v => allNewVertexSet.has(v))) continue
 
