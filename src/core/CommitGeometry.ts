@@ -11,9 +11,7 @@
  *   4. runFaceDetection per newly created edge — subdivides any existing
  *      face the segment chords across, and fills the loop's own face when
  *      the last segment closes it
- *   5. fallback addFace when detection produced no face for the loop
- *      (e.g. every loop edge already existed), so a closed loop always
- *      yields a face
+ *   5. refill a pre-existing perimeter only if it bounds a single region
  *   6. cleanup — remove a pre-existing face that the newly created faces
  *      exactly partition, avoiding a stale full-size face stacked under
  *      its own subdivision
@@ -25,11 +23,13 @@ import {
   addFace,
   findEdge,
   getOrCreateVerticesBatch,
+  getVertexPos,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
-import { removePartitionedFaces, runFaceDetection } from './FaceDetection'
+import { isFaceBoundary, removePartitionedFaces, runFaceDetection } from './FaceDetection'
 import { attachIslandFace } from './FaceGeometry'
-import { findFaceIdByCycle } from './SpatialIndex'
+import { findFaceIdByCycle, getVertexEdgesIndex, getVertexGrid, isSpatialIndexingEnabled } from './SpatialIndex'
+import { isPointOnSegment, vec3Dot, vec3Sub } from '@/utils/math3d'
 
 export interface CommitLoopOptions {
   /** Soft flag applied to newly created loop edges (circle/polygon segments). */
@@ -71,7 +71,7 @@ export function commitLoop(
   // one vertices-dict copy for the whole loop.
   const [mv, allIds] = getOrCreateVerticesBatch(m, points)
   m = mv
-  const vertexIds: string[] = []
+  let vertexIds: string[] = []
   for (const vid of allIds) {
     if (vertexIds[vertexIds.length - 1] !== vid) vertexIds.push(vid)
   }
@@ -86,6 +86,7 @@ export function commitLoop(
   for (const vid of vertexIds) {
     m = splitAllEdgesAtVertex(m, vid)
   }
+  vertexIds = includeBoundarySplits(m, vertexIds, true)
 
   // 3 + 4. Add loop edges; run face detection for each newly created edge.
   // Pre-existing edges are reused as-is and skipped for detection — their
@@ -118,11 +119,10 @@ export function commitLoop(
   // intermediate ones, so diff against the final face set).
   let newFaceIds = Object.keys(m.faces).filter(id => !facesBefore.has(id))
 
-  // 5. Guarantee a face for the closed loop. Face detection covers the
-  // normal cases; the fallback handles loops made entirely of pre-existing
-  // edges (no detection ran) or detection bailing out.
+  // 5. All edges may have existed already (no detection ran). Redrawing a
+  // divided perimeter must never stack a second face across the pieces.
   let loopFaceId = findFaceForCycle(m, vertexIds)
-  if (!loopFaceId && vertexIds.length >= 3) {
+  if (!loopFaceId && isFaceBoundary(m, vertexIds)) {
     const [nm, fid] = addFace(m, vertexIds, { layerId: opts.layerId })
     m = nm
     loopFaceId = fid
@@ -145,7 +145,7 @@ export interface CommitChainResult {
   model: SceneModel
   /** Chain vertex ids in order (consecutive duplicates collapsed). */
   vertexIds: string[]
-  /** False when the point list collapsed below two distinct vertices. */
+  /** False when the chain collapsed or all its edges already existed. */
   changed: boolean
 }
 
@@ -167,7 +167,7 @@ export function commitChain(
   // Create/find vertices, collapsing consecutive duplicates (P4.2: batched).
   const [mv, allIds] = getOrCreateVerticesBatch(m, points)
   m = mv
-  const vertexIds: string[] = []
+  let vertexIds: string[] = []
   for (const vid of allIds) {
     if (vertexIds[vertexIds.length - 1] !== vid) vertexIds.push(vid)
   }
@@ -177,6 +177,7 @@ export function commitChain(
   for (const vid of vertexIds) {
     m = splitAllEdgesAtVertex(m, vid)
   }
+  vertexIds = includeBoundarySplits(m, vertexIds, false)
 
   // Add each segment; run face detection on newly created edges only.
   for (let i = 0; i < vertexIds.length - 1; i++) {
@@ -193,13 +194,49 @@ export function commitChain(
     m = runFaceDetection(m, a, b)
   }
 
-  return { model: m, vertexIds, changed: true }
+  return { model: m, vertexIds, changed: m !== model }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/** Find a face whose vertex cycle exactly matches the given cycle.
- *  P4.2: O(1) amortized via the identity-cached face cycle-key map. */
+/**
+ * Reuse a subdivided boundary when redrawing a segment between two existing
+ * junctions. A single spanning edge would overlap the shorter pieces and
+ * leave a second route around the same face.
+ */
+function includeBoundarySplits(model: SceneModel, ids: string[], closed: boolean): string[] {
+  const adjacency = getVertexEdgesIndex(model.edges)
+  if (!adjacency.size) return ids
+  const result: string[] = []
+  for (let i = 0; i < ids.length; i++) {
+    const a = ids[i]
+    result.push(a)
+    if (!closed && i + 1 === ids.length) break
+    const b = ids[(i + 1) % ids.length]
+    if (!adjacency.has(a) || !adjacency.has(b) || findEdge(model, a, b)) continue
+    const p = getVertexPos(model, a)
+    const q = getVertexPos(model, b)
+    const delta = vec3Sub(q, p)
+    const lengthSq = vec3Dot(delta, delta)
+    const eps = 1e-4
+    const candidates = isSpatialIndexingEnabled()
+      ? getVertexGrid(model.vertices).queryBox(
+          Math.min(p[0], q[0]) - eps, Math.min(p[1], q[1]) - eps, Math.min(p[2], q[2]) - eps,
+          Math.max(p[0], q[0]) + eps, Math.max(p[1], q[1]) + eps, Math.max(p[2], q[2]) + eps,
+        )
+      : Object.values(model.vertices)
+    const splits: { id: string; along: number }[] = []
+    for (const { id, x, y, z } of candidates) {
+      if (id === a || id === b || !adjacency.has(id)) continue
+      const along = vec3Dot(delta, vec3Sub([x,y,z], p))
+      if (along > 0 && along < lengthSq && isPointOnSegment([x,y,z], p, q, eps)) splits.push({ id, along })
+    }
+    for (const split of splits.sort((l, r) => l.along - r.along)) result.push(split.id)
+  }
+  return result
+}
+
+/** Find a face whose vertex cycle exactly matches the given cycle. */
 function findFaceForCycle(model: SceneModel, cycle: string[]): string | null {
   return findFaceIdByCycle(model.faces, cycle)
 }
