@@ -119,6 +119,32 @@ test('partial selection partitions only the open copy and releases its private b
   expect(disposeShared).toHaveBeenCalledOnce()
 })
 
+test('stationary sorted faces retain composed world matrices until an instance moves', () => {
+  const { model, sync } = fixture(4, 2)
+  sync.scene.matrixAutoUpdate = false // ViewportRenderer keeps a fixed world origin
+  sync.setRenderStyle('xray')
+  sync.sync(model, new Set())
+  const mesh = fronts(sync, 'copy1')[0]
+  // Query independently of the WebGL render loop to exercise initial transforms.
+  expect(new THREE.Box3().setFromObject(sync.instanceGroup).max.x).toBe(107)
+  const first = mesh.matrixWorld.clone()
+  expect(first.elements[12]).toBe(100)
+  expect(mesh.children[0].matrixWorld.equals(first)).toBe(true)
+  sync.scene.updateMatrixWorld()
+  const compose = vi.spyOn(mesh.matrixWorld, 'multiplyMatrices')
+  sync.scene.updateMatrixWorld()
+  expect(compose).not.toHaveBeenCalled()
+
+  const copy1 = { ...model.componentInstances.copy1, transform: new THREE.Matrix4().makeTranslation(200, 5, 1).toArray() }
+  sync.sync({ ...model, componentInstances: { ...model.componentInstances, copy1 } }, new Set())
+  sync.scene.updateMatrixWorld()
+  const moved = fronts(sync, 'copy1')[0]
+  expect(moved.matrixWorld.toArray()).toEqual(copy1.transform)
+  expect(moved.children[0].matrixWorld.toArray()).toEqual(copy1.transform)
+  expect(moved.geometry).toBe(mesh.geometry)
+  sync.dispose()
+})
+
 test('color changes reuse buffers, UV changes invalidate, and translucent materials remain depth-sortable', () => {
   const { model, sync } = fixture()
   sync.sync(model, new Set())

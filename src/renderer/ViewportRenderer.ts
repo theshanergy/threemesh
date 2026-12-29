@@ -77,6 +77,9 @@ export class ViewportRenderer {
 
 		// Scene
 		this.scene = new THREE.Scene()
+		// The world origin never moves. Re-composing this identity matrix
+		// forces every descendant's world transform to refresh on each orbit.
+		this.scene.matrixAutoUpdate = false
 		this.setupBackground()
 		this.setupLights()
 

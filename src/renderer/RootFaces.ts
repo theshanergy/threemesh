@@ -169,6 +169,8 @@ export class RootFaces {
 			const [a, b] = this.materials(face, model, false, inputs.dimmed || face.hidden)
 			const front = new THREE.Mesh(batch.geometry, a)
 			const back = new THREE.Mesh(batch.geometry, b)
+			// Root page coordinates are already in world space.
+			front.matrixAutoUpdate = back.matrixAutoUpdate = false
 			front.castShadow = front.receiveShadow = true
 			front.add(back)
 			this.group.add(front)

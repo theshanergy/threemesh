@@ -348,6 +348,7 @@ export class SceneSync {
 		// Groups
 		this.faceGroup = new THREE.Group()
 		this.faceGroup.name = 'faces'
+		this.faceGroup.matrixAutoUpdate = false
 		this.rootFaces = new RootFaces(this.faceGroup, (face, model, selected, dimmed) => {
 			if (dimmed && !selected) return [this.dimmedMaterial, this.dimmedBackMaterial]
 			return [this.getFaceMaterial(face, model, selected), this.getBackFaceMaterial(selected, model, face.layerId)]
@@ -356,6 +357,7 @@ export class SceneSync {
 		this.edgeGroup.name = 'edges'
 		this.instanceGroup = new THREE.Group()
 		this.instanceGroup.name = 'instances'
+		this.instanceGroup.matrixAutoUpdate = false
 		this.guideGroup = new THREE.Group()
 		this.guideGroup.name = 'guides'
 		this.sectionGroup = new THREE.Group()
@@ -819,6 +821,10 @@ export class SceneSync {
 			mesh.userData = { ...metadata, type: 'instance_face', face }
 			const backMesh = new THREE.Mesh(geometry, backMaterial)
 			backMesh.userData = { ...metadata, type: 'instance_face_back' }
+			// The instance group owns the transform. Initialize both world
+			// matrices even if bounds are queried before the first render.
+			mesh.matrixAutoUpdate = backMesh.matrixAutoUpdate = false
+			mesh.matrixWorldNeedsUpdate = backMesh.matrixWorldNeedsUpdate = true
 			mesh.add(backMesh)
 			group.add(mesh)
 		}
