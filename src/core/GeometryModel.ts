@@ -326,9 +326,22 @@ export function removeFace(model: SceneModel, id: string): SceneModel {
 }
 
 export function setFaceMaterial(model: SceneModel, faceId: string, materialId: string | null): SceneModel {
-  const face = model.faces[faceId]
-  if (!face) return model
-  return { ...model, faces: { ...model.faces, [faceId]: { ...face, materialId } } }
+  return setFacesMaterial(model, [faceId], materialId)
+}
+
+/** A material edit is independent of the coordinate frame. Update the stored
+ * root or definition directly, sharing every untouched face, vertex and edge. */
+export function setFacesMaterial<T extends Pick<SceneModel, 'faces'>>(
+  geometry: T, faceIds: Iterable<string>, materialId: string | null,
+): T {
+  let faces = geometry.faces
+  for (const id of faceIds) {
+    const face = faces[id]
+    if (!face || face.id !== id || face.materialId === materialId) continue
+    if (faces === geometry.faces) faces = { ...faces }
+    faces[id] = { ...face, materialId }
+  }
+  return faces === geometry.faces ? geometry : { ...geometry, faces }
 }
 
 export function updateFaceNormal(model: SceneModel, faceId: string): SceneModel {
