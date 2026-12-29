@@ -13,6 +13,7 @@
 
 import type { DefinitionGeometry, SceneModel } from '@/types'
 import { useSceneStore } from '@/store/sceneStore'
+import { layerCounts } from './entityCounts'
 import { withEditContext } from './EditContext'
 import {
 	garbageCollectDefinitions,
@@ -34,16 +35,7 @@ export function getDefaultLayerId(model: SceneModel): string {
 
 /** Count entities carrying a layer across root + all definitions + annotations. */
 export function countLayerEntities(model: SceneModel, layerId: string): number {
-	let count = 0
-	const countGeo = (geo: Pick<DefinitionGeometry, 'edges' | 'faces' | 'instances'>) => {
-		for (const f of Object.values(geo.faces)) if (f.layerId === layerId) count++
-		for (const e of Object.values(geo.edges)) if (e.layerId === layerId) count++
-		for (const i of Object.values(geo.instances ?? {})) if (i.layerId === layerId) count++
-	}
-	countGeo({ edges: model.edges, faces: model.faces, instances: model.componentInstances })
-	for (const def of Object.values(model.componentDefinitions)) countGeo(def.geometry)
-	for (const a of Object.values(model.annotations ?? {})) if (a.layerId === layerId) count++
-	return count
+	return layerCounts(model).get(layerId) ?? 0
 }
 
 // ─── Pure Mutations ──────────────────────────────────────────────────────────

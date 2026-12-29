@@ -1,10 +1,10 @@
-import React, { useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { Upload, Plus, MousePointer2, Trash2, Box } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
 import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { Modal } from '@/components/Modal'
 import { useSceneStore } from '@/store/sceneStore'
-import { countDefinitionInstances } from '@/core/EditContext'
+import { definitionCounts } from '@/core/entityCounts'
 import { placeDefinitionInstance, deleteDefinitionWithInstances, selectDefinitionInstances } from '@/core/Components'
 import { getDefinitionThumbnail } from '@/core/componentThumbnails'
 import { purgeUnused } from '@/core/ModelInfo'
@@ -112,14 +112,13 @@ const DefinitionRow: React.FC<{
 
 export const ComponentsPanel: React.FC = () => {
 	const model = useSceneStore((s) => s.model)
-	// Keep counts/thumbnails live while the panel is open.
-	useSceneStore((s) => s.modelVersion)
 	const [deleteTarget, setDeleteTarget] = useState<ComponentDefinition | null>(null)
 
-	const defs = Object.values(model.componentDefinitions)
+	const { componentDefinitions, componentInstances } = model
+	const counts = useMemo(() => definitionCounts({ componentDefinitions, componentInstances }), [componentDefinitions, componentInstances])
+	const defs = Object.values(componentDefinitions)
 	const components = defs.filter((d) => !d.isGroup)
 	const groups = defs.filter((d) => d.isGroup)
-	const counts = new Map(defs.map((d) => [d.id, countDefinitionInstances(model, d.id)]))
 
 	const requestDelete = (def: ComponentDefinition) => {
 		if ((counts.get(def.id) ?? 0) === 0) {

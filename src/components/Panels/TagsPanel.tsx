@@ -1,10 +1,11 @@
-import React, { useRef, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import { Plus, Eye, EyeOff, Lock, Unlock, Trash2 } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
 import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { Modal } from '@/components/Modal'
 import { useSceneStore } from '@/store/sceneStore'
-import { countLayerEntities, deleteTag, getDefaultLayerId } from '@/core/Layers'
+import { deleteTag, getDefaultLayerId } from '@/core/Layers'
+import { layerCounts } from '@/core/entityCounts'
 import type { Layer } from '@/types'
 
 /**
@@ -14,14 +15,18 @@ import type { Layer } from '@/types'
  * reassign-vs-delete-entities choice (tiny modal on the Modal shell).
  */
 export const TagsPanel: React.FC = () => {
-	const layers = useSceneStore((s) => s.model.layers)
-	const activeLayerId = useSceneStore((s) => s.model.activeLayerId)
 	const model = useSceneStore((s) => s.model)
+	const { layers, activeLayerId, faces, edges, componentDefinitions, componentInstances, annotations } = model
+	const counts = useMemo(
+		() => layerCounts({ faces, edges, componentDefinitions, componentInstances, annotations }),
+		[faces, edges, componentDefinitions, componentInstances, annotations],
+	)
 	const [addingNew, setAddingNew] = useState(false)
 	const [newName, setNewName] = useState('')
 	const [renamingId, setRenamingId] = useState<string | null>(null)
 	const [renameDraft, setRenameDraft] = useState('')
 	const [deleteTarget, setDeleteTarget] = useState<Layer | null>(null)
+	const deleteCount = deleteTarget ? counts.get(deleteTarget.id) ?? 0 : 0
 	// Color at picker-open time, so one history entry lands per pick session.
 	const colorSession = useRef<{ id: string; initial: string } | null>(null)
 
@@ -50,7 +55,7 @@ export const TagsPanel: React.FC = () => {
 	]
 
 	const requestDelete = (layer: Layer) => {
-		if (countLayerEntities(model, layer.id) === 0) {
+		if (!counts.has(layer.id)) {
 			// Unused tag — delete straight away, no dialog.
 			useSceneStore.getState().removeLayerAction(layer.id)
 			useSceneStore.getState().pushToHistory('Delete Tag')
@@ -118,7 +123,7 @@ export const TagsPanel: React.FC = () => {
 			{layerList.map((layer) => {
 				const isActive = layer.id === activeLayerId
 				const isDefault = layer.id === defaultLayerId
-				const count = countLayerEntities(model, layer.id)
+				const count = counts.get(layer.id) ?? 0
 				return (
 					<div
 						key={layer.id}
@@ -231,8 +236,7 @@ export const TagsPanel: React.FC = () => {
 				<Modal title={`Delete Tag "${deleteTarget.name}"`} onClose={() => setDeleteTarget(null)} widthClass='w-80'>
 					<div className='px-4 py-4 space-y-3'>
 						<p className='text-xs text-text-main leading-relaxed'>
-							{countLayerEntities(model, deleteTarget.id)} entit{countLayerEntities(model, deleteTarget.id) === 1 ? 'y' : 'ies'} use
-							this tag. What should happen to them?
+							{deleteCount} {deleteCount === 1 ? 'entity uses' : 'entities use'} this tag. Choose what happens when you delete it.
 						</p>
 						<div className='flex flex-col gap-2'>
 							<button
