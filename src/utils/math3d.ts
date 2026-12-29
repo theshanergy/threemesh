@@ -321,28 +321,27 @@ export function triangulateWithHoles(outer: Vec3[], holes: Vec3[][], normal?: Ve
 }
 
 /**
- * Point-in-polygon by crossing parity for a planar polygon in 3D. The point
- * is assumed to lie (approximately) on the polygon's plane; both are
- * projected into the plane basis before the 2D parity test. Handles concave
- * polygons. Points exactly ON the boundary are not guaranteed either way.
+ * Crossing parity in the dominant projection handles concave polygons of
+ * either winding. Picking includes the boundary. Existing containment tests
+ * can leave the default half-open boundary convention in place.
  */
-export function pointInPlanarPolygon(point: Vec3, polygon: Vec3[], normal: Vec3): boolean {
+export function pointInPlanarPolygon(point: Vec3, polygon: Vec3[], normal: Vec3, includeBoundary = false): boolean {
   if (polygon.length < 3) return false
-  const { xAxis, yAxis } = buildPlaneAxes(normal)
-  const origin = polygon[0]
-  const px = vec3Dot(vec3Sub(point, origin), xAxis)
-  const py = vec3Dot(vec3Sub(point, origin), yAxis)
+  const x = Math.abs(normal[0]), y = Math.abs(normal[1]), z = Math.abs(normal[2])
+  const drop = x >= y && x >= z ? 0 : y >= z ? 1 : 2
+  const u = (drop + 1) % 3, v = (drop + 2) % 3
+  const px = point[u], py = point[v]
   let inside = false
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const di = vec3Sub(polygon[i], origin)
-    const dj = vec3Sub(polygon[j], origin)
-    const xi = vec3Dot(di, xAxis)
-    const yi = vec3Dot(di, yAxis)
-    const xj = vec3Dot(dj, xAxis)
-    const yj = vec3Dot(dj, yAxis)
-    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
-      inside = !inside
+    const a = polygon[j], b = polygon[i]
+    const dx = b[u] - a[u], dy = b[v] - a[v]
+    if (includeBoundary) {
+      const epsilon = 1e-8
+      if (Math.abs(dx * (py - a[v]) - dy * (px - a[u])) <= epsilon * (Math.abs(dx) + Math.abs(dy)) &&
+        px >= Math.min(a[u], b[u]) - epsilon && px <= Math.max(a[u], b[u]) + epsilon &&
+        py >= Math.min(a[v], b[v]) - epsilon && py <= Math.max(a[v], b[v]) + epsilon) return true
     }
+    if ((a[v] > py) !== (b[v] > py) && px < a[u] + (py - a[v]) * dx / dy) inside = !inside
   }
   return inside
 }

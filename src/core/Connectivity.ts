@@ -9,7 +9,7 @@
  */
 
 import type { Edge, Face, SceneModel } from '@/types'
-import { isEntitySelectable } from './InferenceEngine'
+import { isEntitySelectable, isHiddenGeometryPickable } from './InferenceEngine'
 import { buildEdgeFaceMap, edgeKey } from './SoftenEdges'
 
 /** All vertex ids a face references: outer loop plus hole rings. */
@@ -93,6 +93,8 @@ let surfaceCache: {
   edges: Record<string, Edge>
   edgeFaces: Map<string, string[]>
   softByKey: Map<string, boolean>
+  layers: SceneModel['layers']
+  hidden: boolean
   byFace: Map<string, string[]>
 } | null = null
 
@@ -114,7 +116,7 @@ function* faceBoundaryKeys(face: Face): Generator<string> {
  */
 export function surfaceFaceIds(model: SceneModel, faceId: string): string[] {
   const seed = model.faces[faceId]
-  if (!seed) return [faceId]
+  if (!seed || !isEntitySelectable(model, faceId)) return []
 
   if (!surfaceCache || surfaceCache.faces !== model.faces || surfaceCache.edges !== model.edges) {
     const softByKey = new Map<string, boolean>()
@@ -126,8 +128,16 @@ export function surfaceFaceIds(model: SceneModel, faceId: string): string[] {
       edges: model.edges,
       edgeFaces: buildEdgeFaceMap(model),
       softByKey,
+      layers: model.layers,
+      hidden: isHiddenGeometryPickable(),
       byFace: new Map(),
     }
+  }
+  // Visibility changes invalidate the flood results but not adjacency.
+  if (surfaceCache.layers !== model.layers || surfaceCache.hidden !== isHiddenGeometryPickable()) {
+    surfaceCache.layers = model.layers
+    surfaceCache.hidden = isHiddenGeometryPickable()
+    surfaceCache.byFace.clear()
   }
   const cached = surfaceCache.byFace.get(faceId)
   if (cached) return cached

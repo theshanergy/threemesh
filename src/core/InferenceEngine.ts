@@ -25,18 +25,14 @@ import {
 	pointInPlanarPolygon,
 } from '@/utils/math3d'
 import { getModelAxes } from './Axes'
-import { getVertexPos, getFaceVertexPositions, GUIDE_EXTENT } from './GeometryModel'
-import { getFaceHoleLoops } from './FaceGeometry'
-import { makePointTransformer, IDENTITY_MAT4 } from './GroupOperations'
-import { polygonNormal } from '@/utils/math3d'
-import {
-	FULL_SCAN_LIMIT,
-	ScreenBucketIndex,
-	edgesNearPoint,
-	isSpatialIndexingEnabled,
-	type ScreenBucketQuery,
-} from './SpatialIndex'
-import type { Face } from '@/types'
+import { getVertexPos, GUIDE_EXTENT } from './GeometryModel'
+import { FULL_SCAN_LIMIT, edgesNearPoint, isSpatialIndexingEnabled } from './SpatialIndex'
+import { clearSnapPlacements, SnapQuery, type SnapGeometry, type SnapEdge, type SnapFace } from './SnapIndex'
+
+let sectionCuts = true
+export function setPickingSectionCuts(enabled: boolean): void {
+	sectionCuts = enabled
+}
 
 // ─── Hidden Geometry Visibility (P2.11) ──────────────────────────────────────
 // View → Hidden Geometry: while on, soft and hidden edges are pickable and
@@ -107,410 +103,15 @@ export function collectSelectableIds(model: SceneModel): string[] {
 	].filter(id => isEntitySelectable(model, id))
 }
 
-// ─── Instance World Geometry ─────────────────────────────────────────────────
-
-interface InstanceWorldGeometry {
-	instanceId: string
-	vertices: Vec3[]
-	edges: Array<[Vec3, Vec3]>
-	faces: Array<{ points: Vec3[]; normal: Vec3; holes: Vec3[][] }>
-}
-
-/**
- * Compute world-space geometry for every visible component instance
- * (definition geometry transformed by the instance matrix, recursing into
- * nested child instances with composed transforms). All geometry of a
- * top-level instance — including its descendants — is attributed to the
- * TOP-LEVEL instance id, so instances behave as closed objects from the
- * perspective of the current context.
- */
-function collectInstanceWorldGeometry(model: SceneModel): InstanceWorldGeometry[] {
-	const result: InstanceWorldGeometry[] = []
-	for (const instance of Object.values(model.componentInstances)) {
-		// Hidden instances are pick/snap candidates only while View → Hidden
-		// Geometry is on (P3.4 — consistent with hidden edge handling).
-		if (instance.hidden && !hiddenGeometryPickable) continue
-		const layer = model.layers[instance.layerId]
-		if (layer && !layer.visible) continue
-		const acc: InstanceWorldGeometry = { instanceId: instance.id, vertices: [], edges: [], faces: [] }
-		appendInstanceWorldGeometry(model, instance, IDENTITY_MAT4, acc, 0)
-		if (acc.vertices.length > 0 || acc.edges.length > 0 || acc.faces.length > 0) {
-			result.push(acc)
-		}
-	}
-	return result
-}
-
-function appendInstanceWorldGeometry(
-	model: SceneModel,
-	instance: { definitionId: string; transform: number[]; hidden: boolean },
-	parentTransform: number[],
-	acc: InstanceWorldGeometry,
-	depth: number,
-): void {
-	if (depth > 32) return
-	const def = model.componentDefinitions[instance.definitionId]
-	if (!def) return
-
-	const matrix = new THREE.Matrix4()
-		.fromArray(parentTransform)
-		.multiply(new THREE.Matrix4().fromArray(instance.transform))
-	const transform = matrix.toArray()
-	const xform = makePointTransformer(transform)
-
-	// Visibility guards (mirror raycastModelAll): hidden edges/faces and edges/
-	// faces on hidden layers inside the definition are not snap candidates. A
-	// vertex is kept only while a visible edge/face references it (isolated,
-	// never-referenced vertices stay snappable).
-	const layerVisible = (layerId: string): boolean => {
-		const layer = model.layers[layerId]
-		return !layer || layer.visible
-	}
-	const refAny = new Set<string>()
-	const refVisible = new Set<string>()
-	for (const e of Object.values(def.geometry.edges)) {
-		refAny.add(e.v1)
-		refAny.add(e.v2)
-		if (!edgeExcluded(e) && layerVisible(e.layerId)) {
-			refVisible.add(e.v1)
-			refVisible.add(e.v2)
-		}
-	}
-	for (const f of Object.values(def.geometry.faces)) {
-		const visible = (!f.hidden || hiddenGeometryPickable) && layerVisible(f.layerId)
-		for (const vid of f.vertices) {
-			refAny.add(vid)
-			if (visible) refVisible.add(vid)
-		}
-	}
-
-	const worldPos = new Map<string, Vec3>()
-	for (const v of Object.values(def.geometry.vertices)) {
-		const p = xform([v.x, v.y, v.z])
-		worldPos.set(v.id, p)
-		if (refVisible.has(v.id) || !refAny.has(v.id)) acc.vertices.push(p)
-	}
-
-	for (const e of Object.values(def.geometry.edges)) {
-		if (edgeExcluded(e) || !layerVisible(e.layerId)) continue
-		const v1 = worldPos.get(e.v1)
-		const v2 = worldPos.get(e.v2)
-		if (v1 && v2) acc.edges.push([v1, v2])
-	}
-
-	for (const f of Object.values(def.geometry.faces)) {
-		if ((f.hidden && !hiddenGeometryPickable) || !layerVisible(f.layerId)) continue
-		if (f.vertices.length < 3) continue
-		const points: Vec3[] = []
-		let ok = true
-		for (const vid of f.vertices) {
-			const p = worldPos.get(vid)
-			if (!p) { ok = false; break }
-			points.push(p)
-		}
-		if (!ok) continue
-		// Recompute the normal from world points (transform-aware).
-		const normal = polygonNormal(points)
-		const lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
-		if (lenSq < 0.5) continue
-		// Hole loops transformed to world space too (P0.4) — instance face
-		// picks fall through holes like root faces. Broken loops are skipped.
-		const holes: Vec3[][] = []
-		for (const loop of f.holes ?? []) {
-			if (loop.length < 3) continue
-			const hpts: Vec3[] = []
-			let hok = true
-			for (const vid of loop) {
-				const p = worldPos.get(vid)
-				if (!p) { hok = false; break }
-				hpts.push(p)
-			}
-			if (hok) holes.push(hpts)
-		}
-		acc.faces.push({ points, normal, holes })
-	}
-
-	for (const child of Object.values(def.geometry.instances ?? {})) {
-		if ((child.hidden && !hiddenGeometryPickable) || !layerVisible(child.layerId)) continue
-		appendInstanceWorldGeometry(model, child, transform, acc, depth + 1)
-	}
-}
-
-// ─── Snap Geometry Cache (P4.2) ──────────────────────────────────────────────
-// Per-model snapshot of everything the per-mousemove loops in computeInference
-// and raycastModelAll used to recompute from scratch on every event: resolved
-// vertex positions, visible-edge segments, face polygons with bounding boxes,
-// and recursively-collected instance world geometry with bounding spheres.
-// Cached in a WeakMap keyed by the (focus) model object — models are immutable
-// and getFocusModel is memoized (P4.2), so the cache rebuilds once per
-// OPERATION, not per mousemove. hiddenGeometryPickable is part of the key.
-//
-// Above FULL_SCAN_LIMIT entities a screen-space bucket index (rebuilt per
-// camera pose) prefilters candidates near the cursor; below it the exact
-// loops sweep all entries — bit-identical to the pre-P4.2 full scans.
-
-interface CachedPoint {
-	id: string
-	pos: Vec3
-	/** Passes computeInference's referenced-but-invisible vertex filter. */
-	inferEligible: boolean
-	isInstance: boolean
-}
-
-interface CachedEdge {
-	id: string
-	a: Vec3
-	b: Vec3
-	layerVisible: boolean
-	layerLocked: boolean
-	isInstance: boolean
-}
-
-interface CachedFace {
-	face: Face
-	points: Vec3[]
-	/** Resolved hole-loop positions (P0.4) — ray hits inside fall through. */
-	holes: Vec3[][]
-	min: Vec3
-	max: Vec3
-	layerVisible: boolean
-	layerLocked: boolean
-}
-
-interface CachedInstanceGeometry extends InstanceWorldGeometry {
-	center: Vec3
-	radius: number
-}
-
-interface SnapCache {
-	hiddenFlag: boolean
-	/** Model vertices (ALL of them — raycast tests every vertex) followed by
-	 *  instance world vertices. */
-	points: CachedPoint[]
-	/** Model edges (dangling/excluded filtered) followed by instance edges. */
-	edges: CachedEdge[]
-	/** Entries [0, modelEdgeCount) of `edges` are model edges. */
-	modelEdgeCount: number
-	faces: CachedFace[]
-	instances: CachedInstanceGeometry[]
-	entityCount: number
-	/** Lazy: unique visible-edge directions → member indices (parallel inference cap). */
-	dirGroups: Array<{ members: number[] }> | null
-	/** Lazy: model edge id → index into `edges` (perpendicular reference lookup). */
-	edgeIndexById: Map<string, number> | null
-	screen: ScreenBucketIndex | null
-	screenKey: number[] | null
-}
-
-const snapCacheMap = new WeakMap<SceneModel, SnapCache>()
-
-function buildSnapCache(model: SceneModel): SnapCache {
-	const layerVisible = (layerId: string): boolean => {
-		const layer = model.layers[layerId]
-		return !layer || layer.visible
-	}
-
-	// Edge pass — mirrors the legacy visEdges construction exactly (refAny
-	// before the exclusion check, refVisible only for visible resolved edges).
-	const refAny = new Set<string>()
-	const refVisible = new Set<string>()
-	const edges: CachedEdge[] = []
-	for (const edge of Object.values(model.edges)) {
-		refAny.add(edge.v1)
-		refAny.add(edge.v2)
-		if (edgeExcluded(edge)) continue
-		let a: Vec3, b: Vec3
-		try {
-			a = getVertexPos(model, edge.v1)
-			b = getVertexPos(model, edge.v2)
-		} catch {
-			continue
-		}
-		const lv = layerVisible(edge.layerId)
-		if (lv) {
-			refVisible.add(edge.v1)
-			refVisible.add(edge.v2)
-		}
-		edges.push({ id: edge.id, a, b, layerVisible: lv, layerLocked: layerLocked(model, edge.layerId), isInstance: false })
-	}
-
-	// Face pass — vertex-reference visibility (legacy uses !face.hidden here,
-	// NOT the hidden-geometry flag; preserved) + resolved polygons with padded
-	// bounding boxes for the ray slab prefilter.
-	const faces: CachedFace[] = []
-	for (const face of Object.values(model.faces)) {
-		const visible = !face.hidden && layerVisible(face.layerId)
-		for (const vid of face.vertices) {
-			refAny.add(vid)
-			if (visible) refVisible.add(vid)
-		}
-		let points: Vec3[]
-		try {
-			points = getFaceVertexPositions(model, face)
-		} catch {
-			continue
-		}
-		const min: Vec3 = [Infinity, Infinity, Infinity]
-		const max: Vec3 = [-Infinity, -Infinity, -Infinity]
-		for (const p of points) {
-			for (let i = 0; i < 3; i++) {
-				if (p[i] < min[i]) min[i] = p[i]
-				if (p[i] > max[i]) max[i] = p[i]
-			}
-		}
-		for (let i = 0; i < 3; i++) {
-			min[i] -= 1e-6
-			max[i] += 1e-6
-		}
-		faces.push({
-			face,
-			points,
-			holes: getFaceHoleLoops(model, face).points,
-			min,
-			max,
-			layerVisible: layerVisible(face.layerId),
-			layerLocked: layerLocked(model, face.layerId),
-		})
-	}
-
-	const points: CachedPoint[] = []
-	for (const v of Object.values(model.vertices)) {
-		points.push({
-			id: v.id,
-			pos: [v.x, v.y, v.z],
-			inferEligible: !(refAny.has(v.id) && !refVisible.has(v.id)),
-			isInstance: false,
-		})
-	}
-
-	// Instance world geometry + bounding spheres.
-	const instances: CachedInstanceGeometry[] = []
-	for (const inst of collectInstanceWorldGeometry(model)) {
-		const min: Vec3 = [Infinity, Infinity, Infinity]
-		const max: Vec3 = [-Infinity, -Infinity, -Infinity]
-		const extend = (p: Vec3): void => {
-			for (let i = 0; i < 3; i++) {
-				if (p[i] < min[i]) min[i] = p[i]
-				if (p[i] > max[i]) max[i] = p[i]
-			}
-		}
-		for (const p of inst.vertices) extend(p)
-		for (const [a, b] of inst.edges) {
-			extend(a)
-			extend(b)
-		}
-		for (const f of inst.faces) for (const p of f.points) extend(p)
-		let center: Vec3 = [0, 0, 0]
-		let radius = 0
-		if (min[0] !== Infinity) {
-			center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2]
-			const dx = max[0] - center[0]
-			const dy = max[1] - center[1]
-			const dz = max[2] - center[2]
-			radius = Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-6
-		}
-		instances.push({ ...inst, center, radius })
-	}
-
-	for (const inst of instances) {
-		for (const pos of inst.vertices) {
-			points.push({ id: inst.instanceId, pos, inferEligible: true, isInstance: true })
-		}
-	}
-	const modelEdgeCount = edges.length
-	for (const inst of instances) {
-		for (const [a, b] of inst.edges) {
-			edges.push({ id: inst.instanceId, a, b, layerVisible: true, layerLocked: false, isInstance: true })
-		}
-	}
-
-	return {
-		hiddenFlag: hiddenGeometryPickable,
-		points,
-		edges,
-		modelEdgeCount,
-		faces,
-		instances,
-		entityCount: points.length + edges.length,
-		dirGroups: null,
-		edgeIndexById: null,
-		screen: null,
-		screenKey: null,
-	}
-}
-
-function getSnapCache(model: SceneModel): SnapCache {
-	let cache = snapCacheMap.get(model)
-	if (!cache || cache.hiddenFlag !== hiddenGeometryPickable) {
-		cache = buildSnapCache(model)
-		snapCacheMap.set(model, cache)
-	}
-	return cache
-}
-
-/** Fingerprint of the projection state the screen buckets were built for. */
-function cameraKey(camera: THREE.Camera, w: number, h: number): number[] {
-	const key: number[] = []
-	const a = camera.matrixWorldInverse.elements
-	const b = camera.projectionMatrix.elements
-	for (let i = 0; i < 16; i++) key.push(a[i])
-	for (let i = 0; i < 16; i++) key.push(b[i])
-	key.push(w, h)
-	return key
-}
-
-function keysEqual(a: number[], b: number[]): boolean {
-	if (a.length !== b.length) return false
-	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
-	return true
-}
-
-function ensureScreenIndex(cache: SnapCache, camera: THREE.Camera, w: number, h: number): ScreenBucketIndex {
-	const key = cameraKey(camera, w, h)
-	if (cache.screen && cache.screenKey && keysEqual(cache.screenKey, key)) return cache.screen
-
-	const si = new ScreenBucketIndex(w, h)
-	for (let i = 0; i < cache.points.length; i++) {
-		const [sx, sy] = worldToScreenUtil(cache.points[i].pos, camera, w, h)
-		si.addPoint(i, sx, sy)
-	}
-
-	// Perspective projection flips across the camera plane, so a 2D segment
-	// between projected endpoints is only valid when both endpoints are
-	// strictly in front — otherwise the edge goes to the overflow list.
-	// Point/midpoint projections use the same formula at build and query time,
-	// so mirrored behind-camera projections stay self-consistent.
-	const persp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera === true
-	const inv = camera.matrixWorldInverse.elements
-	const viewZ = (p: Vec3): number => inv[2] * p[0] + inv[6] * p[1] + inv[10] * p[2] + inv[14]
-	for (let i = 0; i < cache.edges.length; i++) {
-		const e = cache.edges[i]
-		const mid = midpoint(e.a, e.b)
-		const [mx, my] = worldToScreenUtil(mid, camera, w, h)
-		si.addMid(i, mx, my)
-		if (persp && (viewZ(e.a) > -1e-3 || viewZ(e.b) > -1e-3)) {
-			si.addSegmentOverflow(i)
-		} else {
-			const [ax, ay] = worldToScreenUtil(e.a, camera, w, h)
-			const [bx, by] = worldToScreenUtil(e.b, camera, w, h)
-			si.addSegment(i, ax, ay, bx, by)
-		}
-	}
-	cache.screen = si
-	cache.screenKey = key
-	return si
-}
-
 /**
  * Lazy per-cache grouping of visible model edges by quantized unit direction
  * (sign-canonicalized) — the P4.2 candidate cap for parallel inference.
  */
-function getDirectionGroups(cache: SnapCache): Array<{ members: number[] }> {
+function getDirectionGroups(cache: SnapGeometry): Array<{ members: number[] }> {
 	if (cache.dirGroups) return cache.dirGroups
 	const groups = new Map<string, { members: number[] }>()
-	for (let i = 0; i < cache.modelEdgeCount; i++) {
+	for (let i = 0; i < cache.edges.length; i++) {
 		const e = cache.edges[i]
-		if (!e.layerVisible) continue
 		let dx = e.b[0] - e.a[0]
 		let dy = e.b[1] - e.a[1]
 		let dz = e.b[2] - e.a[2]
@@ -535,98 +136,13 @@ function getDirectionGroups(cache: SnapCache): Array<{ members: number[] }> {
 }
 
 /** Lazy model-edge id → index into cache.edges. */
-function getEdgeIndexById(cache: SnapCache): Map<string, number> {
+function getEdgeIndexById(cache: SnapGeometry): Map<string, number> {
 	if (cache.edgeIndexById) return cache.edgeIndexById
 	const map = new Map<string, number>()
-	for (let i = 0; i < cache.modelEdgeCount; i++) map.set(cache.edges[i].id, i)
+	for (let i = 0; i < cache.edges.length; i++) map.set(cache.edges[i].id, i)
 	cache.edgeIndexById = map
 	return map
 }
-
-/** Iterate all entries, or only the candidate indices when provided. */
-function forEachCandidate<T>(arr: T[], candidates: number[] | null, fn: (item: T) => void): void {
-	if (candidates) {
-		for (const i of candidates) fn(arr[i])
-	} else {
-		for (const item of arr) fn(item)
-	}
-}
-
-/** Ray-AABB slab test for t ∈ [0, ∞) — conservative face-hit prefilter. */
-function rayIntersectsBox(ray: { origin: Vec3; direction: Vec3 }, min: Vec3, max: Vec3): boolean {
-	let tmin = 0
-	let tmax = Infinity
-	for (let i = 0; i < 3; i++) {
-		const o = ray.origin[i]
-		const d = ray.direction[i]
-		if (Math.abs(d) < 1e-12) {
-			if (o < min[i] || o > max[i]) return false
-			continue
-		}
-		let t1 = (min[i] - o) / d
-		let t2 = (max[i] - o) / d
-		if (t1 > t2) {
-			const tmp = t1
-			t1 = t2
-			t2 = tmp
-		}
-		if (t1 > tmin) tmin = t1
-		if (t2 < tmax) tmax = t2
-		if (tmin > tmax) return false
-	}
-	return true
-}
-
-/** True when the ray (t ≥ 0) definitely misses the sphere. */
-function rayMissesSphere(ray: { origin: Vec3; direction: Vec3 }, center: Vec3, radius: number): boolean {
-	if (radius <= 0) return true
-	const ox = center[0] - ray.origin[0]
-	const oy = center[1] - ray.origin[1]
-	const oz = center[2] - ray.origin[2]
-	const t = ox * ray.direction[0] + oy * ray.direction[1] + oz * ray.direction[2]
-	if (t + radius < 0) return true // sphere entirely behind the origin
-	const d2 = ox * ox + oy * oy + oz * oz - t * t
-	return d2 > radius * radius
-}
-
-/**
- * True when no point of the sphere can project within pixelRadius of the
- * cursor — conservative screen-space reject for instance edge picking.
- * The (1 + |ndc|) inflation covers the off-axis enlargement of a projected
- * sphere; crossing the camera plane always returns false (never skip).
- */
-function screenMissesSphere(
-	camera: THREE.Camera,
-	w: number,
-	h: number,
-	mouseX: number,
-	mouseY: number,
-	center: Vec3,
-	radius: number,
-	pixelRadius: number,
-): boolean {
-	const proj = camera.projectionMatrix.elements
-	const persp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera === true
-	let scale: number
-	if (persp) {
-		const inv = camera.matrixWorldInverse.elements
-		const vz = inv[2] * center[0] + inv[6] * center[1] + inv[10] * center[2] + inv[14]
-		const closest = -vz - radius
-		if (closest < 1e-3) return false
-		scale = Math.max(proj[0] * w, proj[5] * h) / 2 / closest
-	} else {
-		scale = Math.max(proj[0] * w, proj[5] * h) / 2
-	}
-	const [sx, sy] = worldToScreenUtil(center, camera, w, h)
-	if (!Number.isFinite(sx) || !Number.isFinite(sy)) return false
-	const ndcX = (sx / w) * 2 - 1
-	const ndcY = 1 - (sy / h) * 2
-	const screenR = radius * scale * (1 + Math.sqrt(ndcX * ndcX + ndcY * ndcY))
-	const sd = Math.sqrt((sx - mouseX) ** 2 + (sy - mouseY) ** 2)
-	return sd > screenR + pixelRadius + 2
-}
-
-// ─── Constrained Snap ─────────────────────────────────────────────────────────
 
 export interface ConstrainedSnapResult {
 	/** Signed distance along axis from startPoint */
@@ -669,208 +185,82 @@ export function computeConstrainedSnap(opts: {
 	worldSnapThreshold?: number
 }): ConstrainedSnapResult | null {
 	const {
-		startPoint,
-		axis,
-		currentDistance,
-		model,
-		excludeFaceId,
-		excludeVertexIds = new Set(),
-		camera,
-		canvasWidth,
-		canvasHeight,
-		mouseX,
-		mouseY,
-		screenSnapRadius = 20,
-		worldSnapThreshold = 0.25,
+		startPoint, axis, currentDistance, model, excludeFaceId, excludeVertexIds,
+		camera, canvasWidth: width, canvasHeight: height, mouseX, mouseY,
+		screenSnapRadius: radius = 20, worldSnapThreshold: threshold = 0.25,
 	} = opts
+	const ray = getRayFromScreen(mouseX, mouseY, width, height, camera)
+	const query = new SnapQuery(model, hiddenGeometryPickable, sectionCuts, ray, camera, width, height, mouseX, mouseY, radius)
+	let best: ConstrainedSnapResult | null = null
+	let priority = Infinity
+	let error = Infinity
 
-	type Candidate = ConstrainedSnapResult & { priority: number; screenDist: number }
-	const candidates: Candidate[] = []
-
-	const mouseRay = getRayFromScreen(mouseX, mouseY, canvasWidth, canvasHeight, camera)
-
-	const layerVisible = (layerId: string): boolean => {
-		const layer = model.layers[layerId]
-		return !layer || layer.visible
-	}
-
-	// 1. Faces whose normal is (anti-)parallel to the axis
-	for (const face of Object.values(model.faces)) {
-		if (face.id === excludeFaceId) continue
-		if (face.hidden || !layerVisible(face.layerId)) continue
-		const faceNormal = face.normal as Vec3
-		if (Math.abs(vec3Dot(faceNormal, axis)) < 0.95) continue
-
-		const facePoints = getFaceVertexPositions(model, face)
-		const center = vec3Centroid(facePoints)
-		const dist = vec3Dot(vec3Sub(center, startPoint), axis)
-		if (Math.abs(dist) < 1e-6) continue // skip coplanar with start
-
-		// Screen snap: check if mouse ray hits the face (hole-aware — P0.4)
-		const faceHit = intersectFace(mouseRay, facePoints, faceNormal, false, getFaceHoleLoops(model, face).points)
-		const isScreenSnap = faceHit !== null
-
-		// Distance snap fallback
-		const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
-
-		if (isScreenSnap || isDistanceSnap) {
-			const sd = isScreenSnap ? 0 : Infinity
-			candidates.push({
-				distance: dist,
-				snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-				guideSource: center,
-				guideEntityId: face.id,
-				guideEntityType: 'face',
-				label: 'On Face',
-				priority: isScreenSnap ? 0 : 2,
-				screenDist: sd,
-			})
+	function consider(
+		source: Vec3, id: string, type: 'face' | 'vertex' | 'midpoint',
+		tier: number, score: number, guideFacePoints?: Vec3[],
+	) {
+		if (tier > priority || (tier === priority && score >= error)) return
+		const distance = vec3Dot(vec3Sub(source, startPoint), axis)
+		if (Math.abs(distance) < 1e-6) return
+		priority = tier
+		error = score
+		best = {
+			distance, snapPoint: vec3Add(startPoint, vec3Scale(axis, distance)),
+			guideSource: source, guideEntityId: id, guideEntityType: type, guideFacePoints,
+			label: type === 'face' ? 'On Face' : type === 'vertex' ? 'On Point' : 'On Midpoint',
 		}
 	}
 
-	// Group/component faces live in definition-local geometry rather than the
-	// model's root face dictionary. Include their transformed world geometry so
-	// constrained tools (notably Push/Pull) can infer to faces inside instances.
-	const instanceGeometry = getSnapCache(model).instances
-	for (const instance of instanceGeometry) {
-		for (const face of instance.faces) {
+	// A hit on the nearest parallel face outranks point and midpoint snaps.
+	// Search the distance slab only when screen proximity found nothing.
+	query.forEach(false, (part, world, near) => {
+		const { geometry, instanceId } = part
+		for (const local of query.faces(part)) {
+			if (instanceId === undefined && local.id === excludeFaceId) continue
+			const face = query.worldFace(local, instanceId, world)
 			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
-
-			const center = vec3Centroid(face.points)
-			const dist = vec3Dot(vec3Sub(center, startPoint), axis)
-			if (Math.abs(dist) < 1e-6) continue
-
-			const faceHit = intersectFace(mouseRay, face.points, face.normal, false, face.holes)
-			const isScreenSnap = faceHit !== null
-			const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
-
-			if (isScreenSnap || isDistanceSnap) {
-				candidates.push({
-					distance: dist,
-					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-					guideSource: center,
-					guideEntityId: instance.instanceId,
-					guideEntityType: 'face',
-					guideFacePoints: face.points,
-					label: 'On Face',
-					priority: isScreenSnap ? 0 : 2,
-					screenDist: isScreenSnap ? 0 : Infinity,
-				})
+			const hit = intersectFace(ray, face)
+			if (hit && query.visible(hit)) {
+				consider(vec3Centroid(face.points), face.id, 'face', 0, vec3Distance(ray.origin, hit), instanceId !== undefined ? face.points : undefined)
 			}
 		}
-	}
-
-	// 2. Vertices
-	for (const vertex of Object.values(model.vertices)) {
-		if (excludeVertexIds.has(vertex.id)) continue
-		const vpos: Vec3 = [vertex.x, vertex.y, vertex.z]
-		const dist = vec3Dot(vec3Sub(vpos, startPoint), axis)
-		if (Math.abs(dist) < 1e-6) continue
-
-		const sd = screenDistanceToPoint(vpos, camera, canvasWidth, canvasHeight, mouseX, mouseY)
-		const isScreenSnap = sd < screenSnapRadius
-		const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
-
-		if (isScreenSnap || isDistanceSnap) {
-			candidates.push({
-				distance: dist,
-				snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-				guideSource: vpos,
-				guideEntityId: vertex.id,
-				guideEntityType: 'vertex',
-				label: 'On Point',
-				priority: isScreenSnap ? 1 : 3,
-				screenDist: isScreenSnap ? sd : Infinity,
-			})
+		if (priority === 0) return
+		const screen = (p: Vec3, id: string, type: 'vertex' | 'midpoint') => {
+			if (!query.visible(p)) return
+			const pixels = screenDistanceToPoint(p, camera, width, height, mouseX, mouseY)
+			if (pixels < radius) consider(p, instanceId ?? id, type, 1, pixels)
 		}
-	}
-	for (const instance of instanceGeometry) {
-		for (const vpos of instance.vertices) {
-			const dist = vec3Dot(vec3Sub(vpos, startPoint), axis)
-			if (Math.abs(dist) < 1e-6) continue
-
-			const sd = screenDistanceToPoint(vpos, camera, canvasWidth, canvasHeight, mouseX, mouseY)
-			const isScreenSnap = sd < screenSnapRadius
-			const isDistanceSnap = Math.abs(dist - currentDistance) < worldSnapThreshold
-
-			if (isScreenSnap || isDistanceSnap) {
-				candidates.push({
-					distance: dist,
-					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-					guideSource: vpos,
-					guideEntityId: instance.instanceId,
-					guideEntityType: 'vertex',
-					label: 'On Point',
-					priority: isScreenSnap ? 1 : 3,
-					screenDist: isScreenSnap ? sd : Infinity,
-				})
-			}
+		for (const v of geometry.points.query(near)) {
+			if (instanceId === undefined && excludeVertexIds?.has(v.id)) continue
+			screen(world(v.pos), v.id, 'vertex')
 		}
-	}
-
-	// 3. Edge midpoints (screen proximity only)
-	for (const edge of Object.values(model.edges)) {
-		if (edgeExcluded(edge) || !layerVisible(edge.layerId)) continue
-		const v1 = getVertexPos(model, edge.v1)
-		const v2 = getVertexPos(model, edge.v2)
-		const mid = midpoint(v1, v2)
-		const dist = vec3Dot(vec3Sub(mid, startPoint), axis)
-		if (Math.abs(dist) < 1e-6) continue
-
-		const sd = screenDistanceToPoint(mid, camera, canvasWidth, canvasHeight, mouseX, mouseY)
-		if (sd < screenSnapRadius) {
-			candidates.push({
-				distance: dist,
-				snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-				guideSource: mid,
-				guideEntityId: edge.id,
-				guideEntityType: 'midpoint',
-				label: 'On Midpoint',
-				priority: 1,
-				screenDist: sd,
-			})
-		}
-	}
-	for (const instance of instanceGeometry) {
-		for (const [v1, v2] of instance.edges) {
-			const mid = midpoint(v1, v2)
-			const dist = vec3Dot(vec3Sub(mid, startPoint), axis)
-			if (Math.abs(dist) < 1e-6) continue
-
-			const sd = screenDistanceToPoint(mid, camera, canvasWidth, canvasHeight, mouseX, mouseY)
-			if (sd < screenSnapRadius) {
-				candidates.push({
-					distance: dist,
-					snapPoint: vec3Add(startPoint, vec3Scale(axis, dist)),
-					guideSource: mid,
-					guideEntityId: instance.instanceId,
-					guideEntityType: 'midpoint',
-					label: 'On Midpoint',
-					priority: 1,
-					screenDist: sd,
-				})
-			}
-		}
-	}
-
-	if (candidates.length === 0) return null
-
-	// Sort: lower priority number wins; ties broken by screen distance
-	candidates.sort((a, b) => {
-		if (a.priority !== b.priority) return a.priority - b.priority
-		return a.screenDist - b.screenDist
+		for (const edge of geometry.segments.query(near)) screen(world(midpoint(edge.a, edge.b)), edge.id, 'midpoint')
 	})
+	if (best || threshold <= 0) return best
 
-	const best = candidates[0]
-	return {
-		distance: best.distance,
-		snapPoint: best.snapPoint,
-		guideSource: best.guideSource,
-		guideEntityId: best.guideEntityId,
-		guideEntityType: best.guideEntityType,
-		guideFacePoints: best.guideFacePoints,
-		label: best.label,
-	}
+	query.forEach(false, (part, world) => {
+		const { geometry, instanceId } = part
+		const inSlab = query.distanceSlab(part, startPoint, axis, currentDistance, threshold)
+		const delta = (p: Vec3) => Math.abs(vec3Dot(vec3Sub(p, startPoint), axis) - currentDistance)
+		for (const local of geometry.polygons.query(inSlab)) {
+			if (instanceId === undefined && local.id === excludeFaceId) continue
+			const center = world(vec3Centroid(local.points))
+			const diff = delta(center)
+			if (diff >= threshold || !query.visible(center)) continue
+			const face = query.worldFace(local, instanceId, world)
+			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
+			consider(center, face.id, 'face', 2, diff, instanceId !== undefined ? face.points : undefined)
+			if (priority === 2 && error === 0) break
+		}
+		if (priority === 2) return
+		for (const v of geometry.points.query(inSlab)) {
+			if (instanceId === undefined && excludeVertexIds?.has(v.id)) continue
+			const pos = world(v.pos)
+			const diff = delta(pos)
+			if (diff < threshold && query.visible(pos)) consider(pos, instanceId ?? v.id, 'vertex', 3, diff)
+		}
+	})
+	return best
 }
 
 export type AxisLock =
@@ -899,6 +289,7 @@ let rememberedEdge: { a: Vec3; b: Vec3; time: number } | null = null
 
 /** Forget all hover-encouraged geometry (used by tests / tool resets). */
 export function clearInferenceMemory(): void {
+	clearSnapPlacements()
 	rememberedPoints = []
 	rememberedEdge = null
 }
@@ -967,23 +358,11 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 		}
 	}
 
-	// P4.2: visibility guards, resolved edge segments and instance world
-	// geometry come from the per-model snap cache (rebuilt per operation, not
-	// per mousemove). Above FULL_SCAN_LIMIT entities, a per-camera-pose screen
-	// bucket index prefilters candidates near the cursor; below it (or with
-	// spatial indexing disabled) every entry is tested — bit-identical to the
-	// legacy full scan.
-	const cache = getSnapCache(model)
-	const useIndex = isSpatialIndexingEnabled() && cache.entityCount > FULL_SCAN_LIMIT
-	let cand: ScreenBucketQuery | null = null
-	if (useIndex) {
-		cand = ensureScreenIndex(cache, opts.camera, opts.canvasWidth, opts.canvasHeight).query(
-			opts.mouseX,
-			opts.mouseY,
-			opts.snapRadius,
-		)
-	}
-
+	const { camera, canvasWidth, canvasHeight, mouseX, mouseY, snapRadius } = opts
+	const query = new SnapQuery(model, hiddenGeometryPickable, sectionCuts, ray, camera, canvasWidth, canvasHeight, mouseX, mouseY, snapRadius)
+	const cache = query.root
+	const useIndex = isSpatialIndexingEnabled() && cache.edges.length > FULL_SCAN_LIMIT
+	let nearbyEdges: SnapEdge[] = []
 	// 2. Check snapping in priority order
 	const results: InferenceResult[] = []
 
@@ -991,38 +370,33 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 	// origin when no custom axes are set).
 	const originPos: Vec3 = modelAxes.origin
 	const originScreenDist = screenDistanceToPoint(originPos, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-	if (originScreenDist < opts.snapRadius) {
+	if (originScreenDist < opts.snapRadius && query.visible(originPos)) {
 		results.push({ type: 'endpoint', position: originPos, description: 'Origin' })
 	}
 
-	// Endpoint snap (model vertices, then instance world vertices — same
-	// entity semantics as before: instance internals stay closed, entityId is
-	// the instance id for instance-owned geometry).
-	forEachCandidate(cache.points, cand ? cand.points : null, entry => {
-		if (!entry.inferEligible) return
-		const screenDist = screenDistanceToPoint(entry.pos, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-		if (screenDist < opts.snapRadius) {
-			results.push({ type: 'endpoint', position: entry.pos, entityId: entry.id })
+	const distance = (p: Vec3) => screenDistanceToPoint(p, camera, canvasWidth, canvasHeight, mouseX, mouseY)
+	query.forEach(false, ({ geometry, instanceId }, world, near) => {
+		for (const v of geometry.points.query(near)) {
+			const pos = world(v.pos)
+			if (query.visible(pos) && distance(pos) < snapRadius) {
+				results.push({ type: 'endpoint', position: pos, entityId: instanceId ?? v.id })
+			}
 		}
-	})
-
-	// Midpoint snaps (model edges + instance edges)
-	forEachCandidate(cache.edges, cand ? cand.mids : null, e => {
-		if (!e.isInstance && !e.layerVisible) return
-		const mid = midpoint(e.a, e.b)
-		const midDist = screenDistanceToPoint(mid, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-		if (midDist < opts.snapRadius) {
-			results.push({ type: 'midpoint', position: mid, entityId: e.id })
-		}
-	})
-
-	// On-edge snaps (model edges + instance edges)
-	forEachCandidate(cache.edges, cand ? cand.segs : null, e => {
-		if (!e.isInstance && !e.layerVisible) return
-		const closest = closestPointOnSegmentToRay(ray, e.a, e.b)
-		const screenDist = screenDistanceToPoint(closest, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-		if (screenDist < opts.snapRadius * 0.7) {
-			results.push({ type: 'onEdge', position: closest, entityId: e.id })
+		const edges = geometry.segments.query(near)
+		if (instanceId === undefined) nearbyEdges = edges
+		for (const edge of edges) {
+			const a = world(edge.a), b = world(edge.b)
+			const visible = query.clip(a, b)
+			if (!visible) continue
+			const entityId = instanceId ?? edge.id
+			const mid = midpoint(a, b)
+			if (query.visible(mid) && distance(mid) < snapRadius) {
+				results.push({ type: 'midpoint', position: mid, entityId })
+			}
+			const closest = closestPointOnSegmentToRay(ray, visible[0], visible[1])
+			if (distance(closest) < snapRadius * 0.7) {
+				results.push({ type: 'onEdge', position: closest, entityId })
+			}
 		}
 	})
 
@@ -1050,7 +424,7 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 	if (opts.startPoint) {
 		const hasStrong = results.some(r => r.type === 'endpoint' || r.type === 'midpoint')
 		if (!hasStrong) {
-			collectIntersectionCandidates(opts, ray, groundHit, cache, cand, results)
+			collectIntersectionCandidates(opts, ray, groundHit, nearbyEdges, query, results)
 			if (results.length === 0) {
 				collectParallelPerpendicularCandidates(opts, ray, cache, useIndex, results)
 			}
@@ -1071,29 +445,22 @@ export function computeInference(opts: InferenceOptions): InferenceResult {
 		return rememberResult(results[0], model)
 	}
 
-	// On-face snap (bbox slab prefilter — first hit in face-dict order, same
-	// as the legacy scan)
-	for (const f of cache.faces) {
-		if (f.face.hidden || !f.layerVisible) continue
-		if (!rayIntersectsBox(ray, f.min, f.max)) continue
-		const hit = intersectFace(ray, f.points, f.face.normal as Vec3, false, f.holes)
-		if (hit) {
-			return rememberResult({ type: 'onFace', position: hit, entityId: f.face.id, planeNormal: f.face.normal as Vec3 }, model)
+	// Use the nearest visible surface across the root and all instances.
+	// Dictionary order is only a tie breaker for exactly coincident faces.
+	let closest: InferenceResult | null = null
+	let nearest = Infinity
+	query.forEach(false, (part, world) => {
+		for (const local of query.faces(part)) {
+			const face = query.worldFace(local, part.instanceId, world)
+			const hit = intersectFace(ray, face)
+			if (!hit || !query.visible(hit)) continue
+			const d = vec3Distance(ray.origin, hit)
+			if (d >= nearest) continue
+			nearest = d
+			closest = { type: 'onFace', position: hit, entityId: face.id, planeNormal: face.normal }
 		}
-	}
-
-	// On-face snap against instance faces (position only — entityId is the
-	// instance, so draw tools fall back to the ground plane through the point).
-	// Bounding-sphere pre-test skips whole instances the ray cannot touch.
-	for (const inst of cache.instances) {
-		if (rayMissesSphere(ray, inst.center, inst.radius)) continue
-		for (const face of inst.faces) {
-			const hit = intersectFace(ray, face.points, face.normal, false, face.holes)
-			if (hit) {
-				return rememberResult({ type: 'onFace', position: hit, entityId: inst.instanceId, planeNormal: face.normal }, model)
-			}
-		}
-	}
+	})
+	if (closest) return rememberResult(closest, model)
 
 	// Axis / from-point linear inference (weakest before the ground fallback):
 	// alignment along a world axis through the operation start point or through
@@ -1161,8 +528,8 @@ function collectIntersectionCandidates(
 	opts: InferenceOptions,
 	ray: { origin: Vec3; direction: Vec3 },
 	groundHit: Vec3 | null,
-	cache: SnapCache,
-	cand: ScreenBucketQuery | null,
+	edges: SnapEdge[],
+	query: SnapQuery,
 	results: InferenceResult[],
 ): void {
 	const start = opts.startPoint!
@@ -1175,9 +542,8 @@ function collectIntersectionCandidates(
 	const dn = vec3Scale(dir, 1 / len)
 
 	// An accepted intersection lies ON the edge within snapRadius of the
-	// cursor, so the screen-bucket segment candidates are a valid superset.
-	const processEdge = (E: CachedEdge): void => {
-		if (E.isInstance || !E.layerVisible) return
+	// cursor, so the cursor-frustum segment candidates are a valid superset.
+	const processEdge = (E: SnapEdge): void => {
 		const d2 = vec3Sub(E.b, E.a)
 		const e = vec3Dot(d2, d2)
 		if (e < 1e-10) return
@@ -1194,7 +560,7 @@ function collectIntersectionCandidates(
 		// Exact point ON the edge; early-out on cursor proximity before more projections.
 		const p2 = vec3Add(E.a, vec3Scale(d2, u))
 		const sd = screenDistanceToPoint(p2, opts.camera, opts.canvasWidth, opts.canvasHeight, opts.mouseX, opts.mouseY)
-		if (sd >= opts.snapRadius) return
+		if (sd >= opts.snapRadius || !query.visible(p2)) return
 		// The two lines must genuinely cross (within ~3px on screen), not merely pass by.
 		const p1 = vec3Add(start, vec3Scale(dn, s))
 		const s1 = worldToScreenUtil(p1, opts.camera, opts.canvasWidth, opts.canvasHeight)
@@ -1203,13 +569,7 @@ function collectIntersectionCandidates(
 		results.push({ type: 'intersection', position: p2, entityId: E.id, description: 'Intersection' })
 	}
 
-	if (cand) {
-		for (const i of cand.segs) {
-			if (i < cache.modelEdgeCount) processEdge(cache.edges[i])
-		}
-	} else {
-		for (let i = 0; i < cache.modelEdgeCount; i++) processEdge(cache.edges[i])
-	}
+	for (const edge of edges) processEdge(edge)
 }
 
 /**
@@ -1226,7 +586,7 @@ function collectIntersectionCandidates(
 function collectParallelPerpendicularCandidates(
 	opts: InferenceOptions,
 	ray: { origin: Vec3; direction: Vec3 },
-	cache: SnapCache,
+	cache: SnapGeometry,
 	useIndex: boolean,
 	results: InferenceResult[],
 ): void {
@@ -1239,7 +599,7 @@ function collectParallelPerpendicularCandidates(
 	// ── Parallel ──
 	let best: InferenceResult | null = null
 	let bestSd = opts.snapRadius * 0.8
-	const tryParallel = (E: CachedEdge): boolean => {
+	const tryParallel = (E: SnapEdge): boolean => {
 		const d = vec3Sub(E.b, E.a)
 		const dl = vec3Length(d)
 		if (dl < 1e-6) return false
@@ -1269,9 +629,9 @@ function collectParallelPerpendicularCandidates(
 		return true
 	}
 	if (!useIndex) {
-		for (let i = 0; i < cache.modelEdgeCount; i++) {
+		for (let i = 0; i < cache.edges.length; i++) {
 			const E = cache.edges[i]
-			if (E.layerVisible) tryParallel(E)
+			tryParallel(E)
 		}
 	} else {
 		// P4.2 candidate cap: parallel inference only depends on edge
@@ -1292,9 +652,9 @@ function collectParallelPerpendicularCandidates(
 	const now = Date.now()
 	const perpRefs: Array<[Vec3, Vec3]> = []
 	if (!useIndex) {
-		for (let i = 0; i < cache.modelEdgeCount; i++) {
+		for (let i = 0; i < cache.edges.length; i++) {
 			const E = cache.edges[i]
-			if (E.layerVisible && distancePointToSegment(start, E.a, E.b) < 1e-4) perpRefs.push([E.a, E.b])
+			if (distancePointToSegment(start, E.a, E.b) < 1e-4) perpRefs.push([E.a, E.b])
 		}
 	} else {
 		// Only edges CONTAINING the start point qualify — query the world-space
@@ -1304,7 +664,7 @@ function collectParallelPerpendicularCandidates(
 			const idx = byId.get(id)
 			if (idx === undefined) continue
 			const E = cache.edges[idx]
-			if (E.layerVisible && distancePointToSegment(start, E.a, E.b) < 1e-4) perpRefs.push([E.a, E.b])
+			if (distancePointToSegment(start, E.a, E.b) < 1e-4) perpRefs.push([E.a, E.b])
 		}
 	}
 	if (rememberedEdge && now - rememberedEdge.time < MEMORY_TTL_MS) {
@@ -1556,44 +916,16 @@ function intersectGroundPlane(ray: { origin: Vec3; direction: Vec3 }): Vec3 | nu
 	return [ray.origin[0] + ray.direction[0] * t, 0, ray.origin[2] + ray.direction[2] * t]
 }
 
-function intersectFace(ray: { origin: Vec3; direction: Vec3 }, facePoints: Vec3[], normal: Vec3, doubleSided = false, holes?: Vec3[][]): Vec3 | null {
+function intersectFace(ray: { origin: Vec3; direction: Vec3 }, face: SnapFace): Vec3 | null {
+	const { points, normal, holes } = face
 	const d = vec3Dot(normal, ray.direction)
 	if (Math.abs(d) < 1e-10) return null
-
-	// Single-sided: skip backfaces (ray coming from behind, d > 0).
-	if (!doubleSided && d > 0) return null
-
-	const p0 = facePoints[0]
-	const t = vec3Dot(normal, vec3Sub(p0, ray.origin)) / d
+	const t = vec3Dot(normal, vec3Sub(points[0], ray.origin)) / d
 	if (t < 0) return null
-
-	const hit: Vec3 = [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t]
-
-	if (!isPointInPolygon(hit, facePoints, normal)) return null
-
-	// P0.4 hole support: hits inside a hole loop fall THROUGH the face —
-	// clicks/snaps in the hole reach whatever is behind it.
-	if (holes) {
-		for (const hole of holes) {
-			if (hole.length >= 3 && pointInPlanarPolygon(hit, hole, normal)) return null
-		}
-	}
-
+	const hit = vec3Add(ray.origin, vec3Scale(ray.direction, t))
+	if (!pointInPlanarPolygon(hit, points, normal, true)) return null
+	for (const hole of holes) if (pointInPlanarPolygon(hit, hole, normal, true)) return null
 	return hit
-}
-
-function isPointInPolygon(point: Vec3, polygon: Vec3[], normal: Vec3): boolean {
-	const n = polygon.length
-	for (let i = 0; i < n; i++) {
-		const a = polygon[i]
-		const b = polygon[(i + 1) % n]
-		const edge = vec3Sub(b, a)
-		const toPoint = vec3Sub(point, a)
-		const cross = [edge[1] * toPoint[2] - edge[2] * toPoint[1], edge[2] * toPoint[0] - edge[0] * toPoint[2], edge[0] * toPoint[1] - edge[1] * toPoint[0]] as Vec3
-		// Allow a small negative tolerance to handle points exactly on an edge.
-		if (vec3Dot(cross, normal) < -1e-8) return false
-	}
-	return true
 }
 
 // ─── Raycasting for Selection ─────────────────────────────────────────────────
@@ -1628,105 +960,49 @@ export function raycastModelAll(
 ): RaycastHit[] {
 	const hits: RaycastHit[] = []
 
-	// P4.2: shared per-model snap cache + screen-bucket candidate prefilter
-	// over the threshold (below it every entry is tested, exactly like the
-	// legacy full scan).
-	const cache = getSnapCache(model)
-	const useIndex = isSpatialIndexingEnabled() && cache.entityCount > FULL_SCAN_LIMIT
-	const cand = useIndex
-		? ensureScreenIndex(cache, camera, width, height).query(mouseX, mouseY, pixelRadius)
-		: null
-
-	// Check faces (double-sided so backfaces are selectable). Hidden faces are
-	// pickable only with View → Hidden Geometry on (P3.4); locked-tag faces
-	// are never pickable (P3.4 tag lock). The bbox slab test is a conservative
-	// prefilter — hit results are identical.
-	for (const f of cache.faces) {
-		const face = f.face
-		if (face.hidden && !hiddenGeometryPickable) continue
-		if (!f.layerVisible || f.layerLocked) continue
-		if (face.vertices.length < 3) continue
-
-		// Guard against zero/degenerate stored normal.
-		const normal = face.normal as Vec3
-		const normalLenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
-		if (normalLenSq < 0.5) continue
-
-		if (!rayIntersectsBox(ray, f.min, f.max)) continue
-		const hit = intersectFace(ray, f.points, normal, true, f.holes)
-		if (hit) {
-			const dist = vec3Distance(ray.origin, hit)
-			hits.push({ type: 'face', id: face.id, distance: dist, point: hit })
+	const query = new SnapQuery(model, hiddenGeometryPickable, sectionCuts, ray, camera, width, height, mouseX, mouseY, pixelRadius)
+	const instances = new Map<string, RaycastHit>()
+	query.forEach(true, (part, world, near) => {
+		const { geometry, instanceId } = part
+		const record = (type: RaycastHit['type'], id: string, point: Vec3) => {
+			const distance = vec3Distance(ray.origin, point)
+			if (instanceId === undefined) {
+				hits.push({ type, id, distance, point })
+				return
+			}
+			// A closed instance contributes one hit. Prefer a surface to a
+			// nearby edge, even when they belong to different children.
+			const previous = instances.get(instanceId)
+			if (previous && previous.type === 'face' && type === 'edge') return
+			if (previous?.type === type && previous.distance <= distance) return
+			instances.set(instanceId, { type, id: instanceId, distance, point })
 		}
-	}
-
-	// Check edges (within pixel radius). Locked-tag edges are unpickable.
-	// NOTE (pre-existing behavior, preserved): edges on INVISIBLE layers are
-	// still tested here — only excluded/locked edges are skipped.
-	forEachCandidate(cache.edges, cand ? cand.segs : null, e => {
-		if (e.isInstance || e.layerLocked) return
-
-		const s1 = worldToScreenUtil(e.a, camera, width, height)
-		const s2 = worldToScreenUtil(e.b, camera, width, height)
-
-		const distToLine = pointToLineSegment2D([mouseX, mouseY], s1, s2)
-		if (distToLine < pixelRadius) {
-			const mid = midpoint(e.a, e.b)
-			const dist = vec3Distance(ray.origin, mid)
-			hits.push({ type: 'edge', id: e.id, distance: dist, point: mid })
+		for (const face of query.faces(part)) {
+			if (!face.selectable) continue
+			const hit = intersectFace(ray, query.worldFace(face, instanceId, world))
+			if (hit && query.visible(hit)) record('face', face.id, hit)
 		}
-	})
-
-	// Check vertices
-	forEachCandidate(cache.points, cand ? cand.points : null, entry => {
-		if (entry.isInstance) return
-		const s = worldToScreenUtil(entry.pos, camera, width, height)
-		const dist = Math.sqrt((s[0] - mouseX) ** 2 + (s[1] - mouseY) ** 2)
-		if (dist < pixelRadius * 0.8) {
-			hits.push({ type: 'vertex', id: entry.id, distance: vec3Distance(ray.origin, entry.pos), point: entry.pos })
-		}
-	})
-
-	// Check component instances — closed-instance behavior: any hit on an
-	// instance's geometry (face intersection or edge proximity) yields ONE hit
-	// carrying the INSTANCE id. Entering instances comes with edit-in-place.
-	// Locked-tag instances (P3.4) and per-object LOCKED instances (P3.11) are
-	// unpickable — filtered here rather than in collectInstanceWorldGeometry
-	// so inference snapping still sees them (SketchUp infers to locked).
-	// P4.2: a bounding-sphere pre-test (3D ray for faces + conservative
-	// screen-space for edge proximity) skips instances the cursor cannot hit.
-	for (const inst of cache.instances) {
-		const record = model.componentInstances[inst.instanceId]
-		if (record && (record.locked || layerLocked(model, record.layerId))) continue
-		if (
-			rayMissesSphere(ray, inst.center, inst.radius) &&
-			screenMissesSphere(camera, width, height, mouseX, mouseY, inst.center, inst.radius, pixelRadius)
-		) continue
-		let best: RaycastHit | null = null
-		for (const face of inst.faces) {
-			const hit = intersectFace(ray, face.points, face.normal, true, face.holes)
-			if (hit) {
-				const dist = vec3Distance(ray.origin, hit)
-				if (!best || dist < best.distance) {
-					best = { type: 'instance', id: inst.instanceId, distance: dist, point: hit }
-				}
+		if (instanceId !== undefined && instances.get(instanceId)?.type === 'face') return
+		for (const edge of geometry.segments.query(near)) {
+			if (!edge.selectable) continue
+			const segment = query.clip(world(edge.a), world(edge.b))
+			if (!segment) continue
+			const [a, b] = segment
+			const s1 = worldToScreenUtil(a, camera, width, height)
+			const s2 = worldToScreenUtil(b, camera, width, height)
+			if (pointToLineSegment2D([mouseX, mouseY], s1, s2) < pixelRadius) {
+				record('edge', edge.id, midpoint(a, b))
 			}
 		}
-		if (!best) {
-			for (const [v1, v2] of inst.edges) {
-				const s1 = worldToScreenUtil(v1, camera, width, height)
-				const s2 = worldToScreenUtil(v2, camera, width, height)
-				if (pointToLineSegment2D([mouseX, mouseY], s1, s2) < pixelRadius) {
-					const mid = midpoint(v1, v2)
-					const dist = vec3Distance(ray.origin, mid)
-					if (!best || dist < best.distance) {
-						best = { type: 'instance', id: inst.instanceId, distance: dist, point: mid }
-					}
-				}
+		if (instanceId !== undefined) return
+		for (const v of geometry.points.query(near)) {
+			if (!v.selectable || !query.visible(v.pos)) continue
+			if (screenDistanceToPoint(v.pos, camera, width, height, mouseX, mouseY) < pixelRadius * 0.8) {
+				record('vertex', v.id, v.pos)
 			}
 		}
-		if (best) hits.push(best)
-	}
+	})
+	for (const hit of instances.values()) hits.push({ ...hit, type: 'instance' })
 
 	// Sort by priority (vertex > edge > face/instance) then distance
 	const priorityOf = (t: RaycastHit['type']): number =>

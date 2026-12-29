@@ -12,7 +12,7 @@ import { resolveContextHit, buildContextMenuItems } from './contextMenuBuilder'
 import type { ContextHit } from './contextMenuBuilder'
 import { getPathInstances } from '@/core/EditContext'
 import { instanceDisplayName } from '@/core/GroupOperations'
-import { setHiddenGeometryPickable } from '@/core/InferenceEngine'
+import { setHiddenGeometryPickable, setPickingSectionCuts } from '@/core/InferenceEngine'
 import { isAnyModalOpen } from '@/store/dialogStore'
 import { getBackgroundColors, type SystemColorScheme } from '@/utils/systemColorScheme'
 
@@ -139,6 +139,7 @@ export const Viewport: React.FC = () => {
 		// `!== false` tolerates persisted pre-P2.5 uiStore payloads.
 		vr.setShowSectionPlanes(viewOptions.sectionPlanes !== false)
 		vr.setSectionCuts(viewOptions.sectionCuts !== false)
+		setPickingSectionCuts(viewOptions.sectionCuts !== false)
 		// Hidden Geometry (P2.11): dashed soft/hidden edges + pickability.
 		// `=== true` tolerates persisted pre-P2.11 payloads (default OFF).
 		vr.setHiddenGeometry(viewOptions.hiddenGeometry === true)

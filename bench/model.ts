@@ -97,7 +97,10 @@ export async function run() {
     const hits = raycastModelAll(scene, ray, camera, 1000, 1000, x, y, 2)
     assert.equal(hits[0]?.id, instance)
   }
-  measure('first pick / 6000 triangles', i => pick(i, { ...model }), 9)
+  // New layer dictionary forces a cold visible-geometry index in both
+  // designs. Unrelated metadata edits should reuse an unchanged definition.
+  measure('cold pick / 6000 triangles', i => pick(i, { ...model, layers: { ...model.layers } }), 11)
+  measure('pick after metadata edit / 6000 triangles', i => pick(i, { ...model, scenes: [] }), 11)
   measure('warm pick / 6000 triangles', i => pick(i), 31, 8)
   measure('warm infer / 6000 triangles', i => {
     computeInference({ ...cursor(i), axisLock: 'none', snapRadius: 2 })
@@ -128,6 +131,12 @@ export async function run() {
   measure('select instance / 4 copies', i => {
     sync.updateSelection(new Set(i % 2 ? [instance] : []), repeated)
   }, 21)
+  measure('enter + leave edit context / 4 copies', () => {
+    sync.setEditingPath([instance])
+    sync.sync(repeated, new Set())
+    sync.setEditingPath([])
+    sync.sync(repeated, new Set())
+  }, 5)
   sync.setEditingPath([instance])
   sync.sync(repeated, new Set())
   const ids = Object.keys(geometry.faces)
