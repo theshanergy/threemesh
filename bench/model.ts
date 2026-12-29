@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import * as THREE from 'three'
 import type { SceneModel, Vec3 } from '@/types'
 import { createEmptyModel, moveVertices } from '@/core/GeometryModel'
+import { makeGroup } from '@/core/GroupOperations'
 import { computeConstrainedSnap, computeInference, raycastModelAll } from '@/core/InferenceEngine'
 import { commitLoop } from '@/core/CommitGeometry'
 import { buildExportGroup, importObjectAsComponent } from '@/core/fileIO'
@@ -146,8 +147,24 @@ export async function run() {
   }, 21)
   sync.dispose()
   const rootMeshes = runRootBench(measure)
+
+  // All copies share an ancestor. Selecting one face must leave the other
+  // three depth-sorted, dimmed siblings alone, even in X-ray mode.
+  const assembly = makeGroup(repeated, Object.keys(repeated.componentInstances))!
+  const nestedScene = new THREE.Scene()
+  nestedScene.matrixAutoUpdate = false // fixed world origin, as in the viewport
+  const nested = new SceneSync(nestedScene)
+  nested.setEditingPath([assembly.instanceId, instance])
+  nested.sync(assembly.model, new Set())
+  const selectChildFace = (i: number) => nested.updateSelection(new Set([ids[i]]), assembly.model)
+  measure('select face / 4 copies inside a group', selectChildFace, 9)
+  nested.setRenderStyle('xray')
+  const xrayMeshes = meshCount(nested.instanceGroup)
+  measure('select face / 4 copies inside a group in X-ray', selectChildFace, 9)
+  measure('update world matrices / 4 copies inside a group in X-ray', () => nestedScene.updateMatrixWorld(), 21)
+  nested.dispose()
   return {
     node: process.version, units: 'ms per operation', nativeBytes: Buffer.byteLength(native),
-    exportMeshes, renderMeshes, rootMeshes, timings,
+    exportMeshes, renderMeshes, rootMeshes, xrayMeshes, timings,
   }
 }
