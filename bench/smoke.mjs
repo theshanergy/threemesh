@@ -43,20 +43,39 @@ function extents(geometry) {
   }).sort((a, b) => a - b)
 }
 
-// Wait for transaction completion instead of guessing a delay based on a timer.
-async function committed(page, faces) {
-  await page.waitForFunction(expected => new Promise(resolve => {
-    const open = indexedDB.open('threemesh')
-    open.onsuccess = () => {
-      const db = open.result
-      const tx = db.transaction('persist', 'readonly')
-      const get = tx.objectStore('persist').get('threemesh-scene')
-      tx.oncomplete = () => {
-        db.close()
-        resolve(get.result && Object.keys(JSON.parse(get.result).state.model.faces).length === expected)
-      }
+// A pending Promise is a truthy predicate in some Playwright versions.
+// Await each transaction explicitly, including the shared revision metadata.
+async function committed(page, faces, instance) {
+  await page.evaluate(async ({ faces, instance }) => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('threemesh')
+      open.onsuccess = () => resolve(open.result)
+      open.onerror = () => reject(open.error)
+    })
+    try {
+      const deadline = performance.now() + 10000
+      do {
+        const [raw, meta] = await new Promise((resolve, reject) => {
+          const tx = db.transaction('persist', 'readonly')
+          const store = tx.objectStore('persist')
+          const scene = store.get('threemesh-scene')
+          const file = store.get('threemesh-scene:file')
+          tx.oncomplete = () => resolve([scene.result, file.result])
+          tx.onabort = () => reject(tx.error)
+        })
+        if (raw && meta?.revision) {
+          const saved = JSON.parse(raw)
+          const model = saved.state.model
+          if (saved.revision === meta.revision && Object.keys(model.faces).length === faces &&
+            (!instance || model.componentInstances[instance])) return
+        }
+        await new Promise(resolve => setTimeout(resolve, 50))
+      } while (performance.now() < deadline)
+      throw new Error(`No committed revision with ${faces} faces`)
+    } finally {
+      db.close()
     }
-  }), faces, { polling: 150 })
+  }, { faces, instance })
 }
 
 await withBrowser(async ({ url, newContext, errors }) => {
@@ -96,6 +115,8 @@ await withBrowser(async ({ url, newContext, errors }) => {
     const [def] = Object.values(roundtrip.componentDefinitions)
     assert.deepEqual(extents(def.geometry), [0, 5, 10])
     assert.equal(Object.keys(def.geometry.faces).length, 2)
+    // Disambiguate the next one-face restore from the original rectangle.
+    await committed(page, 0, Object.keys(roundtrip.componentInstances)[0])
     console.log('GLB export in meters and re-import at original size passed')
 
     await choose(page, 'Open…', null, first)
