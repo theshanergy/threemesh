@@ -51,6 +51,7 @@ import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { IDENTITY_MAT4, getInstanceDefinition, instanceDisplayName } from '@/core/GroupOperations'
 import { buildEdgeFaceMap, dihedralBetween, COPLANAR_EPS, edgeKey } from '@/core/SoftenEdges'
 import { useSceneStore } from '@/store/sceneStore'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useToolStore } from '@/store/toolStore'
 
 export type SolidOp = 'union' | 'subtract' | 'trim' | 'intersect'
@@ -426,6 +427,10 @@ export async function runSolidTool(op: SolidOp): Promise<void> {
 		return
 	}
 	const result = await performSolidOperation(s.model, pair[0], pair[1], op)
+	if (!isSceneCurrent(s)) {
+		setStatus(`${label}: Model or editing context changed. Try the operation again.`)
+		return
+	}
 	if (typeof result === 'string') {
 		setStatus(`${label}: ${result}`)
 		return
