@@ -121,7 +121,7 @@ function collapseCrossedCapRings(
 
       // Continue down the collinear side-edge chain even when this particular
       // ring has not yet been crossed; a larger typed push may cross later ones.
-      stack.push(...(adjacency.get(candidateId) ?? []))
+      for (const next of adjacency.get(candidateId) ?? []) stack.push(next)
       if (along >= distance - PUSH_PULL_MERGE_EPS) replacements.set(candidateId, capId)
     }
   }
@@ -228,6 +228,36 @@ function collapseCrossedCapRings(
   return removeOrphanedVertices({ ...moved, vertices, edges, faces })
 }
 
+/** A cap may move or be consumed by a sweep only when walls support its
+ * entire perimeter, including cutouts, without coplanar neighbors. */
+export function isVolumeCap(model: SceneModel, face: Face): boolean {
+  const { id: faceId, normal } = face
+  const boundaryLoops = [face.vertices, ...(face.holes ?? [])]
+  const boundaryVertices = new Set(boundaryLoops.flat())
+  const boundaryEdges = new Set<string>()
+  for (const loop of boundaryLoops) {
+    for (let i = 0; i < loop.length; i++) {
+      boundaryEdges.add(vertexPairKey(loop[i], loop[(i + 1) % loop.length]))
+    }
+  }
+
+  for (const other of Object.values(model.faces)) {
+    if (other.id === faceId) continue
+    const alignment = Math.abs(vec3Dot(other.normal as Vec3, normal))
+    const otherLoops = [other.vertices, ...(other.holes ?? [])]
+    if (alignment >= 0.999) {
+      if (otherLoops.some(loop => loop.some(id => boundaryVertices.has(id)))) return false
+      continue
+    }
+    for (const loop of otherLoops) {
+      for (let i = 0; i < loop.length; i++) {
+        boundaryEdges.delete(vertexPairKey(loop[i], loop[(i + 1) % loop.length]))
+      }
+    }
+  }
+  return boundaryEdges.size === 0
+}
+
 /**
  * Push/pull a face by distance d along its normal.
  * Extrudes a flat face, or moves an existing solid cap in either direction.
@@ -245,46 +275,10 @@ export function pushPullFace(
 
   const normal = face.normal as Vec3
   const offset = vec3Scale(normal, distance)
-  const originalVerts = face.vertices
+  const boundaryLoops = [face.vertices, ...(face.holes ?? [])]
 
-  // Determine this against the ORIGINAL model in one adjacency pass. A face
-  // is a movable solid cap when every boundary edge meets a non-coplanar wall
-  // and no boundary vertex is shared with another coplanar face. Shared
-  // coplanar vertices must stay fixed or the neighboring region deforms.
-  const boundaryLoops = [originalVerts, ...(face.holes ?? [])]
-  const boundaryVertexIds = boundaryLoops.flat()
-  const boundaryVertices = new Set(boundaryVertexIds)
-  const boundaryEdges = new Set<string>()
-  for (const loop of boundaryLoops) {
-    for (let i = 0; i < loop.length; i++) {
-      boundaryEdges.add(vertexPairKey(loop[i], loop[(i + 1) % loop.length]))
-    }
-  }
-
-  let hasCoplanarNeighbor = false
-  const supportedBoundaryEdges = new Set<string>()
-  for (const other of Object.values(model.faces)) {
-    if (other.id === faceId) continue
-    const alignment = Math.abs(vec3Dot(other.normal as Vec3, normal))
-    const otherLoops = [other.vertices, ...(other.holes ?? [])]
-    if (alignment >= 0.999) {
-      if (otherLoops.some(loop => loop.some(id => boundaryVertices.has(id)))) {
-        hasCoplanarNeighbor = true
-      }
-      continue
-    }
-    for (const loop of otherLoops) {
-      for (let i = 0; i < loop.length; i++) {
-        const key = vertexPairKey(loop[i], loop[(i + 1) % loop.length])
-        if (boundaryEdges.has(key)) supportedBoundaryEdges.add(key)
-      }
-    }
-  }
-  const isVolumeCap = !hasCoplanarNeighbor &&
-    [...boundaryEdges].every(key => supportedBoundaryEdges.has(key))
-
-  if (isVolumeCap) {
-    const vertexIds = new Set(boundaryVertexIds)
+  if (isVolumeCap(model, face)) {
+    const vertexIds = new Set(boundaryLoops.flat())
     const moves = new Map<string, Vec3>()
     for (const vertexId of vertexIds) {
       const vertex = model.vertices[vertexId]

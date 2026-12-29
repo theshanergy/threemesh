@@ -7,31 +7,11 @@
  * segment. Open paths get caps at both ends; closed-loop paths produce a
  * torus-like tube with no caps (last ring welds to the first).
  *
- * MITER MATH (the part future readers will struggle with):
- *
- * The sweep maintains a "perpendicular section" — the profile polygon rotated
- * so its plane is perpendicular to the current segment direction. At each
- * interior path vertex (a corner between incoming direction d1 and outgoing
- * direction d2, turn angle θ = angle(d1, d2), corner axis a = cross(d1, d2)):
- *
- *   1. translate the perpendicular section along the incoming segment to the
- *      corner vertex (still ⊥ d1),
- *   2. rotate it by θ/2 about `a` through the corner → this is the MITER ring,
- *      lying in the bisector plane of the two segments. It is EMITTED as the
- *      cross-section at the corner (both adjacent segment bands connect to
- *      this one ring, so corners are welded by construction),
- *   3. rotate by another θ/2 (total θ) → perpendicular section ⊥ d2, which is
- *      NOT emitted; it is the working state carried into the next segment.
- *
- * This is the plain miter WITHOUT the 1/cos(θ/2) scale: every emitted ring is
- * a congruent (rigid) copy of the profile, so side quads at corners are
- * generally non-planar (tolerated — the renderer triangulates), and sharp
- * corners of thick profiles can pinch. That matches SketchUp, which also
- * miters without scaling. The scaled alternative (projecting the section onto
- * the bisector plane along the segment direction, stretching it by
- * 1/cos(θ/2)) keeps side faces planar but distorts cross-sections; we
- * deliberately chose the rotation-only variant for congruent sections and
- * simpler math.
+ * The working section stays perpendicular to each segment. At a corner,
+ * project it along the incoming segment onto the bisector plane, then rotate
+ * the working section by the whole turn. Consecutive bands share that
+ * miter, so straight-sided profiles keep planar walls through the corner.
+ * Outer and hole loops travel together in the same section.
  *
  * Profile attachment is tolerant: the path end (open) / path vertex (closed)
  * nearest the profile centroid becomes the sweep start, and the profile is
@@ -40,20 +20,18 @@
  * There is no distance-based rejection.
  */
 
-import type { SceneModel, Vec3 } from '@/types'
+import type { Edge, SceneModel, Vec3 } from '@/types'
 import {
-  addEdge,
-  addFace,
+  appendGeometry,
   findEdge,
-  getOrCreateVertex,
+  getOrCreateVerticesBatch,
   getFaceVertexPositions,
-  getFacesForVertexPair,
   removeFace,
-  removeEdge,
-  removeOrphanedVertices,
+  removeMeshEntities,
   reverseFace,
 } from './GeometryModel'
 import {
+  polygonNormal,
   vec3Add,
   vec3Sub,
   vec3Scale,
@@ -64,7 +42,10 @@ import {
   vec3Distance,
   vec3Centroid,
 } from '@/utils/math3d'
-import { rotatePoint } from './Operations'
+import { getFaceHoleLoops } from './FaceGeometry'
+import { EDITABLE_RECORDS } from './geometryLimits'
+import { edgePairKey } from './SpatialIndex'
+import { isVolumeCap, rotatePoint } from './Operations'
 
 export interface FollowMeResult {
   model: SceneModel
@@ -144,6 +125,15 @@ function translateSection(section: Vec3[], delta: Vec3): Vec3[] {
   return section.map(p => vec3Add(p, delta))
 }
 
+/** Project each point parallel to the current segment to meet the next one. */
+function miter(section: Vec3[], pivot: Vec3, direction: Vec3, other: Vec3): Vec3[] {
+  const normal = vec3Add(direction, other)
+  const denominator = vec3Dot(normal, direction)
+  if (denominator < 1e-10) throw new Error('the path doubles back on itself')
+  return section.map(p => vec3Add(p, vec3Scale(direction,
+    vec3Dot(vec3Sub(pivot, p), normal) / denominator)))
+}
+
 /**
  * Sweep the profile face along the ordered path (Follow Me).
  * Throws a user-readable Error for invalid inputs; the model is untouched in
@@ -196,28 +186,23 @@ export function followMe(
     if (vec3Length(d) < 1e-6) throw new Error('the path contains a zero-length segment')
     dirs.push(vec3Normalize(d))
   }
-  // Reject 180° reversals — the corner axis (cross product) is undefined.
-  const cornerCount = closed ? segCount : segCount - 1
-  for (let c = 0; c < cornerCount; c++) {
-    const dIn = dirs[closed ? (c - 1 + segCount) % segCount : c]
-    const dOut = dirs[closed ? c : c + 1]
-    if (c === 0 && closed) continue // checked below with the start corner
-    if (vec3Dot(dIn, dOut) < -0.9999) throw new Error('the path doubles back on itself')
-  }
-  if (closed && vec3Dot(dirs[segCount - 1], dirs[0]) < -0.9999) {
-    throw new Error('the path doubles back on itself')
-  }
 
-  // ── Orient the profile ─────────────────────────────────────────────────────
-  // Working point order: effective normal must point ALONG the sweep direction
-  // (matches pushPullFace's distance > 0 case, so the same side-quad winding
-  // yields outward normals). If the face normal points against the first
-  // segment, traverse the profile in reverse order instead of flipping faces.
-  const faceNormal = face.normal as Vec3
+  // Give outer and inner walls opposite winding before transporting them.
   const d0 = dirs[0]
-  const alongSweep = vec3Dot(faceNormal, d0) >= 0
-  let section: Vec3[] = alongSweep ? [...profilePointsOriginal] : [...profilePointsOriginal].reverse()
-  const effNormal: Vec3 = alongSweep ? faceNormal : vec3Scale(faceNormal, -1)
+  const alongSweep = vec3Dot(face.normal, d0) >= 0
+  const effNormal = alongSweep ? face.normal : vec3Scale(face.normal, -1)
+  const holes = getFaceHoleLoops(model, face)
+  if (holes.ids.length !== (face.holes?.length ?? 0)) throw new Error('a profile opening is incomplete')
+  const positions = [profilePointsOriginal, ...holes.points]
+  const profile = [face.vertices, ...holes.ids].map((loop, i) => {
+    const reverse = (vec3Dot(polygonNormal(positions[i]), effNormal) < 0) !== (i > 0)
+    const ids = reverse ? [...loop].reverse() : loop
+    return {
+      points: reverse ? [...positions[i]].reverse() : positions[i],
+      edges: ids.map((id, j) => findEdge(model, id, ids[(j + 1) % ids.length])),
+    }
+  })
+  let section = profile.flatMap(loop => loop.points)
 
   // Minimal rotation about the start vertex bringing the profile plane ⊥ d0.
   // Zero rotation when the profile is already perpendicular to the path start
@@ -227,28 +212,16 @@ export function followMe(
   const alignSin = vec3Length(alignAxis)
   const alignCos = vec3Dot(effNormal, d0)
   const rotated = alignSin > 1e-6
+  // Each profile vertex contributes a point, two edges and one wall per
+  // step. A rotated open sweep also needs a fresh start loop and cap.
+  const extraStart = rotated && !closed ? 2 * section.length + 1 : 0
+  const records = 4 * section.length * segCount + extraStart + (closed ? 0 : 1)
+  if (records > EDITABLE_RECORDS) throw new Error('simplify the profile or path before sweeping this many segments')
   if (rotated) {
     section = rotateSection(section, startPos, vec3Scale(alignAxis, 1 / alignSin), Math.atan2(alignSin, alignCos))
   }
 
-  // ── Generate cross-section rings (see miter math in the header comment) ───
-  const rings: Vec3[][] = []
-  if (closed) {
-    // Ring at the start vertex is the miter between the LAST and FIRST
-    // segments. `section` is ⊥ d0 (the outgoing direction), so rotate
-    // BACKWARD by θ/2 to land in the bisector plane.
-    const dIn = dirs[segCount - 1]
-    const axis = vec3Cross(dIn, d0)
-    const sin = vec3Length(axis)
-    if (sin > 1e-9) {
-      const theta = Math.atan2(sin, vec3Dot(dIn, d0))
-      rings.push(rotateSection(section, startPos, vec3Scale(axis, 1 / sin), -theta / 2))
-    } else {
-      rings.push(section)
-    }
-  } else {
-    rings.push(section) // start ring, ⊥ d0
-  }
+  const rings: Vec3[][] = [closed ? miter(section, startPos, d0, dirs[segCount - 1]) : section]
 
   // Interior corners: path vertices 1..segCount-1 (open paths end one vertex
   // later with a plain translated end ring; closed paths already emitted the
@@ -258,16 +231,13 @@ export function followMe(
     section = translateSection(section, vec3Sub(pathPoints[j], pathPoints[j - 1]))
     const dIn = dirs[j - 1]
     const dOut = dirs[j % segCount]
+    rings.push(miter(section, pathPoints[j], dIn, dOut))
     const axis = vec3Cross(dIn, dOut)
     const sin = vec3Length(axis)
     if (sin > 1e-9) {
       const theta = Math.atan2(sin, vec3Dot(dIn, dOut))
       const unit = vec3Scale(axis, 1 / sin)
-      // …emit the miter ring (θ/2), keep the full-θ rotation as working state.
-      rings.push(rotateSection(section, pathPoints[j], unit, theta / 2))
       section = rotateSection(section, pathPoints[j], unit, theta)
-    } else {
-      rings.push(section) // collinear corner — plain translated ring
     }
   }
   if (!closed) {
@@ -277,124 +247,83 @@ export function followMe(
     rings.push(section)
   }
 
-  // ── Commit geometry (weld/dedupe via getOrCreateVertex / addEdge) ─────────
-  let m = model
-  const newFaceIds: string[] = []
-  const k = section.length // profile point count
-
-  const ringIds: string[][] = rings.map(ring => {
-    const ids: string[] = []
-    for (const p of ring) {
-      const [nm, vid] = getOrCreateVertex(m, p)
-      m = nm
-      ids.push(vid)
+  // A miter extending past the next turn would invert a wall. Reject the
+  // whole sweep before allocating model records, even for a closed seam.
+  for (let j = 0; j < segCount; j++) {
+    const next = rings[(j + 1) % rings.length]
+    for (let i = 0; i < section.length; i++) {
+      if (vec3Dot(vec3Sub(next[i], rings[j][i]), dirs[j]) < -1e-6) {
+        throw new Error('the profile is too wide for this path corner')
+      }
     }
+  }
+
+  // Weld all stations together before adding any edges. Keep separate id
+  // loops for the perimeter and each opening at every station.
+  const [welded, vertices] = getOrCreateVerticesBatch(model, rings.flat())
+  let cursor = 0
+  const stations = rings.map(() => profile.map(loop => {
+    const start = cursor
+    cursor += loop.points.length
+    const ids = vertices.slice(start, cursor)
+    if (new Set(ids).size !== ids.length) throw new Error('a profile boundary collapses along the path')
     return ids
+  }))
+
+  const consume = closed || rotated || isVolumeCap(model, face)
+  const base = consume ? removeFace(welded, profileFaceId) :
+    alongSweep ? reverseFace(welded, profileFaceId) : welded
+  const { materialId, layerId, hidden } = face
+  const attrs = { materialId, layerId, hidden }
+  const curved = (edge: Edge | undefined) => edge?.curve || edge?.soft || edge?.smooth || false
+  const newFaceIds: string[] = []
+  const result = appendGeometry(base, add => {
+    for (const [j, station] of stations.entries()) {
+      for (const [index, ring] of station.entries()) {
+        const source = profile[index].edges
+        const other = stations[(j + 1) % stations.length][index]
+        for (let i = 0; i < ring.length; i++) {
+          const next = (i + 1) % ring.length
+          add.edge(ring[i], ring[next], source[i] ?? { layerId })
+          if (j === segCount) continue // final station of an open sweep
+          if (ring[i] !== other[i]) {
+            const smooth = curved(source[i]) && curved(source[(i + ring.length - 1) % ring.length])
+            add.edge(ring[i], other[i], { layerId, soft: smooth, smooth })
+          }
+          const wall = [...new Set([ring[i], ring[next], other[next], other[i]])]
+          if (wall.length >= 3) newFaceIds.push(add.face(wall, attrs))
+        }
+      }
+    }
+    if (!closed) {
+      const [end, ...openings] = stations[stations.length - 1]
+      newFaceIds.push(add.face(end, { ...attrs, holes: openings }))
+      if (rotated) {
+        const [start, ...cutouts] = stations[0]
+        newFaceIds.push(add.face([...start].reverse(), { ...attrs, holes: cutouts }))
+      }
+    }
   })
 
-  // Ring loop edges (deduped — ring 0 of an unrotated profile reuses the
-  // original profile's edges).
-  for (const ids of ringIds) {
-    for (let i = 0; i < k; i++) {
-      const a = ids[i]
-      const b = ids[(i + 1) % k]
-      if (a === b) continue
-      const [nm] = addEdge(m, a, b, { layerId: face.layerId })
-      m = nm
+  if (!consume) return { model: result, newFaceIds }
+
+  // The original profile can share edges with path or neighboring faces.
+  // Retire only unused perimeter edges, in one pass including all cutouts.
+  const path = new Set(pathEdgeIds)
+  const unused = new Map<string, string>()
+  for (const loop of profile) {
+    for (const edge of loop.edges) {
+      if (edge && !path.has(edge.id)) unused.set(edgePairKey(edge.v1, edge.v2), edge.id)
     }
   }
-
-  // Bands of side faces between consecutive rings (wrapping for closed paths,
-  // which welds the last ring to the first — no caps).
-  const bandCount = closed ? rings.length : rings.length - 1
-  for (let b = 0; b < bandCount; b++) {
-    const A = ringIds[b]
-    const B = ringIds[(b + 1) % rings.length]
-    for (let i = 0; i < k; i++) {
-      const i1 = (i + 1) % k
-      // Longitudinal edge
-      if (A[i] !== B[i]) {
-        const [nm] = addEdge(m, A[i], B[i], { layerId: face.layerId })
-        m = nm
-      }
-      // Side quad — same winding as pushPullFace with distance > 0.
-      const quad = [A[i], A[i1], B[i1], B[i]]
-      const cycle: string[] = []
-      for (const vid of quad) {
-        if (cycle[cycle.length - 1] !== vid) cycle.push(vid)
-      }
-      while (cycle.length > 1 && cycle[0] === cycle[cycle.length - 1]) cycle.pop()
-      if (new Set(cycle).size < 3) continue // pinched corner — degenerate quad
-      const [nm, fid] = addFace(m, cycle, { materialId: face.materialId, layerId: face.layerId })
-      m = nm
-      newFaceIds.push(fid)
+  for (const other of Object.values(result.faces)) {
+    if (!unused.size) break
+    for (const loop of [other.vertices, ...(other.holes ?? [])]) {
+      for (let i = 0; i < loop.length; i++) unused.delete(edgePairKey(loop[i], loop[(i + 1) % loop.length]))
     }
   }
-
-  // ── Caps + original face ───────────────────────────────────────────────────
-  const originalVerts = face.vertices
-  const ring0 = ringIds[0]
-  const originalSet = new Set(originalVerts)
-  const ring0IsOriginal =
-    ring0.length === originalVerts.length && ring0.every(id => originalSet.has(id))
-
-  /** Remove the original profile face plus its edges that no longer border a
-   * face (never touching path edges), then orphaned vertices — the same
-   * cleanup pushPullFace does for volume caps. */
-  const consumeOriginalFace = (): void => {
-    m = removeFace(m, profileFaceId)
-    const pathEdgeSet = new Set(pathEdgeIds)
-    for (let i = 0; i < originalVerts.length; i++) {
-      const v1 = originalVerts[i]
-      const v2 = originalVerts[(i + 1) % originalVerts.length]
-      if (getFacesForVertexPair(m, v1, v2).length === 0) {
-        const edge = findEdge(m, v1, v2)
-        if (edge && !pathEdgeSet.has(edge.id)) m = removeEdge(m, edge.id)
-      }
-    }
-    m = removeOrphanedVertices(m)
+  return {
+    model: unused.size ? removeMeshEntities(result, new Set(unused.values())) : result,
+    newFaceIds,
   }
-
-  if (closed) {
-    // Closed sweep: no caps; the original profile is always consumed.
-    consumeOriginalFace()
-  } else {
-    // End cap: last ring in working order → normal along the final direction.
-    const endIds = ringIds[ringIds.length - 1]
-    if (new Set(endIds).size >= 3) {
-      const [nm, fid] = addFace(m, endIds, { materialId: face.materialId, layerId: face.layerId })
-      m = nm
-      newFaceIds.push(fid)
-    }
-
-    if (ring0IsOriginal) {
-      // Profile stayed in place — mirror pushPullFace's original-face rules:
-      // a face capping an existing volume becomes interior → remove it; a
-      // standalone face is kept as the start cap, flipped outward if needed.
-      const isVolumeCap = originalVerts.every((v1, i) => {
-        const v2 = originalVerts[(i + 1) % originalVerts.length]
-        return getFacesForVertexPair(model, v1, v2).some(
-          f => f.id !== profileFaceId && Math.abs(vec3Dot(f.normal as Vec3, faceNormal)) < 0.999,
-        )
-      })
-      if (isVolumeCap) {
-        consumeOriginalFace()
-      } else if (alongSweep) {
-        // Normal pointed along the sweep — flip so the start cap faces out.
-        m = reverseFace(m, profileFaceId)
-      }
-    } else {
-      // Profile was rotated to the path start — the original face is consumed
-      // and a fresh start cap is built at ring 0 (reversed → faces backward).
-      consumeOriginalFace()
-      const startIds = [...ring0].reverse()
-      if (new Set(startIds).size >= 3) {
-        const [nm, fid] = addFace(m, startIds, { materialId: face.materialId, layerId: face.layerId })
-        m = nm
-        newFaceIds.push(fid)
-      }
-    }
-  }
-
-  return { model: m, newFaceIds: newFaceIds.filter(id => m.faces[id]) }
 }

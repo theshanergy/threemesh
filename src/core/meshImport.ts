@@ -1,12 +1,13 @@
 import * as THREE from 'three'
 import type { DefinitionGeometry, Edge, Face, Material, Vertex } from '@/types'
+import { EDITABLE_RECORDS } from './geometryLimits'
 import { baseColorMap } from './importTextures'
 import { genId } from '@/utils/id'
+export { EDITABLE_RECORDS } from "./geometryLimits"
 
 // The old 50,000-triangle ceiling implicitly admitted 350,000 editable
 // records for disconnected triangles. Charge the actual welded mesh instead.
 // The separate byte budget bounds temporary buffers *before* expansion.
-export const EDITABLE_RECORDS = 350_000
 export const MESH_BUFFER_BYTES = 256 * 1024 * 1024
 const CHUNK = 2048
 
