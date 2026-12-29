@@ -33,6 +33,7 @@ import type {
 	ModelUnits,
 	Vec3,
 } from '@/types'
+import { assertComponentGraph } from './ComponentGraph'
 import { genId } from '@/utils/id'
 import { polygonNormal } from '@/utils/math3d'
 import { normalizeUnits } from '@/utils/units'
@@ -95,17 +96,24 @@ interface ValidatedGeometry {
 	instances: Record<string, ComponentInstance>
 }
 
+function validateId(id: string): void {
+	// Entity IDs double as plain-object keys and parts of composite edge keys.
+	if (!id || id in Object.prototype || id.includes('|') || id.includes('\0')) throw new Error(`Invalid entity id "${id}".`)
+}
+
 /**
  * Validate one geometry dict set (root soup or a definition's local geometry).
  * `where` labels error messages; `definitionIds` is the set of valid
  * definition ids that instances may reference.
  */
 function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>): ValidatedGeometry {
+	if (raw.brep != null) throw new Error('This document contains exact BRep geometry. Open it in a BRep-compatible version of ThreeMesh.')
 	// Vertices
 	const rawVertices = raw.vertices
 	if (rawVertices !== undefined && !isDict(rawVertices)) throw new Error(`${where}: "vertices" is not an object.`)
 	const vertices: Record<string, Vertex> = {}
 	for (const id of Object.keys(rawVertices ?? {})) {
+		validateId(id)
 		const v = (rawVertices as Dict)[id]
 		if (!isDict(v)) throw new Error(`Vertex "${id}" in ${where} is not an object.`)
 		for (const field of ['x', 'y', 'z'] as const) {
@@ -119,6 +127,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	if (rawEdges !== undefined && !isDict(rawEdges)) throw new Error(`${where}: "edges" is not an object.`)
 	const edges: Record<string, Edge> = {}
 	for (const id of Object.keys(rawEdges ?? {})) {
+		validateId(id)
 		const e = (rawEdges as Dict)[id]
 		if (!isDict(e)) throw new Error(`Edge "${id}" in ${where} is not an object.`)
 		if (typeof e.v1 !== 'string' || typeof e.v2 !== 'string') {
@@ -143,6 +152,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	if (rawFaces !== undefined && !isDict(rawFaces)) throw new Error(`${where}: "faces" is not an object.`)
 	const faces: Record<string, Face> = {}
 	for (const id of Object.keys(rawFaces ?? {})) {
+		validateId(id)
 		const f = (rawFaces as Dict)[id]
 		if (!isDict(f)) throw new Error(`Face "${id}" in ${where} is not an object.`)
 		if (!Array.isArray(f.vertices) || f.vertices.length < 3) {
@@ -195,6 +205,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	if (rawInstances !== undefined && !isDict(rawInstances)) throw new Error(`${where}: instances dict is not an object.`)
 	const instances: Record<string, ComponentInstance> = {}
 	for (const [id, inst] of Object.entries(rawInstances ?? {})) {
+		validateId(id)
 		instances[id] = validateInstance(id, inst, where, definitionIds)
 	}
 
@@ -230,6 +241,9 @@ function validateInstance(id: string, inst: unknown, where: string, definitionId
 
 function validateSceneModel(raw: unknown): SceneModel {
 	if (!isDict(raw)) throw new Error('Model is not an object.')
+	if (!isDict(raw.vertices) && !isDict(raw.edges) && !isDict(raw.faces)) {
+		throw new Error('Missing model geometry. Open a ThreeMesh document.')
+	}
 
 	// Definitions first — instances everywhere need the id set.
 	const rawDefs = raw.componentDefinitions
@@ -238,6 +252,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 
 	const componentDefinitions: Record<string, ComponentDefinition> = {}
 	for (const [id, def] of Object.entries(rawDefs ?? {})) {
+		validateId(id)
 		if (!isDict(def)) throw new Error(`Component definition "${id}" is not an object.`)
 		if (!isDict(def.geometry)) throw new Error(`Component definition "${id}" has no geometry.`)
 		const name = typeof def.name === 'string' ? def.name : 'Component'
@@ -257,17 +272,15 @@ function validateSceneModel(raw: unknown): SceneModel {
 		}
 	}
 
-	// Reject definition cycles (a definition containing itself, directly or
-	// transitively, would recurse forever in editors/exporters).
-	assertNoDefinitionCycles(componentDefinitions)
-
 	// Root geometry + root-level instances
 	const rootGeo = validateGeometry(raw, 'model', definitionIds)
+	assertComponentGraph(componentDefinitions, rootGeo.instances)
 
 	// Materials
 	if (raw.materials !== undefined && !isDict(raw.materials)) throw new Error('"materials" is not an object.')
 	const materials: Record<string, Material> = {}
 	for (const [id, m] of Object.entries((raw.materials as Dict) ?? {})) {
+		validateId(id)
 		if (!isDict(m)) throw new Error(`Material "${id}" is not an object.`)
 		const opacity = isFinite3(m.opacity) ? Math.min(1, Math.max(0, m.opacity as number)) : 1
 		// Textures must be embedded data: URLs — a model file must never trigger
@@ -299,6 +312,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 	if (raw.layers !== undefined && !isDict(raw.layers)) throw new Error('"layers" is not an object.')
 	const layers: Record<string, Layer> = {}
 	for (const [id, l] of Object.entries((raw.layers as Dict) ?? {})) {
+		validateId(id)
 		if (!isDict(l)) throw new Error(`Layer "${id}" is not an object.`)
 		layers[id] = {
 			id,
@@ -320,6 +334,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 	const guides: Record<string, Guide> = {}
 	if (raw.guides !== undefined && !isDict(raw.guides)) throw new Error('"guides" is not an object.')
 	for (const [id, g] of Object.entries((raw.guides as Dict) ?? {})) {
+		validateId(id)
 		if (!isDict(g)) continue
 		if (g.type === 'point' && isFinite3(g.x) && isFinite3(g.y) && isFinite3(g.z)) {
 			const anchor =
@@ -348,6 +363,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 	if (raw.sectionPlanes !== undefined && !isDict(raw.sectionPlanes)) throw new Error('"sectionPlanes" is not an object.')
 	let sawActive = false
 	for (const [id, sp] of Object.entries((raw.sectionPlanes as Dict) ?? {})) {
+		validateId(id)
 		if (!isDict(sp)) continue
 		if (!Array.isArray(sp.origin) || sp.origin.length !== 3 || !sp.origin.every(isFinite3)) continue
 		if (!Array.isArray(sp.normal) || sp.normal.length !== 3 || !sp.normal.every(isFinite3)) continue
@@ -374,6 +390,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 	const vec3Of = (v: unknown): Vec3 | null =>
 		Array.isArray(v) && v.length === 3 && v.every(isFinite3) ? [v[0] as number, v[1] as number, v[2] as number] : null
 	for (const [id, a] of Object.entries((raw.annotations as Dict) ?? {})) {
+		validateId(id)
 		if (!isDict(a)) continue
 		const layerId = typeof a.layerId === 'string' && layers[a.layerId] ? a.layerId : activeLayerId
 		if (a.kind === 'dimension') {
@@ -542,25 +559,6 @@ function validateStyleState(raw: Dict): SceneStyleState {
 		sunAzimuth: numOr(raw.sunAzimuth, d.sunAzimuth, 0, 360),
 		sunAltitude: numOr(raw.sunAltitude, d.sunAltitude, 5, 90),
 	}
-}
-
-function assertNoDefinitionCycles(defs: Record<string, ComponentDefinition>): void {
-	const visiting = new Set<string>()
-	const done = new Set<string>()
-	const visit = (defId: string, path: string[]): void => {
-		if (done.has(defId)) return
-		if (visiting.has(defId)) {
-			throw new Error(`Component definitions form a cycle (${[...path, defId].join(' → ')}) — file is invalid.`)
-		}
-		visiting.add(defId)
-		const def = defs[defId]
-		for (const child of Object.values(def?.geometry.instances ?? {})) {
-			if (defs[child.definitionId]) visit(child.definitionId, [...path, defId])
-		}
-		visiting.delete(defId)
-		done.add(defId)
-	}
-	for (const id of Object.keys(defs)) visit(id, [])
 }
 
 // ─── Deserialize ─────────────────────────────────────────────────────────────

@@ -35,7 +35,7 @@ interface ClipboardData {
   faces: Face[]
   /** Instances with world transforms (from the focus model). */
   instances: ComponentInstance[]
-  /** Every definition (deep) the instances reference, cloned at copy time. */
+  /** Every definition (deep) the instances reference, immutable at copy time. */
   definitions: Record<string, ComponentDefinition>
 }
 
@@ -52,14 +52,13 @@ function collectDefinitions(
   model: SceneModel,
   definitionId: string,
   out: Record<string, ComponentDefinition>,
-  depth = 0,
 ): void {
-  if (depth > 32 || out[definitionId]) return
+  if (out[definitionId]) return
   const def = model.componentDefinitions[definitionId]
   if (!def) return
-  out[definitionId] = structuredClone(def)
+  out[definitionId] = def
   for (const child of Object.values(def.geometry.instances ?? {})) {
-    collectDefinitions(model, child.definitionId, out, depth + 1)
+    collectDefinitions(model, child.definitionId, out)
   }
 }
 
@@ -83,7 +82,7 @@ export function copySelectionToClipboard(): boolean {
   const instances: ComponentInstance[] = []
   for (const iid of instanceIds) {
     const inst = focus.componentInstances[iid]
-    instances.push(structuredClone(inst))
+    instances.push(inst)
     // Definitions come from the FULL model — the focus model carries them too,
     // but this is explicit about where definitions live.
     collectDefinitions(s.model, inst.definitionId, definitions)
@@ -131,7 +130,7 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
   let defsChanged = false
   for (const [id, def] of Object.entries(clip.definitions)) {
     if (!componentDefinitions[id]) {
-      componentDefinitions[id] = structuredClone(def)
+      componentDefinitions[id] = def
       defsChanged = true
     }
   }
@@ -164,7 +163,7 @@ function mergeClipboard(model: SceneModel, clip: ClipboardData, delta: Vec3): [S
       transform[12] += delta[0]
       transform[13] += delta[1]
       transform[14] += delta[2]
-      componentInstances[nid] = { ...structuredClone(inst), id: nid, transform }
+      componentInstances[nid] = { ...inst, id: nid, transform }
       newIds.push(nid)
     }
     m = { ...m, componentInstances }
@@ -191,7 +190,7 @@ export function pasteClipboard(opts: { inPlace: boolean }): boolean {
     return nm
   })
   if (newIds.length === 0) return false
-  s.applyModel(next)
+  if (!s.applyModel(next)) return false
   s.setSelection(newIds)
   s.pushToHistory(opts.inPlace ? 'Paste In Place' : 'Paste')
 

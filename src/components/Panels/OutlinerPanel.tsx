@@ -24,11 +24,10 @@ const nameMatches = (model: SceneModel, instance: ComponentInstance, query: stri
 	instanceDisplayName(model, instance).toLowerCase().includes(query)
 
 /** True when this instance or any descendant matches the filter. */
-const subtreeMatches = (model: SceneModel, instance: ComponentInstance, query: string, depth = 0): boolean => {
-	if (depth > 32) return false
+const subtreeMatches = (model: SceneModel, instance: ComponentInstance, query: string): boolean => {
 	if (nameMatches(model, instance, query)) return true
 	const def = model.componentDefinitions[instance.definitionId]
-	return Object.values(def?.geometry.instances ?? {}).some((child) => subtreeMatches(model, child, query, depth + 1))
+	return Object.values(def?.geometry.instances ?? {}).some((child) => subtreeMatches(model, child, query))
 }
 
 /** Render a name with the matched substring highlighted. */
@@ -57,7 +56,7 @@ function handleDrop(sourcePath: string[] | null, targetPath: string[] | null): v
 		return
 	}
 	if (result.model === s.model) return // silent no-op (same container)
-	s.applyModel(result.model)
+	if (!s.applyModel(result.model)) return
 	s.clearSelection()
 	s.pushToHistory('Reparent')
 }
@@ -98,7 +97,7 @@ const InstanceNode: React.FC<InstanceNodeProps> = ({
 
 	// Filter: hide rows whose subtree contains no match; ancestors of a match
 	// stay visible (this check IS the ancestor rule).
-	const visibleChildren = query ? children.filter((c) => subtreeMatches(model, c, query, depth + 1)) : children
+	const visibleChildren = query ? children.filter((c) => subtreeMatches(model, c, query)) : children
 	if (query && !nameMatches(model, instance, query) && visibleChildren.length === 0) return null
 
 	const commitRename = () => {
@@ -217,7 +216,7 @@ const InstanceNode: React.FC<InstanceNodeProps> = ({
 					{instance.hidden ? <EyeOff size={11} strokeWidth={1.5} /> : <Eye size={11} strokeWidth={1.5} />}
 				</button>
 			</div>
-			{isExpanded && depth < 32 &&
+			{isExpanded &&
 				visibleChildren.map((child) => (
 					<InstanceNode
 						key={child.id}

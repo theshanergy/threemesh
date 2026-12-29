@@ -77,7 +77,7 @@ export function getInstanceWorldVertexPositions(model: SceneModel, instanceId: s
   const instance = model.componentInstances[instanceId]
   if (!instance) return []
   const positions: Vec3[] = []
-  collectWorldVertexPositions(model, instance, new THREE.Matrix4(), positions, 0)
+  collectWorldVertexPositions(model, instance, new THREE.Matrix4(), positions)
   return positions
 }
 
@@ -86,9 +86,7 @@ function collectWorldVertexPositions(
   instance: ComponentInstance,
   parentMatrix: THREE.Matrix4,
   out: Vec3[],
-  depth: number,
 ): void {
-  if (depth > 32) return
   const def = getInstanceDefinition(model, instance)
   if (!def) return
   const matrix = parentMatrix.clone().multiply(new THREE.Matrix4().fromArray(instance.transform))
@@ -98,7 +96,7 @@ function collectWorldVertexPositions(
     out.push([v.x, v.y, v.z])
   }
   for (const child of Object.values(def.geometry.instances ?? {})) {
-    collectWorldVertexPositions(model, child, matrix, out, depth + 1)
+    collectWorldVertexPositions(model, child, matrix, out)
   }
 }
 

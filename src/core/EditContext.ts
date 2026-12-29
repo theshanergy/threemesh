@@ -79,6 +79,24 @@ export function resolveEditContext(model: SceneModel, path: string[]): ResolvedE
   return { container, matrix, definitionId }
 }
 
+/** Place a local instance without transforming or copying the containing mesh. */
+export function insertInstance(model: SceneModel, path: string[], instance: ComponentInstance): SceneModel {
+  if (!path.length) {
+    return { ...model, componentInstances: { ...model.componentInstances, [instance.id]: instance } }
+  }
+  const id = resolveEditContext(model, path)?.definitionId
+  if (!id) throw new Error('The destination component no longer exists.')
+  const def = model.componentDefinitions[id]
+  const instances = { ...def.geometry.instances, [instance.id]: instance }
+  return {
+    ...model,
+    componentDefinitions: {
+      ...model.componentDefinitions,
+      [id]: { ...def, geometry: { ...def.geometry, instances } },
+    },
+  }
+}
+
 /** Longest valid prefix of an editing path against a (possibly new) model. */
 export function validateEditingPath(model: SceneModel, path: string[]): string[] {
   if (path.length === 0) return path
@@ -88,7 +106,7 @@ export function validateEditingPath(model: SceneModel, path: string[]): string[]
     const inst = container.instances[id]
     if (!inst) break
     const def = model.componentDefinitions[inst.definitionId]
-    if (!def) break
+    if (!def || inst.locked || !new THREE.Matrix4().fromArray(inst.transform).determinant()) break
     valid.push(id)
     container = {
       vertices: def.geometry.vertices,
@@ -144,7 +162,6 @@ export function getEditContextBoundaryCorners(
     resolved.container,
     new THREE.Matrix4(),
     bounds,
-    0,
   )
   if (bounds.isEmpty()) return null
 
@@ -179,9 +196,7 @@ function collectContainerBounds(
   container: EditContainer,
   matrix: THREE.Matrix4,
   bounds: THREE.Box3,
-  depth: number,
 ): void {
-  if (depth > 32) return
   const point = new THREE.Vector3()
   for (const vertex of Object.values(container.vertices)) {
     point.set(vertex.x, vertex.y, vertex.z).applyMatrix4(matrix)
@@ -201,7 +216,6 @@ function collectContainerBounds(
       },
       childMatrix,
       bounds,
-      depth + 1,
     )
   }
 }

@@ -618,7 +618,7 @@ export class SceneSync {
 				openPath: onPath ? path.slice(1) : null,
 				dimmed,
 				selectedAsWhole,
-			}, 0)
+			})
 			this.instanceGroup.add(group)
 			this.instanceObjects.set(instance.id, group)
 			this.instanceSigs.set(instance.id, {
@@ -784,7 +784,6 @@ export class SceneSync {
 			dimmed: boolean
 			selectedAsWhole: boolean
 		},
-		depth: number,
 	): THREE.Group {
 		const group = new THREE.Group()
 		group.name = `instance_${instance.id}`
@@ -880,25 +879,23 @@ export class SceneSync {
 		}
 
 		// Nested child instances (matrices compose through the scene graph).
-		if (depth < 32) {
-			for (const child of Object.values(geo.instances ?? {})) {
-				if ((child.hidden && !this.hiddenGeometry) || model.layers[child.layerId]?.visible === false) continue
-				const childDef = model.componentDefinitions[child.definitionId]
-				if (!childDef) continue
-				let childOpts: typeof opts
-				if (isAncestorOfOpen && opts.openPath![0] === child.id) {
-					childOpts = { openPath: opts.openPath!.slice(1), dimmed: false, selectedAsWhole: false }
-				} else if (isAncestorOfOpen) {
-					childOpts = { openPath: null, dimmed: true, selectedAsWhole: false }
-				} else if (isOpenContext) {
-					childOpts = { openPath: null, dimmed: false, selectedAsWhole: selectedIds.has(child.id) }
-				} else {
-					childOpts = { openPath: null, dimmed: opts.dimmed, selectedAsWhole: opts.selectedAsWhole }
-				}
-				if (child.hidden) childOpts.dimmed = true
-				const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts, depth + 1)
-				group.add(childGroup)
+		for (const child of Object.values(geo.instances ?? {})) {
+			if ((child.hidden && !this.hiddenGeometry) || model.layers[child.layerId]?.visible === false) continue
+			const childDef = model.componentDefinitions[child.definitionId]
+			if (!childDef) continue
+			let childOpts: typeof opts
+			if (isAncestorOfOpen && opts.openPath![0] === child.id) {
+				childOpts = { openPath: opts.openPath!.slice(1), dimmed: false, selectedAsWhole: false }
+			} else if (isAncestorOfOpen) {
+				childOpts = { openPath: null, dimmed: true, selectedAsWhole: false }
+			} else if (isOpenContext) {
+				childOpts = { openPath: null, dimmed: false, selectedAsWhole: selectedIds.has(child.id) }
+			} else {
+				childOpts = { openPath: null, dimmed: opts.dimmed, selectedAsWhole: opts.selectedAsWhole }
 			}
+			if (child.hidden) childOpts.dimmed = true
+			const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts)
+			group.add(childGroup)
 		}
 
 		group.matrixAutoUpdate = false

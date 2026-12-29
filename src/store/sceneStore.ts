@@ -29,9 +29,23 @@ import { updateEdges, softenEdgesByAngle } from '@/core/SoftenEdges'
 import { moveSelection, rotateSelection, scaleSelection, pushPullFace } from '@/core/Operations'
 import { makeGroup, makeComponent, explodeInstance, duplicateInstance } from '@/core/GroupOperations'
 import { applySectionActiveState } from '@/core/SectionPlanes'
-import { withEditContext, withEditContextR, getFocusModel, validateEditingPath } from '@/core/EditContext'
+import { withEditContext, withEditContextR, validateEditingPath } from '@/core/EditContext'
 import { useUIStore } from '@/store/uiStore'
 import { pauseSceneAutosave, sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
+import { assertComponentGraph } from '@/core/ComponentGraph'
+import { showToast } from '@/store/dialogStore'
+
+function canInstallGraph(model: SceneModel, current: SceneModel): boolean {
+  if (current.componentDefinitions === model.componentDefinitions &&
+      current.componentInstances === model.componentInstances) return true
+  try {
+    assertComponentGraph(model.componentDefinitions, model.componentInstances)
+    return true
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Invalid component hierarchy.', 'error')
+    return false
+  }
+}
 
 const MAX_HISTORY = 100
 
@@ -238,7 +252,7 @@ export interface SceneState {
 
   // Actions — Model
   loadModel(model: SceneModel): void
-  applyModel(model: SceneModel): void
+  applyModel(model: SceneModel): boolean
   resetModel(): void
 }
 
@@ -265,11 +279,10 @@ export const useSceneStore = create<SceneState>()(
 
     openEditContext(instanceId) {
       const state = get()
-      const focus = getFocusModel(state.model, state.editingPath)
-      const instance = focus.componentInstances[instanceId]
-      if (!instance || instance.locked) return
+      const path = [...state.editingPath, instanceId]
+      if (validateEditingPath(state.model, path) !== path) return
       set({
-        editingPath: [...state.editingPath, instanceId],
+        editingPath: path,
         historyRevision: state.historyRevision + 1,
         selection: { ...state.selection, ids: [] },
       })
@@ -479,7 +492,7 @@ export const useSceneStore = create<SceneState>()(
           const result = makeGroup(m, state.selection.ids)
           return result ? [result.model, result.instanceId] : [m, null]
         })
-      if (!instanceId) return null
+      if (!instanceId || !canInstallGraph(newModel, state.model)) return null
       set({
         model: newModel,
         selection: { ...state.selection, ids: [instanceId] },
@@ -495,7 +508,7 @@ export const useSceneStore = create<SceneState>()(
           const result = makeComponent(m, state.selection.ids, name)
           return result ? [result.model, result.instanceId] : [m, null]
         })
-      if (!instanceId) return null
+      if (!instanceId || !canInstallGraph(newModel, state.model)) return null
       set({
         model: newModel,
         selection: { ...state.selection, ids: [instanceId] },
@@ -537,7 +550,7 @@ export const useSceneStore = create<SceneState>()(
           const result = duplicateInstance(m, instanceId)
           return result ? [result.model, result.instanceId] : [m, null]
         })
-      if (!newId) return null
+      if (!newId || !canInstallGraph(newModel, state.model)) return null
       set({
         model: newModel,
         selection: { ...state.selection, ids: [newId] },
@@ -801,16 +814,19 @@ export const useSceneStore = create<SceneState>()(
     },
 
     loadModel(model) {
+      assertComponentGraph(model.componentDefinitions, model.componentInstances)
       set(replaceDocument(get(), model))
     },
 
     applyModel(model) {
       const state = get()
+      if (!canInstallGraph(model, state.model)) return false
       set({
         model,
         editingPath: validateEditingPath(model, state.editingPath),
         modelVersion: state.modelVersion + 1,
       })
+      return true
     },
 
     resetModel() {

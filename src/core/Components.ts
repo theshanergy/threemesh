@@ -9,15 +9,16 @@
  *   activates so it can be repositioned immediately — SketchUp Web's
  *   ghost-attached-to-cursor placement is deferred (MoveTool's machinery
  *   expects a live mousedown).
- * - Panel actions operate at the ROOT context. An open edit context is
- *   closed first: placing inside an open definition could nest a definition
- *   inside itself (cycle), and instance selection is context-scoped.
+ * - Placement respects the open component. Graph validation rejects cycles
+ *   before the model, selection or history can change. Delete and select-all
+ *   operate at the root.
  */
 
 import type { SceneModel, ComponentDefinition, ComponentInstance } from '@/types'
 import { genId } from '@/utils/id'
 import { useSceneStore } from '@/store/sceneStore'
 import { getToolManager } from '@/utils/globals'
+import { insertInstance } from './EditContext'
 import { IDENTITY_MAT4 } from './GroupOperations'
 
 /** Root-level instance ids referencing a definition. */
@@ -32,11 +33,8 @@ export function rootInstanceIdsOf(model: SceneModel, definitionId: string): stri
  * select it and hand it to the Move tool (see header). One history entry.
  */
 export function placeDefinitionInstance(definitionId: string): string | null {
-	const s = useSceneStore.getState()
-	if (!s.model.componentDefinitions[definitionId]) return null
-	if (s.editingPath.length > 0) s.setEditingPathAction([])
-
 	const st = useSceneStore.getState()
+	if (!st.model.componentDefinitions[definitionId]) return null
 	const model = st.model
 	const instId = genId()
 	const instance: ComponentInstance = {
@@ -48,10 +46,7 @@ export function placeDefinitionInstance(definitionId: string): string | null {
 		hidden: false,
 		locked: false,
 	}
-	st.applyModel({
-		...model,
-		componentInstances: { ...model.componentInstances, [instId]: instance },
-	})
+	if (!st.applyModel(insertInstance(model, st.editingPath, instance))) return null
 	st.setSelection([instId])
 	st.pushToHistory('Place Component')
 	getToolManager()?.setActiveTool('move')

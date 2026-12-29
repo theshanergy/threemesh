@@ -163,6 +163,7 @@ export function reparentInstance(model: SceneModel, sourcePath: string[], target
 			return refuse('Cannot nest a group/component inside itself.')
 		}
 		newParentWorld = pathWorldMatrix(targetRecords)
+		if (!newParentWorld.determinant()) return refuse('Cannot place an instance in a component with zero scale.')
 	}
 
 	// No-op guard: already in that container (silent — model returned unchanged).
