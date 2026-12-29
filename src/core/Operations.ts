@@ -2,20 +2,16 @@
  * Operations — higher-level geometry operations like push/pull, offset, move.
  */
 
-import type { SceneModel, Edge, Vec3 } from '@/types'
+import type { SceneModel, Edge, Face, Vec3 } from '@/types'
 import { canonicalCycleKey, edgePairKey as vertexPairKey } from './SpatialIndex'
 import { expandGeometrySelection, mergeGeometry } from './GeometryBatch'
+import { boundariesIntersect, loopRelation, overlappingFaces, resolveLoopPositions } from './FaceGeometry'
 import {
   appendGeometry,
-  addVertex,
-  addEdge,
-  addFace,
-  removeFace,
   reverseFace,
   findEdge,
   removeOrphanedVertices,
   getVertexPos,
-  getFaceVertexPositions,
   moveVertices,
 } from './GeometryModel'
 import {
@@ -27,7 +23,7 @@ import {
   vec3Cross,
   polygonArea,
   polygonNormal,
-  pointInPlanarPolygon,
+  arePointsCoplanar,
 } from '@/utils/math3d'
 import {
   translateInstances,
@@ -601,89 +597,115 @@ export function scaleSelection(
 // ─── Offset Face ──────────────────────────────────────────────────────────────
 
 /**
- * Full offset: removes the original face, creates ring quads and a new inner face.
+ * Expanding an island takes area from its host. Its parent hole must grow
+ * with it, without crossing another cutout or painting over adjacent faces.
+ * A face already inside the original perimeter is unaffected by the rim.
  */
-export function offsetFaceComplete(
-  model: SceneModel,
-  faceId: string,
-  distance: number,
-): SceneModel {
+function outsetHost(
+  model: SceneModel, face: Face, source: Vec3[], offset: Vec3[], normal: Vec3,
+): { face: Face; index: number } | null | false {
+  let host: { face: Face; index: number } | null = null
+  let key: string | undefined
+  for (const other of overlappingFaces(model, offset)) {
+    if (other.id === face.id || Math.abs(vec3Dot(normal, other.normal)) < 0.999999) continue
+    const points = resolveLoopPositions(model, other.vertices)
+    if (!points || !points.every(p => Math.abs(vec3Dot(normal, vec3Sub(p, source[0]))) < 1e-4)) continue
+    const relation = loopRelation(offset, points, normal)
+    if (relation === 'disjoint') continue
+    if (relation === 'contact') return false
+    if (relation === 'contains') {
+      if (loopRelation(points, source, normal) !== 'inside') return false
+      continue
+    }
+
+    // A more distant ancestor can contain both contours in a larger hole.
+    let clear = false
+    for (const [index, loop] of (other.holes ?? []).entries()) {
+      key ??= canonicalCycleKey(face.vertices)
+      if (canonicalCycleKey(loop) === key) {
+        if (host || model.layers[other.layerId]?.locked) return false
+        host = { face: other, index }
+        clear = true
+        continue
+      }
+      const hole = resolveLoopPositions(model, loop)
+      if (!hole) return false
+      const holeRelation = loopRelation(offset, hole, normal)
+      if (holeRelation === 'inside') clear = true
+      else if (holeRelation !== 'disjoint') return false
+    }
+    if (!clear) return false
+  }
+  return host
+}
+
+/**
+ * Offset the outside perimeter, positive outward. Each side of the new
+ * contour is one editable face. A collapsing, self-intersecting or touching
+ * contour would require polygon clipping, so leave the original intact.
+ */
+export function offsetFaceComplete(model: SceneModel, faceId: string, distance: number): SceneModel {
   const face = model.faces[faceId]
-  if (!face) return model
+  if (!face || !Number.isFinite(distance) || distance === 0) return model
+  const points = resolveLoopPositions(model, face.vertices)
+  if (!points || points.length < 3 || !arePointsCoplanar(points)) return model
 
-  const verts = face.vertices
-  const points = getFaceVertexPositions(model, face) as Vec3[]
-  const normal = face.normal as Vec3
-  const n = verts.length
-
-  const offsetPoints: Vec3[] = []
+  const n = points.length
+  const normal = polygonNormal(points)
+  const directions = points.map((p, i) => vec3Normalize(vec3Sub(points[(i + 1) % n], p)))
+  const outward = directions.map(d => vec3Cross(d, normal))
+  const offset: Vec3[] = []
   for (let i = 0; i < n; i++) {
-    const prev = points[(i - 1 + n) % n]
-    const curr = points[i]
-    const next = points[(i + 1) % n]
-
-    const d1 = vec3Normalize(vec3Sub(curr, prev))
-    const d2 = vec3Normalize(vec3Sub(next, curr))
-    const perp1 = vec3Normalize(vec3Cross(d1, normal))
-    const perp2 = vec3Normalize(vec3Cross(d2, normal))
-    const bisector = vec3Normalize(vec3Add(perp1, perp2))
-    const dotP = vec3Dot(bisector, perp1)
-    const scaleFactor = Math.abs(dotP) < 0.01 ? distance : distance / dotP
-    offsetPoints.push(vec3Add(curr, vec3Scale(bisector, scaleFactor)))
+    const previous = outward[(i + n - 1) % n]
+    const bisector = vec3Add(previous, outward[i])
+    const denominator = vec3Dot(bisector, previous)
+    if (denominator <= 1e-10) return model
+    const point = vec3Add(points[i], vec3Scale(bisector, distance / denominator))
+    if (!point.every(Number.isFinite)) return model
+    offset.push(point)
   }
 
-  let m = model
-  const innerIds: string[] = []
-  for (const pos of offsetPoints) {
-    const [nm, id] = addVertex(m, pos[0], pos[1], pos[2])
-    m = nm
-    innerIds.push(id)
-  }
-
-  // Inner loop edges
+  // Even a simple contour can have turned inside out past a local collapse.
   for (let i = 0; i < n; i++) {
-    const [nm] = addEdge(m, innerIds[i], innerIds[(i + 1) % n], { layerId: face.layerId })
-    m = nm
+    const edge = vec3Sub(offset[(i + 1) % n], offset[i])
+    if (vec3Dot(edge, directions[i]) <= 1e-8) return model
   }
+  const inset = distance < 0
+  if (boundariesIntersect(offset, normal) ||
+      loopRelation(offset, points, normal) !== (inset ? 'inside' : 'contains')) return model
 
-  // Spoke edges
-  for (let i = 0; i < n; i++) {
-    const [nm] = addEdge(m, verts[i], innerIds[i], { layerId: face.layerId })
-    m = nm
+  const coreHoles: string[][] = []
+  const rimHoles: string[][] = []
+  if (inset) {
+    for (const loop of face.holes ?? []) {
+      const hole = resolveLoopPositions(model, loop)
+      if (!hole) return model
+      const relation = loopRelation(hole, offset, normal)
+      if (relation === 'inside') coreHoles.push(loop)
+      else if (relation === 'disjoint') rimHoles.push(loop)
+      else return model
+    }
   }
+  const host = inset ? null : outsetHost(model, face, points, offset, normal)
+  if (host === false) return model
 
-  // Ring faces
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n
-    const [nm] = addFace(m, [verts[i], verts[j], innerIds[j], innerIds[i]], {
-      materialId: face.materialId,
-      layerId: face.layerId,
-    })
-    m = nm
+  let ids: string[] = []
+  const result = appendGeometry(model, add => {
+    ids = offset.map(p => add.vertex(p))
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n
+      const edge = findEdge(model, face.vertices[i], face.vertices[j])
+      add.edge(ids[i], ids[j], edge ?? { layerId: face.layerId })
+    }
+    add.face(ids, { ...face, holes: inset ? coreHoles : [face.vertices] })
+  })
+  // appendGeometry allocated a new faces dictionary for the added face.
+  if (inset) result.faces[faceId] = { ...face, holes: [...rimHoles, ids] }
+  else if (host) {
+    const holes = host.face.holes!.map((loop, i) => i === host.index ? ids : loop)
+    result.faces[host.face.id] = { ...host.face, holes }
   }
-
-  // Inner face. P0.4 hole support: hole loops carry over when they remain
-  // strictly inside the offset boundary; loops that would touch or cross it
-  // are dropped (annotated limitation — matches "offset ignores holes" at
-  // aggressive inward offsets rather than producing corrupt geometry).
-  let innerHoles: string[][] | undefined
-  if (face.holes && face.holes.length > 0) {
-    const kept = face.holes.filter(loop =>
-      loop.length >= 3 &&
-      loop.every(vid => {
-        const v = m.vertices[vid]
-        return !!v && pointInPlanarPolygon([v.x, v.y, v.z], offsetPoints, normal)
-      }),
-    )
-    innerHoles = kept.length > 0 ? kept : undefined
-  }
-  const [nm2] = addFace(m, [...innerIds], { materialId: face.materialId, layerId: face.layerId, holes: innerHoles })
-  m = nm2
-
-  // Remove original face
-  m = removeFace(m, faceId)
-
-  return m
+  return result
 }
 
 // ─── Selection Bounds ─────────────────────────────────────────────────────────

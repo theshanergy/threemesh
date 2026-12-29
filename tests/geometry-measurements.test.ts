@@ -1,8 +1,10 @@
 import { OrthographicCamera } from 'three'
 import { afterEach, beforeAll, expect, test, vi } from 'vitest'
 import { commitLoop } from '@/core/CommitGeometry'
+import { getFocusModel } from '@/core/EditContext'
 import { createEmptyModel } from '@/core/GeometryModel'
 import { getFaceArea } from '@/core/FaceGeometry'
+import { makeGroup, translateInstances } from '@/core/GroupOperations'
 import { sceneStorage } from '@/store/persistStorage'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
@@ -160,4 +162,55 @@ test('an arc accepts chord and radius before and after closure', () => {
 test('measurements reject non-finite numbers and unsafe counts', () => {
   const overflow = '9'.repeat(400)
   for (const suffix of ['', 'mm', ',1', 's', 'x', '/']) expect(parseMeasurement(overflow + suffix)).toBeNull()
+})
+
+test('offset preview shows holes, cancels exactly and rejects a cut through an island', () => {
+  const shape = commitLoop(base.model, [[4,0,2],[4,0,3],[6,0,3],[6,0,2]])
+  const { at, addTempPolygon } = activate('offset', shape.model)
+  manager.handlePointerMove(at(2,2))
+  expect(addTempPolygon.mock.calls[0][3]).toHaveLength(1)
+  manager.handlePointerDown(at(2,2))
+  manager.handlePointerMove(at(1,2))
+  expect(Object.keys(scene().model.faces)).toHaveLength(3)
+  key('Escape')
+  expect(scene().model).toBe(shape.model)
+  manager.handlePointerDown(at(2,2))
+  manager.handlePointerMove(at(2,2))
+  manager.handlePointerDown(at(2,2))
+  expect(scene().model).toBe(shape.model)
+  expect(scene().historyIndex).toBe(0)
+  type('25.4')
+  const valid = scene().model
+  expect(Object.keys(valid.faces)).toHaveLength(3)
+  key('2')
+  key('"')
+  key('Enter')
+  expect(tool().measurementBuffer).toBe('2"')
+  expect(scene().model).toBe(valid)
+  expect(scene().historyIndex).toBe(1)
+  key('Escape')
+  type('-1"')
+  expect(getFaceArea(scene().model, scene().model.faces[base.loopFaceId!])).toBe(48)
+  expect(scene().historyIndex).toBe(1)
+  manager.getActiveTool()!.onMouseDblClick(at(2,2))
+  expect(scene().historyIndex).toBe(1) // The repeated rim would overlap the first one.
+  scene().undo()
+  expect(scene().model).toBe(shape.model)
+})
+
+test('typed offsets in an open component repeat against its local geometry', () => {
+  const group = makeGroup(base.model, [base.loopFaceId!])!
+  const moved = translateInstances(group.model, [group.instanceId], [5,0,2])
+  const { at } = activate('offset', moved)
+  scene().openEditContext(group.instanceId)
+  manager.handlePointerDown(at(7,4))
+  type('2"')
+  type('1"')
+  expect(scene().historyIndex).toBe(1)
+  const focus = () => getFocusModel(scene().model, scene().editingPath)
+  expect(Object.values(focus().faces).map(f => getFaceArea(focus(), f)).sort()).toEqual([24,26])
+  manager.getActiveTool()!.onMouseDblClick(at(7,4))
+  expect(Object.values(focus().faces).map(f => getFaceArea(focus(), f)).sort((a,b) => a-b)).toEqual([6,18,26])
+  expect(scene().historyIndex).toBe(2)
+  expect(scene().model.faces).toBe(moved.faces)
 })

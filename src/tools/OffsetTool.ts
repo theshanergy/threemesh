@@ -7,8 +7,6 @@
 
 import type { ToolId, Vec3 } from '@/types'
 import { SnapshotBasedTool } from './SnapshotBasedTool'
-import { useSceneStore } from '@/store/sceneStore'
-import { useToolStore } from '@/store/toolStore'
 import {
 	formatLength,
 	vec3Dot,
@@ -18,7 +16,7 @@ import {
 	vec3Centroid,
 	vec3Normalize,
 	distancePointToSegment,
-	buildPlaneAxes,
+	pointInPlanarPolygon,
 } from '@/utils/math3d'
 import { getFaceVertexPositions } from '@/core/GeometryModel'
 import { offsetFaceComplete } from '@/core/Operations'
@@ -46,11 +44,14 @@ const EMPTY_STATE: OffsetState = {
 	facePoints: null,
 }
 
+const ACTIVE_HINT = 'Move inside to inset or outside to expand. Click or type a distance to confirm.'
+const BLOCKED_HINT = 'The offset would collapse or overlap another boundary. Try a smaller distance.'
+
 export class OffsetTool extends SnapshotBasedTool {
 	readonly id: ToolId = 'offset'
 	readonly name = 'Offset'
 	readonly cursor = 'crosshair'
-	readonly statusText = 'Offset: Click a face; cursor inside = inset, outside = outset. Double-click repeats the last offset.'
+	readonly statusText = 'Click a face to offset its boundary. Double-click to repeat the last offset.'
 
 	private state: OffsetState = { ...EMPTY_STATE }
 
@@ -83,17 +84,10 @@ export class OffsetTool extends SnapshotBasedTool {
 		this.ctx.sceneSync.clearTemp()
 		this.ctx.inferenceRenderer.clear()
 
-		if (this.state.phase === 'active' && this.state.activeFaceId && this.modelSnapshot) {
-			const distance = this.computeSignedDistance(pos.x, pos.y, width, height)
-			if (distance !== null && Math.abs(distance) > 1e-4) {
-				const faceId = this.state.activeFaceId
-				this.previewFromSnapshot(m => offsetFaceComplete(m, faceId, distance))
-				this.lastDistance = distance
-				useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)), true)
-			} else {
-				this.previewFromSnapshot(m => m)
-				this.lastDistance = 0
-			}
+		if (this.state.phase === 'active') {
+			if (!this.modelSnapshot) return this.cancel()
+			const distance = this.computeSignedDistance(pos.x, pos.y, width, height) ?? 0
+			this.preview(Math.abs(distance) >= 1e-4 ? distance : 0)
 			return
 		}
 
@@ -106,9 +100,9 @@ export class OffsetTool extends SnapshotBasedTool {
 
 		if (this.state.hoveredFaceId) {
 			this.highlightFace(model, this.state.hoveredFaceId, 0x1a73e8, 0.25)
-			useToolStore.getState().setCursor('crosshair')
+			this.tool.setCursor('crosshair')
 		} else {
-			useToolStore.getState().setCursor('default')
+			this.tool.setCursor('default')
 		}
 	}
 
@@ -138,22 +132,19 @@ export class OffsetTool extends SnapshotBasedTool {
 	/** Double-click repeats the last offset distance on the face under the cursor. */
 	onMouseDblClick(e: MouseEvent): void {
 		if (Math.abs(this.lastAppliedDistance) < 1e-4) return
+		if (this.state.phase === 'active') this.cancel()
 		const pos = this.getCanvasPos(e)
 		const { width, height } = this.ctx.getCanvasSize()
 		const ray = this.getRay(pos.x, pos.y, width, height)
 		const hit = raycastModel(this.getEditModel(), ray, this.ctx.camera, width, height, pos.x, pos.y)
 		if (hit?.type !== 'face') return
 
-		const faceId = hit.id
-		const distance = this.lastAppliedDistance
-		this.applyEdit(m => offsetFaceComplete(m, faceId, distance))
-		useSceneStore.getState().pushToHistory('Offset')
-		this.lastCommit = {
-			faceId,
-			sign: Math.sign(distance) || 1,
-			historyRevision: useSceneStore.getState().historyRevision,
+		this.activateFace(hit.id)
+		if (this.preview(this.lastAppliedDistance)) this.commit()
+		else {
+			this.cancel()
+			this.tool.setStatusText(BLOCKED_HINT)
 		}
-		useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
 	}
 
 	private activateFace(faceId: string): void {
@@ -176,24 +167,31 @@ export class OffsetTool extends SnapshotBasedTool {
 			facePoints: pts,
 		}
 
-		useToolStore.getState().setStatusText('Offset: Move the cursor (inside = inset, outside = outset), click to confirm.')
+		this.ctx.sceneSync.clearTemp()
+		this.tool.setStatusText(ACTIVE_HINT)
+	}
+
+	private preview(distance: number): boolean {
+		const faceId = this.state.activeFaceId
+		const base = this.modelSnapshot
+		if (!base || !faceId) return false
+		this.previewFromSnapshot(m => offsetFaceComplete(m, faceId, distance))
+		this.lastDistance = distance
+		const changed = this.scene.model !== base
+		this.tool.setMeasurement(formatLength(Math.abs(distance)), true)
+		this.tool.setStatusText(changed || distance === 0 ? ACTIVE_HINT : BLOCKED_HINT)
+		return changed
 	}
 
 	private commit(): void {
-		// Only record history if an offset was actually applied
-		if (Math.abs(this.lastDistance) > 1e-4) {
-			useSceneStore.getState().pushToHistory('Offset')
-			this.lastAppliedDistance = this.lastDistance
-			if (this.state.activeFaceId) {
-				this.lastCommit = {
-					faceId: this.state.activeFaceId,
-					sign: Math.sign(this.lastDistance) || 1,
-					historyRevision: useSceneStore.getState().historyRevision,
-				}
-			}
-		} else {
-			this.restoreSnapshot()
-		}
+		const faceId = this.state.activeFaceId
+		const base = this.modelSnapshot
+		if (!base || !faceId || !this.lastDistance) return this.cancel()
+		// Stay active on an invalid offset, allowing another distance.
+		if (this.scene.model === base) return
+		this.scene.pushToHistory('Offset')
+		this.lastAppliedDistance = this.lastDistance
+		this.lastCommit = { faceId, sign: Math.sign(this.lastDistance), historyRevision: this.scene.historyRevision }
 		this.resetState()
 	}
 
@@ -207,8 +205,8 @@ export class OffsetTool extends SnapshotBasedTool {
 		this.lastDistance = 0
 		this.clearSnapshot()
 		this.state = { ...EMPTY_STATE }
-		useToolStore.getState().setMeasurement('')
-		useToolStore.getState().setStatusText(this.statusText)
+		this.tool.setMeasurement(this.lastCommit ? formatLength(Math.abs(this.lastAppliedDistance)) : '')
+		this.tool.setStatusText(this.statusText)
 		this.ctx.sceneSync.clearTemp()
 	}
 
@@ -220,18 +218,17 @@ export class OffsetTool extends SnapshotBasedTool {
 	applyMeasurement(parsed: ParsedMeasurement): boolean {
 		if (parsed.kind !== 'length') return false
 		const value = parsed.value
-		if (Math.abs(value) < 1e-4) return false
+		if (!Number.isFinite(value) || Math.abs(value) < 1e-4) return false
 
 		// Mid-operation: positive = same direction as the current preview
 		// (defaulting to inset), negative = opposite direction.
 		if (this.state.phase === 'active' && this.state.activeFaceId && this.modelSnapshot) {
-			const baseSign = Math.sign(this.lastDistance) || -1
-			const distance = baseSign * value
-			const faceId = this.state.activeFaceId
-			this.previewFromSnapshot(m => offsetFaceComplete(m, faceId, distance))
-			this.lastDistance = distance
+			const previous = this.lastDistance
+			if (!this.preview((Math.sign(previous) || -1) * value)) {
+				this.lastDistance = previous
+				return false
+			}
 			this.commit()
-			useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
 			return true
 		}
 
@@ -240,12 +237,16 @@ export class OffsetTool extends SnapshotBasedTool {
 		if (this.lastCommit) {
 			const { faceId, sign, historyRevision } = this.lastCommit
 			const distance = sign * value
-			const ok = this.reapplyLastCommit(historyRevision, 'Offset', (base) =>
-				base.faces[faceId] ? offsetFaceComplete(base, faceId, distance) : null,
-			)
+			const ok = this.reapplyLastCommit(historyRevision, 'Offset', base => {
+				const next = offsetFaceComplete(base, faceId, distance)
+				if (next !== base) return next
+				this.tool.setStatusText(BLOCKED_HINT)
+				return null
+			})
 			if (!ok) return false
 			this.lastAppliedDistance = distance
-			useToolStore.getState().setMeasurement(formatLength(Math.abs(distance)))
+			this.tool.setStatusText(this.statusText)
+			this.tool.setMeasurement(formatLength(Math.abs(distance)))
 			return true
 		}
 
@@ -284,29 +285,7 @@ export class OffsetTool extends SnapshotBasedTool {
 		}
 		if (!Number.isFinite(dist)) return null
 
-		const inside = pointInPolygon2D(q, facePoints, faceNormal)
+		const inside = pointInPlanarPolygon(q, facePoints, faceNormal)
 		return inside ? -dist : dist
 	}
-}
-
-/**
- * Point-in-polygon for an arbitrary (possibly concave) planar polygon:
- * project into the plane's 2D basis and run a crossing-number test.
- */
-function pointInPolygon2D(point: Vec3, polygon: Vec3[], normal: Vec3): boolean {
-	const { xAxis, yAxis } = buildPlaneAxes(normal)
-	const px = vec3Dot(point, xAxis)
-	const py = vec3Dot(point, yAxis)
-	let inside = false
-	const n = polygon.length
-	for (let i = 0, j = n - 1; i < n; j = i++) {
-		const xi = vec3Dot(polygon[i], xAxis)
-		const yi = vec3Dot(polygon[i], yAxis)
-		const xj = vec3Dot(polygon[j], xAxis)
-		const yj = vec3Dot(polygon[j], yAxis)
-		if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
-			inside = !inside
-		}
-	}
-	return inside
 }
