@@ -16,7 +16,7 @@ import { getViewportRenderer } from '@/utils/globals'
 import { genId } from '@/utils/id'
 import { formatLength, planarFaceUVs } from '@/utils/math3d'
 import { getFaceTriangulation } from '@/core/FaceGeometry'
-import { serializeModel, deserializeModel, FILE_EXTENSION } from '@/core/fileFormat'
+import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
@@ -30,8 +30,12 @@ export function downloadBlob(blob: Blob, filename: string): void {
 	const a = document.createElement('a')
 	a.href = url
 	a.download = filename
-	a.click()
-	URL.revokeObjectURL(url)
+	try {
+		a.click()
+	} finally {
+		// Let the browser consume the URL before releasing it.
+		setTimeout(() => URL.revokeObjectURL(url), 0)
+	}
 }
 
 function pickFile(accept: string): Promise<File | null> {
@@ -40,44 +44,80 @@ function pickFile(accept: string): Promise<File | null> {
 		input.type = 'file'
 		input.accept = accept
 		input.onchange = () => resolve(input.files?.[0] ?? null)
-		// If the dialog is cancelled we simply never resolve with a file; the
-		// promise leaks harmlessly (no reliable cancel event across browsers).
+		input.oncancel = () => resolve(null)
 		input.click()
 	})
 }
 
 // ─── Native format: Save / Save As / Open / New ─────────────────────────────
 
-export function saveModel(): void {
+function downloadModel(name: string): boolean {
 	const model = useSceneStore.getState().model
 	const ui = useUIStore.getState()
-	const json = serializeModel(model, ui.fileName)
-	downloadBlob(new Blob([json], { type: 'application/json' }), `${ui.fileName}${FILE_EXTENSION}`)
-	ui.markSaved()
+	try {
+		validateStoredModel(model)
+		const json = serializeModel(model, name)
+		const blob = new Blob([json], { type: 'application/json' })
+		if (blob.size > MAX_NATIVE_FILE_BYTES) {
+			throw new Error('The model exceeds the native file size limit. Remove unused components or textures and try again.')
+		}
+		downloadBlob(blob, `${name}${FILE_EXTENSION}`)
+		ui.setFileName(name)
+		ui.markSaved()
+		return true
+	} catch (error) {
+		showToast(`Could not save "${name}". ${error instanceof Error ? error.message : String(error)}`, 'error')
+		return false
+	}
+}
+
+export function saveModel(): boolean {
+	return downloadModel(useUIStore.getState().fileName)
 }
 
 export async function saveModelAs(): Promise<void> {
-	const ui = useUIStore.getState()
 	const name = await showPromptDialog({
 		title: 'Save As',
 		label: 'File name',
-		initial: ui.fileName,
+		initial: useUIStore.getState().fileName,
 		confirmLabel: 'Save',
 	})
-	if (!name || !name.trim()) return
-	ui.setFileName(name.trim())
-	saveModel()
+	if (name?.trim()) downloadModel(name.trim())
 }
 
-export async function openModelFile(): Promise<void> {
-	const file = await pickFile('.json,.threemesh')
+/** Parse first so canceling the picker or choosing a broken file never
+ * prompts to discard work. Recheck the live document after async reads. */
+async function canReplaceModel(opening: boolean): Promise<boolean> {
+	const ui = useUIStore.getState()
+	if (!ui.hasUnsavedChanges) return true
+	const before = useSceneStore.getState().model
+	const choice = await showChoiceDialog({
+		title: opening ? 'Open Model' : 'New Model',
+		message: `Save changes to "${ui.fileName}" before ${opening ? 'opening another model' : 'starting a new model'}?`,
+		buttons: [
+			{ label: 'Save', value: 'save', kind: 'primary' },
+			{ label: "Don't Save", value: 'discard', kind: 'danger' },
+			{ label: 'Cancel', value: 'cancel' },
+		],
+	})
+	if (before !== useSceneStore.getState().model) return false
+	return choice === 'discard' || (choice === 'save' && saveModel())
+}
+
+let openRequest = 0
+
+export async function openModelFile(fileArg?: File): Promise<void> {
+	const file = fileArg ?? (await pickFile('.json,.threemesh'))
 	if (!file) return
+	const request = ++openRequest
 	try {
 		if (file.size > MAX_NATIVE_FILE_BYTES) {
-			throw new Error('File is larger than the 50 MB safety limit.')
+			throw new Error(`File is larger than the ${MAX_NATIVE_FILE_BYTES / 1024 / 1024} MiB safety limit.`)
 		}
 		const text = await file.text()
+		if (request !== openRequest) return
 		const { model, name } = deserializeModel(text)
+		if (!(await canReplaceModel(true)) || request !== openRequest) return
 		useSceneStore.getState().loadModel(model)
 		const baseName = file.name.replace(/\.threemesh\.json$|\.json$/i, '')
 		useUIStore.getState().setFileName(name ?? baseName)
@@ -88,36 +128,13 @@ export async function openModelFile(): Promise<void> {
 	}
 }
 
-/** Reset to a fresh untitled model (after any unsaved-changes handling). */
-function resetToNewModel(): void {
+export async function newModel(): Promise<void> {
+	if (!(await canReplaceModel(false))) return
+	openRequest++
 	useSceneStore.getState().resetModel()
 	const ui = useUIStore.getState()
 	ui.setFileName('Untitled')
 	ui.markSaved()
-}
-
-/**
- * File → New. With unsaved changes, offers Save / Don't Save / Cancel
- * (P3.10) — Save downloads the current model first, then resets. The
- * beforeunload guard (P1.3) is untouched: it reads hasUnsavedChanges, which
- * this flow clears only after a save or an explicit "Don't Save".
- */
-export async function newModel(): Promise<void> {
-	const ui = useUIStore.getState()
-	if (ui.hasUnsavedChanges) {
-		const choice = await showChoiceDialog({
-			title: 'New Model',
-			message: `Save changes to "${ui.fileName}" before starting a new model?`,
-			buttons: [
-				{ label: 'Save', value: 'save', kind: 'primary' },
-				{ label: "Don't Save", value: 'discard', kind: 'danger' },
-				{ label: 'Cancel', value: 'cancel' },
-			],
-		})
-		if (choice === null || choice === 'cancel') return
-		if (choice === 'save') saveModel()
-	}
-	resetToNewModel()
 }
 
 // ─── Export scene building ───────────────────────────────────────────────────

@@ -63,7 +63,8 @@ export function serializeModel(model: SceneModel, fileName: string): string {
 		savedAt: new Date().toISOString(),
 		model,
 	}
-	return JSON.stringify(envelope, null, 2)
+	// Whitespace alone pushed ordinary high-resolution imports past the open limit.
+	return JSON.stringify(envelope)
 }
 
 // ─── Validation helpers ──────────────────────────────────────────────────────
@@ -104,7 +105,8 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	const rawVertices = raw.vertices
 	if (rawVertices !== undefined && !isDict(rawVertices)) throw new Error(`${where}: "vertices" is not an object.`)
 	const vertices: Record<string, Vertex> = {}
-	for (const [id, v] of Object.entries(rawVertices ?? {})) {
+	for (const id of Object.keys(rawVertices ?? {})) {
+		const v = (rawVertices as Dict)[id]
 		if (!isDict(v)) throw new Error(`Vertex "${id}" in ${where} is not an object.`)
 		for (const field of ['x', 'y', 'z'] as const) {
 			if (!isFinite3(v[field])) throw coordError('Vertex', id, field, v[field], where)
@@ -116,13 +118,14 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	const rawEdges = raw.edges
 	if (rawEdges !== undefined && !isDict(rawEdges)) throw new Error(`${where}: "edges" is not an object.`)
 	const edges: Record<string, Edge> = {}
-	for (const [id, e] of Object.entries(rawEdges ?? {})) {
+	for (const id of Object.keys(rawEdges ?? {})) {
+		const e = (rawEdges as Dict)[id]
 		if (!isDict(e)) throw new Error(`Edge "${id}" in ${where} is not an object.`)
 		if (typeof e.v1 !== 'string' || typeof e.v2 !== 'string') {
 			throw new Error(`Edge "${id}" in ${where} has invalid vertex references.`)
 		}
-		if (!vertices[e.v1]) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v1}".`)
-		if (!vertices[e.v2]) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v2}".`)
+		if (!Object.prototype.hasOwnProperty.call(vertices, e.v1)) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v1}".`)
+		if (!Object.prototype.hasOwnProperty.call(vertices, e.v2)) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v2}".`)
 		edges[id] = {
 			id,
 			v1: e.v1,
@@ -139,14 +142,15 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	const rawFaces = raw.faces
 	if (rawFaces !== undefined && !isDict(rawFaces)) throw new Error(`${where}: "faces" is not an object.`)
 	const faces: Record<string, Face> = {}
-	for (const [id, f] of Object.entries(rawFaces ?? {})) {
+	for (const id of Object.keys(rawFaces ?? {})) {
+		const f = (rawFaces as Dict)[id]
 		if (!isDict(f)) throw new Error(`Face "${id}" in ${where} is not an object.`)
 		if (!Array.isArray(f.vertices) || f.vertices.length < 3) {
 			throw new Error(`Face "${id}" in ${where} needs at least 3 vertices.`)
 		}
 		for (const vid of f.vertices) {
 			if (typeof vid !== 'string') throw new Error(`Face "${id}" in ${where} has a non-string vertex reference.`)
-			if (!vertices[vid]) throw new Error(`Face "${id}" in ${where} references missing vertex "${vid}".`)
+			if (!Object.prototype.hasOwnProperty.call(vertices, vid)) throw new Error(`Face "${id}" in ${where} references missing vertex "${vid}".`)
 		}
 		const loop = f.vertices as string[]
 		// Normal: keep if valid, recompute otherwise (the old NaN bug also
@@ -161,15 +165,17 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 			})
 			normal = polygonNormal(positions)
 		}
-		// Hole loops (P0.4 island support) — tolerant: absent = none; a loop
-		// must be an array of >= 3 string ids referencing existing vertices;
-		// malformed loops are dropped rather than failing the load.
+		// Silently dropping a broken loop caps a real opening on the next
+		// save. Preserve the original file and report the offending face.
 		const holes: string[][] = []
-		if (Array.isArray(f.holes)) {
-			for (const rawLoop of f.holes) {
-				if (!Array.isArray(rawLoop) || rawLoop.length < 3) continue
-				if (!rawLoop.every((vid) => typeof vid === 'string' && !!vertices[vid])) continue
-				holes.push([...(rawLoop as string[])])
+		if (f.holes !== undefined) {
+			if (!Array.isArray(f.holes)) throw new Error(`Face "${id}" in ${where} has invalid holes.`)
+			for (const loop of f.holes) {
+				if (!Array.isArray(loop) || loop.length < 3 ||
+					!loop.every(vid => typeof vid === 'string' && Object.prototype.hasOwnProperty.call(vertices, vid))) {
+					throw new Error(`Face "${id}" in ${where} has an invalid hole boundary.`)
+				}
+				holes.push([...loop])
 			}
 		}
 		faces[id] = {
