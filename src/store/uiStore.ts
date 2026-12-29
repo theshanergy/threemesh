@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware'
 import type { RenderStyle, SceneStyleState } from '@/types'
 import { DARK_BACKGROUND_COLORS, type BackgroundColorMode } from '@/utils/systemColorScheme'
 
@@ -56,6 +56,12 @@ export interface ViewOptions {
 /** Tabs of the right-hand panel (mirrors RightPanel's tab strip). */
 export type RightPanelTab = 'info' | 'tags' | 'materials' | 'scenes' | 'outliner' | 'soften' | 'styles' | 'components'
 
+export const AUTOSAVE_MESSAGES = {
+	write: 'Autosave failed. Use File → Save to download a copy. Your next edit will retry autosave.',
+	restore: 'Autosave paused because the local model could not be restored. Use File → Save before reloading.',
+	conflict: 'Another tab changed the local model. Autosave paused to protect that copy. Use File → Save before reloading.',
+}
+
 export interface UIState {
 	rightPanel: RightPanelState
 	viewOptions: ViewOptions
@@ -71,10 +77,8 @@ export interface UIState {
 	fileName: string
 	hasUnsavedChanges: boolean
 
-	// True when the debounced IndexedDB autosave failed (quota, validation,
-	// IDB error). Surfaced as an indicator in the header; cleared automatically
-	// when a later write succeeds. Not persisted.
-	autosaveFailed: boolean
+	/** A write can be retried. Restore errors and conflicts pause this session. */
+	autosaveIssue: keyof typeof AUTOSAVE_MESSAGES | null
 
 	// Camera view name
 	currentView: string
@@ -118,11 +122,40 @@ export interface UIState {
 	setFileName(name: string): void
 	markUnsaved(): void
 	markSaved(): void
-	setAutosaveFailed(failed: boolean): void
+	setAutosaveIssue(issue: UIState['autosaveIssue']): void
 	setActiveScene(id: string | null): void
 	setModelInfoOpen(open: boolean): void
 	setShortcutsOpen(open: boolean): void
 	toggleInstructor(): void
+}
+
+// Preference storage is optional. A full or inaccessible localStorage must
+// never interrupt editing, a file download or an IndexedDB restore.
+function preferenceStorage(): StateStorage {
+	let saved: string | null = null
+	return {
+		getItem(key) {
+			try {
+				saved = window.localStorage.getItem(key)
+				return saved
+			} catch {
+				return null
+			}
+		},
+		setItem(key, value) {
+			if (value === saved) return
+			try {
+				window.localStorage.setItem(key, value)
+				saved = value
+			} catch {
+				// Keep the in-memory UI usable. A later change can retry.
+			}
+		},
+		removeItem(key) {
+			saved = null
+			try { window.localStorage.removeItem(key) } catch { /* unavailable */ }
+		},
+	}
 }
 
 export const useUIStore = create<UIState>()(
@@ -150,7 +183,7 @@ export const useUIStore = create<UIState>()(
 			activeMenuId: null,
 			fileName: 'Untitled',
 			hasUnsavedChanges: false,
-			autosaveFailed: false,
+			autosaveIssue: null,
 			currentView: 'Isometric',
 			isOrbitLocked: false,
 			activeSceneId: null,
@@ -228,8 +261,8 @@ export const useUIStore = create<UIState>()(
 				set({ hasUnsavedChanges: false })
 			},
 
-			setAutosaveFailed(failed) {
-				if (get().autosaveFailed !== failed) set({ autosaveFailed: failed })
+			setAutosaveIssue(issue) {
+				if (get().autosaveIssue !== issue) set({ autosaveIssue: issue })
 			},
 
 			setActiveScene(id) {
@@ -251,6 +284,7 @@ export const useUIStore = create<UIState>()(
 		}),
 		{
 			name: 'threemesh-ui',
+			storage: createJSONStorage(preferenceStorage),
 			// v2 adds viewOptions.sectionPlanes/sectionCuts (P2.5).
 			// v3 adds viewOptions.hiddenGeometry (P2.11, default OFF).
 			// v4 replaces the write-only `panels` flags with `rightPanel`

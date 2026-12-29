@@ -31,7 +31,7 @@ import { makeGroup, makeComponent, explodeInstance, duplicateInstance } from '@/
 import { applySectionActiveState } from '@/core/SectionPlanes'
 import { withEditContext, withEditContextR, getFocusModel, validateEditingPath } from '@/core/EditContext'
 import { useUIStore } from '@/store/uiStore'
-import { sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
+import { pauseSceneAutosave, sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
 
 const MAX_HISTORY = 100
 
@@ -67,6 +67,37 @@ function restoreHistoryEntry(state: SceneState, historyIndex: number) {
     historyRevision: state.historyRevision + 1,
     editingPath,
     modelVersion: state.modelVersion + 1,
+  }
+}
+
+function replaceDocument(state: SceneState, model: SceneModel) {
+  clearInferenceMemory()
+  const initial = createInitialHistoryEntry(model)
+  return {
+    model,
+    selection: initial.selection,
+    history: [initial],
+    historyIndex: 0,
+    historyRevision: state.historyRevision + 1,
+    editingPath: initial.editingPath,
+    modelVersion: state.modelVersion + 1,
+  }
+}
+
+// Active tags and scene visibility are persistent, non-undoable settings.
+// Apply just that change to the committed snapshot as well as the live view,
+// without accidentally committing a drag or material preview.
+function changeView(state: SceneState, change: (model: SceneModel) => SceneModel, redraw = true) {
+  const model = change(state.model)
+  if (model === state.model) return state
+  const history = state.history.slice()
+  const entry = history[state.historyIndex]
+  history[state.historyIndex] = { ...entry, model: entry.model === state.model ? model : change(entry.model) }
+  return {
+    model,
+    history,
+    historyRevision: state.historyRevision + 1,
+    modelVersion: state.modelVersion + (redraw ? 1 : 0),
   }
 }
 
@@ -212,6 +243,9 @@ export interface SceneState {
 }
 
 // ─── Store Implementation ─────────────────────────────────────────────────────
+
+let lastAutosave: SceneModel | undefined
+let restoringModel: SceneModel | undefined
 
 export const useSceneStore = create<SceneState>()(
   persist(
@@ -645,29 +679,22 @@ export const useSceneStore = create<SceneState>()(
     },
 
     applySceneLayerVisibility(visibility) {
-      const state = get()
-      let changed = false
-      const layers: Record<string, Layer> = { ...state.model.layers }
-      for (const [layerId, visible] of Object.entries(visibility)) {
-        const layer = layers[layerId]
-        if (layer && layer.visible !== visible) {
-          layers[layerId] = { ...layer, visible }
-          changed = true
+      set(changeView(get(), model => {
+        let changed = false
+        const layers = { ...model.layers }
+        for (const [layerId, visible] of Object.entries(visibility)) {
+          const layer = layers[layerId]
+          if (layer && layer.visible !== visible) {
+            layers[layerId] = { ...layer, visible }
+            changed = true
+          }
         }
-      }
-      if (!changed) return
-      // One batched update, one modelVersion bump (triggers the render sync),
-      // NO history entry — activation is a view change, not an edit.
-      set({ model: { ...state.model, layers }, modelVersion: state.modelVersion + 1 })
+        return changed ? { ...model, layers } : model
+      }))
     },
 
     applySceneSectionState(activePlaneId) {
-      const state = get()
-      const newModel = applySectionActiveState(state.model, activePlaneId)
-      if (newModel === state.model) return
-      // No history entry — scene activation is a view change (same contract
-      // as applySceneLayerVisibility above).
-      set({ model: newModel, modelVersion: state.modelVersion + 1 })
+      set(changeView(get(), model => applySectionActiveState(model, activePlaneId)))
     },
 
     // ── Layer Actions ──
@@ -692,8 +719,9 @@ export const useSceneStore = create<SceneState>()(
     setActiveLayer(id) {
       // Intentionally does NOT bump modelVersion — active layer is draw-target
       // metadata only; no geometry or visual state changes.
-      const state = get()
-      set({ model: { ...state.model, activeLayerId: id } })
+      set(changeView(get(), model => model.layers[id] && id !== model.activeLayerId
+        ? { ...model, activeLayerId: id }
+        : model, false))
     },
 
     // ── Selection Actions ──
@@ -768,19 +796,7 @@ export const useSceneStore = create<SceneState>()(
     },
 
     loadModel(model) {
-      // Hover-encouraged inference anchors reference the OLD model's
-      // geometry — a From-Point snap against a replaced model would infer
-      // from phantom positions.
-      clearInferenceMemory()
-      set({
-        model,
-        selection: { ids: [], mode: 'entity' },
-        history: [createInitialHistoryEntry(model)],
-        historyIndex: 0,
-        historyRevision: get().historyRevision + 1,
-        editingPath: [],
-        modelVersion: get().modelVersion + 1,
-      })
+      set(replaceDocument(get(), model))
     },
 
     applyModel(model) {
@@ -793,59 +809,46 @@ export const useSceneStore = create<SceneState>()(
     },
 
     resetModel() {
-      clearInferenceMemory() // see loadModel — anchors point at deleted geometry
-      const model = createEmptyModel()
-      set({
-        model,
-        selection: { ids: [], mode: 'entity' },
-        history: [createInitialHistoryEntry(model)],
-        historyIndex: 0,
-        historyRevision: get().historyRevision + 1,
-        editingPath: [],
-        modelVersion: get().modelVersion + 1,
-      })
+      set(replaceDocument(get(), createEmptyModel()))
     },
   }
   }),
   {
     name: 'threemesh-scene',
-    // v1 = IndexedDB, model-only payload. Stub for future migrations; the
-    // legacy localStorage payload (unversioned model+history) is imported by
-    // the storage adapter itself, not here.
     version: 1,
-    // Debounced, validated, async IndexedDB storage — see persistStorage.ts.
-    storage: sceneStorage,
-    // Persist the model ONLY. History (up to 100 full model snapshots) would
-    // blow the quota and serialize on every write; losing undo history across
-    // reloads is correct SketchUp-like behavior. Transient fields (selection,
-    // editingPath, modelVersion) must not persist either — history and
-    // editingPath are re-seeded in onFinishHydration below.
-    partialize: (state) => ({ model: state.model }),
-    migrate: (persisted) => persisted as ScenePersistedState,
-    onRehydrateStorage: () => (_state, error) => {
-      if (error) console.warn('[autosave] scene rehydration failed — starting empty.', error)
+    // Zustand calls setItem on every update, including selection and previews.
+    // Only a new committed root should start or postpone the autosave timer.
+    partialize: (state): ScenePersistedState => ({ model: state.history[state.historyIndex].model }),
+    storage: {
+      ...sceneStorage,
+      setItem(key, value) {
+        if (restoringModel || value.state.model === lastAutosave) return
+        lastAutosave = value.state.model
+        sceneStorage.setItem(key, value)
+      },
+    },
+    onRehydrateStorage: state => {
+      restoringModel = state.model
+      return (_state, error) => {
+        restoringModel = undefined
+        if (error) pauseSceneAutosave(error)
+      }
+    },
+    merge(persisted, state) {
+      // Hydrate the model and undo seed atomically. A post-hydration setState
+      // would schedule a write, even after an empty or failed read.
+      if (state.model !== restoringModel) {
+        pauseSceneAutosave(new Error('The document changed while storage was loading.'))
+        useUIStore.getState().markUnsaved()
+        return state
+      }
+      const model = (persisted as ScenePersistedState | undefined)?.model
+      lastAutosave = model ?? state.history[state.historyIndex].model
+      return model ? { ...state, ...replaceDocument(state, model) } : state
     },
   },
   ),
 )
-
-// Storage is async (IndexedDB), so rehydration completes AFTER the app first
-// renders with the empty model. Once the stored model lands, seed history with
-// it as the single initial entry (the P0.1 pattern), reset transient state,
-// and bump modelVersion via a real setState so Viewport's effect re-syncs the
-// scene graph (in-place mutation in onRehydrateStorage would not notify React
-// subscribers post-mount).
-useSceneStore.persist.onFinishHydration(() => {
-  const s = useSceneStore.getState()
-  useSceneStore.setState({
-    history: [createInitialHistoryEntry(s.model)],
-    historyIndex: 0,
-    historyRevision: s.historyRevision + 1,
-    editingPath: [],
-    selection: { ids: [], mode: 'entity' },
-    modelVersion: s.modelVersion + 1,
-  })
-})
 
 // Units registry (P3.7): keep the module-level current-units in sync with the
 // model. The selector subscription fires on EVERY store write that swaps the

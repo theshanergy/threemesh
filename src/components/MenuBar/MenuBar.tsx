@@ -4,7 +4,7 @@ import { useSceneStore, selectCanUndo, selectCanRedo } from '@/store/sceneStore'
 import { getFocusModel } from '@/core/EditContext'
 import { clearGuides } from '@/core/GeometryModel'
 import { clearModelAxes } from '@/core/Axes'
-import { useUIStore } from '@/store/uiStore'
+import { AUTOSAVE_MESSAGES, useUIStore } from '@/store/uiStore'
 import { getToolManager, getViewportRenderer } from '@/utils/globals'
 import {
 	newModel,
@@ -193,7 +193,7 @@ export const MenuBar: React.FC = () => {
 	const cameraMode = useUIStore((s) => s.cameraMode)
 	const fileName = useUIStore((s) => s.fileName)
 	const hasUnsaved = useUIStore((s) => s.hasUnsavedChanges)
-	const autosaveFailed = useUIStore((s) => s.autosaveFailed)
+	const autosaveIssue = useUIStore((s) => s.autosaveIssue)
 	const rightPanel = useUIStore((s) => s.rightPanel)
 	const instructorVisible = useUIStore((s) => s.instructorVisible)
 	const rightPanelChecked = (tab: typeof rightPanel.activeTab) => rightPanel.activeTab === tab && !rightPanel.collapsed
@@ -537,11 +537,13 @@ export const MenuBar: React.FC = () => {
 						●
 					</span>
 				)}
-				{autosaveFailed && (
+				{autosaveIssue && (
 					<span
+						role='status'
 						className='text-red-400 text-[10px] ml-1 whitespace-nowrap'
-						title='Autosave failed — the model could not be written to browser storage. Save your file manually (Ctrl+S).'>
-						autosave failed
+						title={AUTOSAVE_MESSAGES[autosaveIssue]}>
+						{autosaveIssue === 'write' ? 'Autosave failed' : 'Autosave paused'}
+						<span className='sr-only'>{AUTOSAVE_MESSAGES[autosaveIssue]}</span>
 					</span>
 				)}
 			</div>

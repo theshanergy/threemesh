@@ -33,25 +33,19 @@ export const WelcomeDialog: React.FC = () => {
 			return
 		}
 		if (flag) return
-		// Wait for scene hydration so hasStoredScene() reflects reality.
-		const check = () => {
-			if (!hasStoredScene()) setOpen(true)
-		}
-		if (useSceneStore.persist.hasHydrated()) {
-			check()
-			return
-		}
-		const unsub = useSceneStore.persist.onFinishHydration(check)
-		return unsub
+		// App mounts the editor only after the initial restore is complete.
+		if (!hasStoredScene()) setOpen(true)
 	}, [])
 
 	if (!open) return null
 
 	const applyUnits = (system: 'imperial' | 'metric') => {
 		setUnits(system)
-		// Write MODEL units (SketchUp-template style). Metric default: mm.
+		// The selected units are part of the initial template. Undoing the
+		// first drawing command should keep the user's units.
 		const s = useSceneStore.getState()
-		s.setModelUnitsAction(normalizeUnits({ system, lengthUnit: system === 'metric' ? 'mm' : 'ftin', precision: system === 'metric' ? 1 : 2 }))
+		const units = normalizeUnits({ system, lengthUnit: system === 'metric' ? 'mm' : 'ftin', precision: system === 'metric' ? 1 : 2 })
+		s.loadModel({ ...s.model, units })
 	}
 
 	const close = () => {
