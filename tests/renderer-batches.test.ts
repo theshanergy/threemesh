@@ -1,0 +1,219 @@
+import * as THREE from 'three'
+import { expect, test, vi } from 'vitest'
+import { commitLoop } from '@/core/CommitGeometry'
+import { buildFaceBatches } from '@/core/FaceBatches'
+import { createEmptyModel, updateLayer, updateMaterial } from '@/core/GeometryModel'
+import { addSectionPlane } from '@/core/SectionPlanes'
+import { CameraController } from '@/renderer/CameraController'
+import { SceneSync } from '@/renderer/SceneSync'
+import type { DefinitionGeometry } from '@/types'
+
+function fixture(faceCount = 4, copies = 1) {
+  const model = createEmptyModel()
+  const layerId = model.activeLayerId
+  const geometry: DefinitionGeometry = { vertices: {}, edges: {}, faces: {} }
+  model.componentDefinitions.part = { id: 'part', name: 'Part', description: '', isGroup: false, geometry }
+  for (let i = 0; i < faceCount; i++) {
+    const id = 'face' + i
+    const vertices = [[2 * i, 0], [2 * i + 1, 0], [2 * i, 2]].map(([x, y], j) => {
+      const vertexId = id + '-' + j
+      geometry.vertices[vertexId] = { id: vertexId, x, y, z: 0 }
+      return vertexId
+    })
+    geometry.faces[id] = { id, layerId, vertices, normal: [0,0,1], reversed: false, hidden: false, materialId: 'color-red' }
+    const edge = 'edge' + i
+    geometry.edges[edge] = { id: edge, v1: vertices[0], v2: vertices[1], layerId, soft: false, smooth: false, hidden: false }
+  }
+  for (let i = 0; i < copies; i++) {
+    const id = 'copy' + i
+    const transform = new THREE.Matrix4().makeTranslation(100 * i, 0, 0).toArray()
+    model.componentInstances[id] = { id, layerId, definitionId: 'part', name: '', transform, hidden: false, locked: false }
+  }
+  return { model, geometry, sync: new SceneSync(new THREE.Scene()) }
+}
+
+function fronts(sync: SceneSync, instanceId = 'copy0') {
+  const meshes: THREE.Mesh[] = []
+  sync.instanceGroup.traverseVisible(child => {
+    if (child instanceof THREE.Mesh && child.userData.instanceId === instanceId && child.userData.type === 'instance_face') meshes.push(child)
+  })
+  return meshes
+}
+
+function visibleLines(sync: SceneSync) {
+  const lines: THREE.LineSegments[] = []
+  sync.instanceGroup.traverseVisible(child => {
+    if (child instanceof THREE.LineSegments) lines.push(child)
+  })
+  return lines
+}
+
+test('opaque faces share indexed batches across copies, preserving UV seams, clipping and shadow flags', () => {
+  const { model, geometry, sync } = fixture(500, 2)
+  geometry.faces.face499.materialId = 'color-blue'
+  const [cut] = addSectionPlane(model, [10,0,0], [1,0,0])
+  sync.sync(cut, new Set())
+  const first = fronts(sync)
+  const second = fronts(sync, 'copy1')
+  expect(first).toHaveLength(2)
+  expect(second).toHaveLength(2)
+  expect(first[0].geometry).toBe(second[0].geometry)
+  expect(first[0].geometry.index!.count).toBe(499 * 3)
+  expect(first[1].geometry.index!.count).toBe(3)
+  expect(first[0].geometry.getAttribute('uv').getX(4)).toBeCloseTo(-3 / 12)
+  expect(first[0].geometry.getAttribute('normal').getZ(4)).toBe(1)
+  expect(first[0].castShadow && first[0].receiveShadow).toBe(true)
+  const back = first[0].children[0] as THREE.Mesh
+  expect(back.geometry).toBe(first[0].geometry)
+  expect((back.material as THREE.Material).side).toBe(THREE.BackSide)
+  const material = first[0].material as THREE.Material
+  expect(material.clippingPlanes).toHaveLength(1)
+  sync.setSectionCutsEnabled(false)
+  expect(material.clippingPlanes).toHaveLength(0)
+  sync.updateSelection(new Set(['copy0']), cut)
+  expect(first[0].material).not.toBe(material)
+  expect(second[0].material).toBe(material)
+  sync.updateSelection(new Set(), cut)
+  expect(first[0].material).toBe(material)
+  const dispose = vi.fn()
+  first[0].geometry.addEventListener('dispose', dispose)
+  sync.dispose()
+  expect(dispose).toHaveBeenCalledOnce()
+})
+
+test('partial selection partitions only the open copy and releases its private buffers', () => {
+  const { model, sync } = fixture(4, 2)
+  sync.sync(model, new Set())
+  const shared = fronts(sync)[0].geometry
+  const disposeShared = vi.fn()
+  shared.addEventListener('dispose', disposeShared)
+  sync.setEditingPath(['copy0'])
+  sync.sync(model, new Set(['face0', 'face2', 'edge0']))
+  const mesh = fronts(sync)[0]
+  expect(mesh.geometry).not.toBe(shared)
+  expect(mesh.geometry.groups).toEqual([
+    { start: 0, count: 6, materialIndex: 0 },
+    { start: 6, count: 6, materialIndex: 1 },
+  ])
+  expect([...mesh.geometry.index!.array]).toEqual([3,4,5,9,10,11,0,1,2,6,7,8])
+  expect([...shared.index!.array]).toEqual([0,1,2,3,4,5,6,7,8,9,10,11])
+  const [base, highlight] = mesh.material as THREE.Material[]
+  expect(base).not.toBe(highlight)
+  expect((mesh.children[0] as THREE.Mesh).material).toHaveLength(2)
+  expect(visibleLines(sync).some(line => line.name === 'instance_edges_selected')).toBe(true)
+  const sibling = fronts(sync, 'copy1')
+  expect(sibling).toHaveLength(4)
+  expect((sibling[0].material as THREE.Material).transparent).toBe(true)
+  const disposePrivate = vi.fn()
+  mesh.geometry.addEventListener('dispose', disposePrivate)
+  sync.updateSelection(new Set(['face0', 'face1', 'face2', 'face3']), model)
+  expect(disposePrivate).toHaveBeenCalledOnce()
+  expect(fronts(sync)[0].geometry).toBe(shared)
+  expect(fronts(sync)[0].material).toBe(highlight)
+  expect(fronts(sync, 'copy1')[0]).toBe(sibling[0])
+  sync.setEditingPath([])
+  sync.sync(model, new Set())
+  expect(fronts(sync, 'copy1')[0].geometry).toBe(shared)
+  expect(disposeShared).not.toHaveBeenCalled()
+  sync.dispose()
+  expect(disposeShared).toHaveBeenCalledOnce()
+})
+
+test('color changes reuse buffers, UV changes invalidate, and translucent materials remain depth-sortable', () => {
+  const { model, sync } = fixture()
+  sync.sync(model, new Set())
+  const before = fronts(sync)[0]
+  const painted = updateMaterial(model, 'color-red', { color: '#fff000' })
+  sync.sync(painted, new Set())
+  const after = fronts(sync)[0]
+  expect(after.geometry).toBe(before.geometry)
+  expect(after.material).not.toBe(before.material)
+  const uv = updateMaterial(painted, 'color-red', { textureScaleU: 2, textureScaleV: 4 })
+  sync.sync(uv, new Set())
+  const retextured = fronts(sync)[0].geometry
+  expect(retextured).not.toBe(before.geometry)
+  expect(retextured.getAttribute('uv').getX(1)).toBeCloseTo(-0.5)
+  expect(retextured.getAttribute('uv').getY(2)).toBeCloseTo(-0.5)
+  const glass = updateMaterial(uv, 'color-red', { opacity: 0.5 })
+  sync.sync(glass, new Set())
+  expect(fronts(sync)).toHaveLength(4)
+  expect(fronts(sync).every(obj => (obj.material as THREE.Material).transparent)).toBe(true)
+  sync.sync(model, new Set())
+  const restored = fronts(sync)[0].geometry
+  sync.setRenderStyle('xray')
+  expect(fronts(sync)).toHaveLength(4)
+  const dispose = vi.fn()
+  fronts(sync)[0].geometry.addEventListener('dispose', dispose)
+  sync.setRenderStyle('colorbytag')
+  expect(dispose).toHaveBeenCalledOnce()
+  expect(fronts(sync)[0].geometry).toBe(restored)
+  sync.setRenderStyle('wireframe')
+  sync.updateSelection(new Set(['copy0']), model)
+  expect(fronts(sync)).toHaveLength(0)
+  expect(visibleLines(sync)).toHaveLength(1)
+  sync.dispose()
+})
+
+test('nested copies respect face and edge layers, ghost styling and the global edges switch', () => {
+  const { model, geometry, sync } = fixture()
+  model.layers.extra = { ...model.layers[model.activeLayerId], id: 'extra', name: 'Extra', visible: false }
+  geometry.faces.face0.layerId = 'extra'
+  geometry.edges.edge0.layerId = 'extra'
+  geometry.faces.face1.hidden = true
+  geometry.edges.edge1.soft = true
+  const outer = model.componentInstances.copy0
+  const child = { ...outer, id: 'child', transform: new THREE.Matrix4().makeTranslation(3, 2, 1).toArray() }
+  model.componentDefinitions.outer = {
+    id: 'outer', name: 'Outer', description: '', isGroup: false,
+    geometry: { vertices: {}, edges: {}, faces: {}, instances: { child } },
+  }
+  outer.definitionId = 'outer'
+  outer.transform = new THREE.Matrix4().makeTranslation(10, 0, 0).toArray()
+  sync.sync(model, new Set())
+  expect(fronts(sync, 'child')[0].geometry.index!.count).toBe(6)
+  expect(visibleLines(sync)[0].geometry.getAttribute('position').count).toBe(4)
+  const camera = new CameraController(new THREE.PerspectiveCamera(), new EventTarget() as HTMLCanvasElement, sync.scene)
+  expect(camera.computeSceneBounds()!.min.toArray()).toEqual([17,2,1])
+  const visible = updateLayer(model, 'extra', { visible: true })
+  sync.sync(visible, new Set())
+  expect(fronts(sync, 'child')[0].geometry.index!.count).toBe(9)
+  expect(visibleLines(sync)[0].geometry.getAttribute('position').count).toBe(6)
+  sync.setHiddenGeometry(true)
+  const ghost = fronts(sync, 'child').find(mesh => mesh.userData.face.id === 'face1')!
+  const dimmed = ghost.material as THREE.Material
+  expect(dimmed.transparent).toBe(true)
+  sync.updateSelection(new Set(['copy0']), visible)
+  expect(ghost.material).not.toBe(dimmed)
+  sync.updateSelection(new Set(), visible)
+  expect(ghost.material).toBe(dimmed)
+  sync.setEdgesVisible(false)
+  expect(visibleLines(sync)).toHaveLength(0)
+  sync.setEditingPath(['copy0', 'child'])
+  sync.sync(visible, new Set(['face3', 'edge2']))
+  expect(visibleLines(sync)).toHaveLength(0)
+  expect(fronts(sync, 'child').some(mesh => mesh.geometry.groups.length === 2)).toBe(true)
+  sync.setEdgesVisible(true)
+  expect(visibleLines(sync)).toHaveLength(3)
+  camera.dispose()
+  sync.dispose()
+})
+
+test('merged triangulation retains a cutout and per-face smooth normals at shared vertices', () => {
+  const outer = commitLoop(createEmptyModel(), [[0,0,0], [10,0,0], [10,0,10], [0,0,10]]).model
+  const island = commitLoop(outer, [[2,0,2], [4,0,2], [4,0,4], [2,0,4]]).model
+  const host = Object.values(island.faces).find(face => face.holes?.length)!
+  const inner = Object.values(island.faces).find(face => face !== host)!
+  const [batch] = buildFaceBatches(island, [host, inner], island.materials, new Map([[`${host.id}|${host.holes![0][0]}`, [1,0,0]]]))
+  expect(batch.ranges.map(range => range.count)).toEqual([24, 6])
+  const positions = batch.geometry.getAttribute('position')
+  const indices = batch.geometry.index!
+  const vertex = (i: number) => new THREE.Vector3().fromBufferAttribute(positions, indices.getX(i))
+  let area = 0
+  for (let i = 0; i < batch.ranges[0].count; i += 3) {
+    area += new THREE.Triangle(vertex(i), vertex(i + 1), vertex(i + 2)).getArea()
+  }
+  expect(area).toBeCloseTo(96)
+  expect(batch.geometry.getAttribute('normal').getX(4)).toBe(1)
+  expect(batch.geometry.getAttribute('normal').getX(8)).toBe(0)
+  batch.geometry.dispose()
+})

@@ -123,10 +123,13 @@ export function computeSmoothNormals(geo: EdgeGeometrySource): SmoothNormalMap {
 		if (ra !== rb) parent.set(ra, rb)
 	}
 
-	const edgeFaces = buildEdgeFaceMap(geo)
+	// Imported meshes typically contain only hard edges. Delay the full
+	// face adjacency map until an edge actually requests smoothing.
+	let edgeFaces: Map<string, string[]> | undefined
 	let any = false
 	for (const e of Object.values(geo.edges)) {
 		if (!e.smooth) continue
+		edgeFaces ??= buildEdgeFaceMap(geo)
 		const faces = edgeFaces.get(edgeKey(e.v1, e.v2))
 		if (!faces || faces.length < 2) continue
 		for (let i = 1; i < faces.length; i++) union(faces[0], faces[i])

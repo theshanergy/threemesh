@@ -5,10 +5,9 @@
 
 import * as THREE from 'three'
 import type { SceneModel, Face, Material, Vertex, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
-import { triangulate, buildPlaneAxes, planarFaceUVs } from '@/utils/math3d'
-import { GUIDE_EXTENT, type VertexSource } from '@/core/GeometryModel'
-import { getFaceTriangulation } from '@/core/FaceGeometry'
-import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
+import { triangulate, buildPlaneAxes } from '@/utils/math3d'
+import { GUIDE_EXTENT } from '@/core/GeometryModel'
+import { buildFaceBatch, buildFaceBatches, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
 import { getAnnotations, isAnnotationVisible, dimensionLayout } from '@/core/Annotations'
 import { computeSmoothNormals, type SmoothNormalMap, type EdgeGeometrySource } from '@/core/SoftenEdges'
@@ -64,19 +63,19 @@ interface EdgeBaseDeps {
 }
 
 /**
- * P4.1 — shared render resources for one component definition. All instances
- * of a definition share these BufferGeometries (geometry built ONCE per
- * definition; materials were already shared). Owned by SceneSync, disposed
- * deterministically when the definition's geometry object is replaced, the
- * definition is deleted, or the hidden-geometry flag flips — all of which
- * also tear down every instance group (the componentDefinitions dict ref /
- * hiddenGeometry flag are part of every instance signature), so no live
- * mesh ever references a disposed cache geometry.
+ * One set of indexed face and edge buffers per definition. A transparent
+ * rendering context needs an independently sortable object per face. Build
+ * that variant lazily and release it when returning to an opaque root view.
  */
 interface DefRenderCache {
 	container: DefinitionGeometry
 	hiddenGeometry: boolean
-	faceGeos: Map<string, { geometry: THREE.BufferGeometry; material: Material | undefined }>
+	layers: SceneModel['layers']
+	materials: SceneModel['materials']
+	layerIds: Set<string>
+	materialIds: Set<string>
+	batches: FaceBatch[] | null
+	sortedFaces: FaceBatch[] | null
 	edgesBuilt: boolean
 	edgeGeo: THREE.BufferGeometry | null
 	hiddenEdgeGeo: THREE.BufferGeometry | null
@@ -98,8 +97,7 @@ interface InstanceRenderSig {
 	pathKey: string
 	dimmed: boolean
 	selectedAsWhole: boolean
-	/** Selection content key — only relevant for the open-context instance. */
-	selKey: string
+	selection: Set<string> | null
 }
 
 export class SceneSync {
@@ -498,10 +496,11 @@ export class SceneSync {
 	}
 
 	setRenderStyle(style: RenderStyle): void {
+		if (style === this.currentRenderStyle) return
 		this.currentRenderStyle = style
 		// Wireframe mode: hide face group entirely, edges remain visible
 		this.faceGroup.visible = style !== 'wireframe'
-		// Update only face materials — no geometry rebuild needed on style change
+		// Instance batches may switch to depth-sorted faces for X-ray.
 		this.resyncMaterials()
 		this.dirty()
 	}
@@ -527,14 +526,7 @@ export class SceneSync {
 			const backMesh = mesh.children[0] as THREE.Mesh | undefined
 			if (backMesh) backMesh.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, face.layerId)
 		}
-		for (const [id, group] of this.instanceObjects) {
-			// Hidden-ghost instances keep their dimmed materials (P3.4).
-			if (model.componentInstances[id]?.hidden && this.hiddenGeometry) continue
-			this.applyInstanceMaterials(group, model, selectedIds.has(id))
-		}
-		// The in-place restyle covered the render-style change — keep the P4.1
-		// instance signatures current so the next sync doesn't rebuild them.
-		for (const sig of this.instanceSigs.values()) sig.renderStyle = this.currentRenderStyle
+		this.syncInstances(model, selectedIds)
 	}
 
 	/**
@@ -555,7 +547,6 @@ export class SceneSync {
 		}
 		// A normal click changes one or two ids. Resolve those through the
 		// maps instead of walking every mesh in the scene.
-		let ghostInstanceChanged = false
 		const restyle = (id: string, isSelected: boolean) => {
 			const mesh = this.faceMeshes.get(id)
 			const face = model.faces[id]
@@ -568,11 +559,6 @@ export class SceneSync {
 			}
 			const group = this.instanceObjects.get(id)
 			if (!group) return
-			// Hidden-ghost instances need a rebuild to restore dimmed materials.
-			if (model.componentInstances[id]?.hidden && this.hiddenGeometry) {
-				ghostInstanceChanged = true
-				return
-			}
 			this.applyInstanceMaterials(group, model, isSelected)
 			// Restyled in place — keep the P4.1 signature current so the next
 			// full sync doesn't rebuild this group.
@@ -581,7 +567,6 @@ export class SceneSync {
 		}
 		for (const id of this.lastSyncedSelection) if (!newSelectedIds.has(id)) restyle(id, false)
 		for (const id of newSelectedIds) if (!this.lastSyncedSelection.has(id)) restyle(id, true)
-		if (ghostInstanceChanged) this.syncInstances(model, newSelectedIds)
 		// P4.1: only the small selected-edge overlay buffer rebuilds here — the
 		// base edge buffers are input-unchanged and skipped inside syncEdges.
 		this.syncEdges(model, newSelectedIds)
@@ -702,7 +687,7 @@ export class SceneSync {
 	}
 
 	private buildFaceMesh(face: Face, model: SceneModel, selected: boolean): THREE.Mesh {
-		const geometry = this.buildFaceGeometry(face, model, model.materials, this.getSmoothNormals(model))
+		const geometry = this.buildFaceGeometry(face, model)
 		const material = this.getFaceMaterial(face, model, selected)
 
 		const mesh = new THREE.Mesh(geometry, material)
@@ -753,22 +738,24 @@ export class SceneSync {
 			this.instanceSigs.delete(id)
 		}
 
-		// 2) Drop definition render caches whose inputs changed. Safe here:
-		// any change that invalidates a cache (definition geometry replaced /
-		// definition deleted / hidden-geometry flip) also changed every
-		// instance signature above, so no surviving group references these
-		// geometries. (getDefRenderCache re-validates lazily too.)
+		// 2) Invalidate geometry only when a used input changed. Those changes
+		// also invalidate the instance signatures above, so surviving groups
+		// never reference a disposed buffer.
 		for (const [defId, cache] of this.defRenderCaches) {
 			const def = model.componentDefinitions[defId]
-			if (!def || def.geometry !== cache.container || cache.hiddenGeometry !== this.hiddenGeometry) {
+			if (!def || def.geometry !== cache.container || !this.cacheInputsMatch(cache, model)) {
 				this.disposeDefRenderCache(cache)
 				this.defRenderCaches.delete(defId)
+			} else if (cache.sortedFaces && !this.hiddenGeometry && !path.length && this.currentRenderStyle !== 'xray') {
+				for (const batch of cache.sortedFaces) batch.geometry.dispose()
+				cache.sortedFaces = null
 			}
 		}
 
 		// 3) Build missing instance objects.
 		for (const instance of Object.values(model.componentInstances)) {
 			if (this.instanceObjects.has(instance.id)) continue
+			if ((instance.hidden && !this.hiddenGeometry) || model.layers[instance.layerId]?.visible === false) continue
 			const def = model.componentDefinitions[instance.definitionId]
 			if (!def) continue
 			const onPath = path.length > 0 && path[0] === instance.id
@@ -782,8 +769,6 @@ export class SceneSync {
 				dimmed,
 				selectedAsWhole,
 			}, 0)
-			const layer = model.layers[instance.layerId]
-			group.visible = (!instance.hidden || this.hiddenGeometry) && (layer ? layer.visible : true)
 			this.instanceGroup.add(group)
 			this.instanceObjects.set(instance.id, group)
 			this.instanceSigs.set(instance.id, {
@@ -797,14 +782,9 @@ export class SceneSync {
 				pathKey: onPath ? pathKey : '',
 				dimmed,
 				selectedAsWhole,
-				selKey: onPath ? SceneSync.selectionKey(selectedIds) : '',
+				selection: onPath ? selectedIds : null,
 			})
 		}
-	}
-
-	/** Stable content key for a selection set (order-independent). */
-	private static selectionKey(ids: Set<string>): string {
-		return [...ids].sort().join(',')
 	}
 
 	/** P4.1 — can this instance's built group be kept as-is for this sync? */
@@ -831,20 +811,47 @@ export class SceneSync {
 		if (sig.onPath !== onPath || sig.dimmed !== dimmed || sig.selectedAsWhole !== selectedAsWhole) return false
 		if (sig.pathKey !== (onPath ? pathKey : '')) return false
 		// Only the open-context instance renders selection-dependent content.
-		if (onPath && sig.selKey !== SceneSync.selectionKey(selectedIds)) return false
+		if (onPath && sig.selection !== selectedIds) {
+			if (sig.selection?.size !== selectedIds.size) return false
+			for (const id of selectedIds) if (!sig.selection.has(id)) return false
+		}
 		return true
 	}
 
 	// ─── Definition render cache (P4.1) ────────────────────────────────────────
 
-	private getDefRenderCache(def: ComponentDefinition): DefRenderCache {
+	private cacheInputsMatch(cache: DefRenderCache, model: SceneModel): boolean {
+		if (cache.hiddenGeometry !== this.hiddenGeometry) return false
+		if (cache.layers !== model.layers) {
+			for (const id of cache.layerIds) {
+				if ((cache.layers[id]?.visible === false) !== (model.layers[id]?.visible === false)) return false
+			}
+			cache.layers = model.layers
+		}
+		if (cache.materials !== model.materials) {
+			for (const id of cache.materialIds) {
+				const a = cache.materials[id]
+				const b = model.materials[id]
+				if (a?.textureScaleU !== b?.textureScaleU || a?.textureScaleV !== b?.textureScaleV) return false
+				if (((a?.opacity ?? 1) < 1) !== ((b?.opacity ?? 1) < 1)) return false
+			}
+			cache.materials = model.materials
+		}
+		return true
+	}
+
+	private getDefRenderCache(def: ComponentDefinition, model: SceneModel): DefRenderCache {
 		let cache = this.defRenderCaches.get(def.id)
-		if (!cache || cache.container !== def.geometry || cache.hiddenGeometry !== this.hiddenGeometry) {
-			if (cache) this.disposeDefRenderCache(cache)
+		if (!cache) {
 			cache = {
 				container: def.geometry,
 				hiddenGeometry: this.hiddenGeometry,
-				faceGeos: new Map(),
+				materials: model.materials,
+				layers: model.layers,
+				materialIds: new Set(),
+				layerIds: new Set(),
+				batches: null,
+				sortedFaces: null,
 				edgesBuilt: false,
 				edgeGeo: null,
 				hiddenEdgeGeo: null,
@@ -854,34 +861,20 @@ export class SceneSync {
 		return cache
 	}
 
-	/**
-	 * Shared face geometry for a definition face — built once per definition
-	 * and reused by every instance. Rebuilt per face when the face's MATERIAL
-	 * record changed (texture scale is baked into the UVs); the geometry
-	 * container itself is immutable, so face/vertex changes always come with
-	 * a new container (cache-level invalidation).
-	 */
-	private getDefFaceGeometry(
-		cache: DefRenderCache,
-		face: Face,
-		geo: DefinitionGeometry,
-		materials: Record<string, Material>,
-		smoothMap: SmoothNormalMap,
-	): THREE.BufferGeometry | null {
-		const mat = face.materialId ? materials[face.materialId] : undefined
-		const entry = cache.faceGeos.get(face.id)
-		if (entry && entry.material === mat) return entry.geometry
-		if (entry) {
-			entry.geometry.dispose()
-			cache.faceGeos.delete(face.id)
-		}
-		try {
-			const geometry = this.buildFaceGeometry(face, geo, materials, smoothMap)
-			cache.faceGeos.set(face.id, { geometry, material: mat })
-			return geometry
-		} catch {
-			return null
-		}
+	private getDefFaceBatches(cache: DefRenderCache, sorted: boolean): FaceBatch[] {
+		const key = sorted ? 'sortedFaces' : 'batches'
+		const current = cache[key]
+		if (current) return current
+		const geo = cache.container
+		const faces = Object.values(geo.faces).filter(face => {
+			cache.layerIds.add(face.layerId)
+			if ((face.hidden && !this.hiddenGeometry) || cache.layers[face.layerId]?.visible === false) return false
+			if (face.materialId) cache.materialIds.add(face.materialId)
+			return true
+		})
+		const batches = buildFaceBatches(geo, faces, cache.materials, this.getSmoothNormals(geo), sorted)
+		cache[key] = batches
+		return batches
 	}
 
 	/**
@@ -895,6 +888,8 @@ export class SceneSync {
 		const normalPositions: number[] = []
 		const hiddenPositions: number[] = []
 		for (const edge of Object.values(geo.edges)) {
+			cache.layerIds.add(edge.layerId)
+			if (cache.layers[edge.layerId]?.visible === false) continue
 			const invisible = edge.hidden || edge.soft
 			if (invisible && !this.hiddenGeometry) continue
 			const v1 = geo.vertices[edge.v1]
@@ -919,8 +914,8 @@ export class SceneSync {
 	}
 
 	private disposeDefRenderCache(cache: DefRenderCache): void {
-		for (const entry of cache.faceGeos.values()) entry.geometry.dispose()
-		cache.faceGeos.clear()
+		for (const batch of cache.batches ?? []) batch.geometry.dispose()
+		for (const batch of cache.sortedFaces ?? []) batch.geometry.dispose()
 		cache.edgeGeo?.dispose()
 		cache.hiddenEdgeGeo?.dispose()
 		cache.edgeGeo = null
@@ -951,35 +946,30 @@ export class SceneSync {
 		// The soup of an ancestor of the open context is outside the context.
 		const soupDimmed = opts.dimmed || isAncestorOfOpen
 
-		// P4.1: face/edge geometry comes from the shared per-definition cache —
-		// built once, reused by every instance of this definition.
-		const cache = this.getDefRenderCache(def)
-		const defSmoothNormals = this.getSmoothNormals(geo)
-		for (const face of Object.values(geo.faces)) {
-			if ((face.hidden && !this.hiddenGeometry) || face.vertices.length < 3) continue
-			const geometry = this.getDefFaceGeometry(cache, face, geo, model.materials, defSmoothNormals)
-			if (!geometry) continue
-			let material: THREE.Material
-			let backMaterial: THREE.Material
-			if (opts.selectedAsWhole) {
-				material = this.highlightMaterial
-				backMaterial = this.highlightBackMaterial
-			} else if (soupDimmed || face.hidden) {
-				// face.hidden only reaches here while Hidden Geometry is on → ghost.
-				material = this.dimmedMaterial
-				backMaterial = this.dimmedBackMaterial
-			} else {
-				const faceSelected = isOpenContext && selectedIds.has(face.id)
-				// Color-by-tag colors instance faces by the INSTANCE's tag (P3.6).
-				material = this.getFaceMaterial(face, model, faceSelected, instance.layerId)
-				backMaterial = this.getBackFaceMaterial(faceSelected, model, instance.layerId)
-			}
+		const cache = this.getDefRenderCache(def, model)
+		const batches = this.currentRenderStyle === 'wireframe'
+			? []
+			: this.getDefFaceBatches(cache, soupDimmed || this.currentRenderStyle === 'xray')
+		for (const batch of batches) {
+			const face = batch.face
+			const dimmed = soupDimmed || face.hidden
+			const selection = isOpenContext ? partitionSelection(batch, selectedIds) : 'none'
+			const selected = opts.selectedAsWhole || selection === 'all'
+			const partial = selection instanceof THREE.BufferGeometry
+			const geometry = partial ? selection : batch.geometry
+			// Color-by-tag uses the instance's tag; layer visibility inside
+			// the definition was already applied when creating the batches.
+			const front = dimmed && !selected ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected, instance.layerId)
+			const back = dimmed && !selected ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, instance.layerId)
+			const material = partial ? [front, this.highlightMaterial] : front
+			const backMaterial = partial ? [back, this.highlightBackMaterial] : back
+			const metadata = { instanceId: instance.id, tagLayerId: instance.layerId, dimmed, sharedGeo: !partial }
 			const mesh = new THREE.Mesh(geometry, material)
 			mesh.castShadow = true
 			mesh.receiveShadow = true
-			mesh.userData = { instanceId: instance.id, type: 'instance_face', face, tagLayerId: instance.layerId, sharedGeo: true }
+			mesh.userData = { ...metadata, type: 'instance_face', face }
 			const backMesh = new THREE.Mesh(geometry, backMaterial)
-			backMesh.userData = { instanceId: instance.id, type: 'instance_face_back', tagLayerId: instance.layerId, sharedGeo: true }
+			backMesh.userData = { ...metadata, type: 'instance_face_back' }
 			mesh.add(backMesh)
 			group.add(mesh)
 		}
@@ -999,7 +989,8 @@ export class SceneSync {
 		if (cache.edgeGeo) {
 			const lines = new THREE.LineSegments(cache.edgeGeo, normalEdgeMaterial)
 			lines.name = 'instance_edges'
-			lines.userData = { instanceId: instance.id, type: 'instance_edges', sharedGeo: true }
+			lines.visible = this.edgeGroup.visible
+			lines.userData = { instanceId: instance.id, type: 'instance_edges', sharedGeo: true, dimmed: soupDimmed }
 			group.add(lines)
 		}
 		if (cache.hiddenEdgeGeo) {
@@ -1008,13 +999,15 @@ export class SceneSync {
 				opts.selectedAsWhole ? this.selectedEdgeMaterial : soupDimmed ? this.dimmedEdgeMaterial : this.hiddenEdgeMaterial,
 			)
 			lines.name = 'instance_edges_hidden'
-			lines.userData = { instanceId: instance.id, type: 'instance_edges_hidden', sharedGeo: true }
+			lines.visible = this.edgeGroup.visible
+			lines.userData = { instanceId: instance.id, type: 'instance_edges_hidden', sharedGeo: true, dimmed: soupDimmed }
 			group.add(lines)
 		}
 		if (isOpenContext) {
 			const selectedPositions: number[] = []
-			for (const edge of Object.values(geo.edges)) {
-				if (!selectedIds.has(edge.id)) continue
+			for (const id of selectedIds) {
+				const edge = geo.edges[id]
+				if (!edge || model.layers[edge.layerId]?.visible === false) continue
 				const invisible = edge.hidden || edge.soft
 				if (invisible && !this.hiddenGeometry) continue
 				const v1 = geo.vertices[edge.v1]
@@ -1027,6 +1020,7 @@ export class SceneSync {
 				lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(selectedPositions, 3))
 				const lines = new THREE.LineSegments(lineGeo, this.selectedEdgeMaterial)
 				lines.name = 'instance_edges_selected'
+				lines.visible = this.edgeGroup.visible
 				// Drawn after the base batch — the blue overlay covers the shared
 				// base segments at identical depth (LEqual).
 				lines.renderOrder = 1
@@ -1038,6 +1032,7 @@ export class SceneSync {
 		// Nested child instances (matrices compose through the scene graph).
 		if (depth < 32) {
 			for (const child of Object.values(geo.instances ?? {})) {
+				if ((child.hidden && !this.hiddenGeometry) || model.layers[child.layerId]?.visible === false) continue
 				const childDef = model.componentDefinitions[child.definitionId]
 				if (!childDef) continue
 				let childOpts: typeof opts
@@ -1050,9 +1045,8 @@ export class SceneSync {
 				} else {
 					childOpts = { openPath: null, dimmed: opts.dimmed, selectedAsWhole: opts.selectedAsWhole }
 				}
+				if (child.hidden) childOpts.dimmed = true
 				const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts, depth + 1)
-				const layer = model.layers[child.layerId]
-				childGroup.visible = (!child.hidden || this.hiddenGeometry) && (layer ? layer.visible : true)
 				group.add(childGroup)
 			}
 		}
@@ -1065,17 +1059,20 @@ export class SceneSync {
 	}
 
 	/**
-	 * Re-style an instance's meshes/edges for selection or render-style
-	 * changes (root context only — traverses nested children so the whole
+	 * Re-style an instance's meshes/edges for root selection changes
+	 * (traverses nested children so the whole
 	 * subtree follows the top-level instance's selection state).
 	 */
 	private applyInstanceMaterials(group: THREE.Group, model: SceneModel, selected: boolean): void {
 		group.traverse(child => {
+			const ghost = child.userData.dimmed && !selected
 			if (child instanceof THREE.LineSegments) {
 				// Selected-edge overlays only exist inside an open edit context,
 				// where this method is never used — guard anyway.
 				if (child.userData.type === 'instance_edges_selected') return
-				child.material = selected
+				child.material = ghost
+					? this.dimmedEdgeMaterial
+					: selected
 					? this.selectedEdgeMaterial
 					: child.userData.type === 'instance_edges_hidden'
 						? this.hiddenEdgeMaterial
@@ -1084,9 +1081,9 @@ export class SceneSync {
 				const tagLayerId = child.userData.tagLayerId as string | undefined
 				if (child.userData.type === 'instance_face') {
 					const face = child.userData.face as Face | undefined
-					if (face) child.material = this.getFaceMaterial(face, model, selected, tagLayerId)
+					if (face) child.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected, tagLayerId)
 				} else if (child.userData.type === 'instance_face_back') {
-					child.material = this.getBackFaceMaterial(selected, model, tagLayerId)
+					child.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, tagLayerId)
 				}
 			}
 		})
@@ -1096,7 +1093,7 @@ export class SceneSync {
 		group.traverse(child => {
 			// P4.1: geometries marked sharedGeo belong to the per-definition
 			// render cache (shared across instances) — the cache owns their
-			// disposal. Only per-instance geometry (selected-edge overlays)
+			// disposal. Only per-instance geometry (partial selection and edge overlays)
 			// is disposed with the group.
 			if (child.userData?.sharedGeo) return
 			if (child instanceof THREE.LineSegments) {
@@ -1108,66 +1105,13 @@ export class SceneSync {
 		})
 	}
 
-	/**
-	 * Build face geometry with positions + planar-projected UVs. UVs project
-	 * each vertex into the face's plane basis (buildPlaneAxes — the same basis
-	 * the drawing plane uses), scaled by the face material's texture scale
-	 * (world units per repeat). This yields SketchUp-like default texture
-	 * mapping on any face orientation. `materials` is the ROOT model's material
-	 * dict — definition geometry has no materials of its own, so instance
-	 * faces resolve against the same dict.
-	 */
-	private buildFaceGeometry(
-		face: Face,
-		model: VertexSource,
-		materials: Record<string, Material>,
-		smoothNormals?: SmoothNormalMap,
-	): THREE.BufferGeometry {
-		// P0.4 hole support: positions = outer loop followed by hole-loop
-		// vertices; indices exclude the hole regions (shared helper).
-		const { positions, vertexIds, indices } = getFaceTriangulation(model, face)
-
-		const mat = face.materialId ? materials[face.materialId] : undefined
-		const scaleU = mat?.textureScaleU && mat.textureScaleU > 0 ? mat.textureScaleU : DEFAULT_TEXTURE_SCALE
-		const scaleV = mat?.textureScaleV && mat.textureScaleV > 0 ? mat.textureScaleV : DEFAULT_TEXTURE_SCALE
-		const uvArray = planarFaceUVs(positions, face.normal, scaleU, scaleV)
-
-		const posArray = new Float32Array(positions.length * 3)
-		for (let i = 0; i < positions.length; i++) {
-			const [x, y, z] = positions[i]
-			posArray[i * 3] = x
-			posArray[i * 3 + 1] = y
-			posArray[i * 3 + 2] = z
-		}
-
-		const geo = new THREE.BufferGeometry()
-		geo.setAttribute('position', new THREE.BufferAttribute(posArray, 3))
-		geo.setAttribute('uv', new THREE.BufferAttribute(uvArray, 2))
-		geo.setIndex(indices)
-		geo.computeVertexNormals()
-
-		// P2.11 smooth shading: vertices on smooth-edge boundaries take the
-		// accumulated cross-face normal instead of the flat face normal. The
-		// geometry's vertex order is exactly the triangulation's vertexIds
-		// order (outer loop first, then hole-loop vertices — P0.4).
-		if (smoothNormals && smoothNormals.size > 0) {
-			const normalAttr = geo.getAttribute('normal') as THREE.BufferAttribute
-			let touched = false
-			for (let i = 0; i < vertexIds.length; i++) {
-				const n = smoothNormals.get(`${face.id}|${vertexIds[i]}`)
-				if (n) {
-					normalAttr.setXYZ(i, n[0], n[1], n[2])
-					touched = true
-				}
-			}
-			if (touched) normalAttr.needsUpdate = true
-		}
-
-		return geo
+	private buildFaceGeometry(face: Face, model: SceneModel): THREE.BufferGeometry {
+		const material = face.materialId ? model.materials[face.materialId] : undefined
+		return buildFaceBatch(model, [face], material, this.getSmoothNormals(model)).geometry
 	}
 
 	private updateFaceGeometry(mesh: THREE.Mesh, face: Face, model: SceneModel): void {
-		const newGeo = this.buildFaceGeometry(face, model, model.materials, this.getSmoothNormals(model))
+		const newGeo = this.buildFaceGeometry(face, model)
 		// Front and back mesh SHARE one geometry — dispose the old one ONCE
 		// (P4.1 fix: it was disposed twice, once per mesh).
 		const oldGeo = mesh.geometry
@@ -1869,7 +1813,11 @@ export class SceneSync {
 	}
 
 	setEdgesVisible(show: boolean): void {
+		if (this.edgeGroup.visible === show) return
 		this.edgeGroup.visible = show
+		this.instanceGroup.traverse(child => {
+			if (child instanceof THREE.LineSegments) child.visible = show
+		})
 		this.dirty()
 	}
 
