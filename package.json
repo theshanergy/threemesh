@@ -22,7 +22,8 @@
     "type-check": "tsc --noEmit && tsc --project tsconfig.tests.json",
     "test": "vitest run",
     "bench": "node bench/run.mjs",
-    "profile": "node bench/run.mjs --profile"
+    "profile": "node bench/run.mjs --profile",
+    "test:browser": "node bench/smoke.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

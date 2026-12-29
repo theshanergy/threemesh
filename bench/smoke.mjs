@@ -1,0 +1,125 @@
+import { withBrowser } from './chromium.mjs'
+import { buffer } from 'node:stream/consumers'
+import assert from 'node:assert/strict'
+
+const label = (page, text) => page.getByText(text, { exact: true }).first()
+
+async function menu(page, item, subitem) {
+  await label(page, 'File').click()
+  await label(page, item).click()
+  if (subitem) await label(page, subitem).click()
+}
+
+async function download(page, trigger) {
+  const [file] = await Promise.all([page.waitForEvent('download'), trigger()])
+  return { name: file.suggestedFilename(), buffer: await buffer(await file.createReadStream()) }
+}
+
+async function save(page) {
+  const result = await download(page, () => page.keyboard.press('Control+s'))
+  return { ...result, model: JSON.parse(result.buffer.toString('utf8')).model }
+}
+
+async function choose(page, item, subitem, { name, buffer }) {
+  const [picker] = await Promise.all([page.waitForEvent('filechooser'), menu(page, item, subitem)])
+  await picker.setFiles({ name, buffer, mimeType: 'application/octet-stream' })
+}
+
+async function rectangle(page, x, y, dimensions) {
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('r')
+  await page.mouse.click(x, y)
+  await page.mouse.move(x + 65, y + 43)
+  await page.keyboard.type(dimensions)
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Escape')
+}
+
+function extents(geometry) {
+  const vertices = Object.values(geometry.vertices)
+  return ['x', 'y', 'z'].map(k => {
+    const values = vertices.map(v => v[k])
+    return +((Math.max(...values) - Math.min(...values)).toFixed(4))
+  }).sort((a, b) => a - b)
+}
+
+// Wait for transaction completion instead of guessing a delay based on a timer.
+async function committed(page, faces) {
+  await page.waitForFunction(expected => new Promise(resolve => {
+    const open = indexedDB.open('threemesh')
+    open.onsuccess = () => {
+      const db = open.result
+      const tx = db.transaction('persist', 'readonly')
+      const get = tx.objectStore('persist').get('threemesh-scene')
+      tx.oncomplete = () => {
+        db.close()
+        resolve(get.result && Object.keys(JSON.parse(get.result).state.model.faces).length === expected)
+      }
+    }
+  }), faces, { polling: 150 })
+}
+
+await withBrowser(async ({ url, newContext, errors }) => {
+  const context = await newContext()
+  context.setDefaultTimeout(10000)
+  const page = await context.newPage()
+  try {
+    await page.goto(url)
+    await label(page, 'Metric (millimeters)').click()
+    await label(page, 'New Model').click()
+    assert.equal(await page.evaluate(() => typeof globalThis.__useSceneStore), 'undefined')
+    await rectangle(page, 420, 400, '254,127')
+    const first = await save(page)
+    assert.equal(first.model.units.lengthUnit, 'mm')
+    assert.deepEqual(extents(first.model), [0, 5, 10])
+    assert.equal(Object.keys(first.model.faces).length, 1)
+    await page.keyboard.press('Control+z')
+    assert.equal(Object.keys((await save(page)).model.faces).length, 0)
+    await page.keyboard.press('Control+Shift+z')
+    assert.deepEqual((await save(page)).model, first.model)
+    console.log('Metric rectangle, native download and undo/redo passed')
+
+    const glb = await download(page, () => menu(page, 'Export', 'glTF (.glb)'))
+    assert.equal(glb.buffer.toString('ascii', 0, 4), 'glTF')
+    const gltf = JSON.parse(glb.buffer.toString('utf8', 20, 20 + glb.buffer.readUInt32LE(12)))
+    assert.ok(gltf.nodes.some(node => Math.abs(node.matrix?.[0] - 0.0254) < 1e-7))
+    await menu(page, 'New')
+    await label(page, '0F').waitFor()
+    await choose(page, 'Import', 'glTF (.glb, .gltf)', glb)
+    await page.getByText(/^Imported "/).first().waitFor()
+    const roundtrip = (await save(page)).model
+    const [def] = Object.values(roundtrip.componentDefinitions)
+    assert.deepEqual(extents(def.geometry), [0, 5, 10])
+    assert.equal(Object.keys(def.geometry.faces).length, 2)
+    console.log('GLB export in meters and re-import at original size passed')
+
+    await choose(page, 'Open…', null, first)
+    await label(page, '1F').waitFor()
+    await committed(page, 1)
+    const stale = await context.newPage()
+    await stale.goto(url)
+    await label(stale, '1F').waitFor()
+    await rectangle(page, 690, 530, '12,13')
+    await label(page, '2F').waitFor()
+    await menu(page, 'New')
+    await label(page, 'Cancel').click()
+    await committed(page, 2)
+    await rectangle(stale, 280, 310, '14,15')
+    await stale.locator('[title^="Another tab changed"]').waitFor()
+    const other = await save(stale)
+    assert.equal(Object.keys(other.model.faces).length, 2)
+    await stale.close()
+    const latest = await save(page)
+    assert.notDeepEqual(latest.model, other.model)
+    await page.reload()
+    await label(page, '2F').waitFor()
+    assert.deepEqual((await save(page)).model, latest.model)
+    console.log('Native reopen, cancel, concurrent tabs, recovery download and reload passed')
+  } catch (error) {
+    console.error('Page errors', errors)
+    console.error(await page.locator('body').innerText().then(t => t.slice(-800)).catch(() => 'Page unavailable'))
+    throw error
+  } finally {
+    await context.close()
+  }
+})
