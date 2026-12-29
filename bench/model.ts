@@ -42,7 +42,7 @@ function repeat(model: SceneModel, id: string): SceneModel {
   return { ...model, componentInstances: instances }
 }
 
-export async function run() {
+export async function run({ reopenOnly = false } = {}) {
   if (!useSceneStore.persist.hasHydrated()) {
     await new Promise<void>(resolve => useSceneStore.persist.onFinishHydration(() => resolve()))
   }
@@ -58,6 +58,15 @@ export async function run() {
     times.sort((a, b) => a - b)
     const quantile = (fraction: number) => Number(times[Math.ceil(fraction * samples) - 1].toFixed(4))
     timings[name] = { median: quantile(0.5), p95: quantile(0.95), samples }
+  }
+
+  if (reopenOnly) {
+    // Isolate the long tail of JSON parsing from earlier renderer allocations.
+    const { model } = grid(60, 50)
+    const native = serializeModel(model, 'Grid')
+    useSceneStore.getState().resetModel()
+    measure('deserialize / 6000 triangles', () => { deserializeModel(native) }, 101)
+    return { node: process.version, units: 'ms per operation', nativeBytes: Buffer.byteLength(native), timings }
   }
 
   const small = grid(14, 14).geometry

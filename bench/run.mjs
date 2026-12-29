@@ -29,7 +29,7 @@ try {
     await profiler.post('Profiler.start')
   }
   try {
-    const results = await run()
+    const results = await run({ reopenOnly: process.argv.includes('--reopen') })
     console.log(JSON.stringify(results, null, 2))
   } finally {
     if (profiler) {

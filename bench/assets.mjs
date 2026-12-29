@@ -16,7 +16,7 @@ if (matches.some(row => !/\.(?:obj|stl|glb|gltf|fbx)$/i.test(row.path))) {
   throw new Error('The automated import driver accepts OBJ, STL, GLB, embedded glTF and FBX.')
 }
 
-async function measure({ min, max, png }) {
+async function measure({ min, max, png, orbit }) {
   const three = globalThis.__benchThree
   const store = globalThis.__useSceneStore
   const vr = globalThis.__getViewportRenderer()
@@ -30,7 +30,9 @@ async function measure({ min, max, png }) {
   const count = obj => Object.keys(obj).length
   const tasks = []
   const observer = new PerformanceObserver(list => {
-    for (const entry of list.getEntries()) tasks.push(Math.round(entry.duration))
+    for (const entry of list.getEntries()) {
+      if (entry.startTime + entry.duration >= start) tasks.push(Math.round(entry.duration))
+    }
   })
   observer.observe({ type: 'longtask' })
   const start = now()
@@ -69,6 +71,34 @@ async function measure({ min, max, png }) {
   await frame()
   await frame()
   observer.disconnect()
+
+  let orbitMs
+  if (orbit) {
+    // Time the editor's normal render loop. A 1-pixel read makes this a
+    // synchronous WebGL measurement, including GPU completion and readback.
+    const { renderer, cameraController } = vr
+    const render = renderer.render
+    const samples = []
+    const pixel = new Uint8Array(4)
+    renderer.render = function (...args) {
+      const begin = now()
+      const result = render.apply(this, args)
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
+      samples.push(now() - begin)
+      return result
+    }
+    try {
+      for (let i = 0; i < 24; i++) {
+        cameraController.orbit(3, 0)
+        await frame()
+      }
+    } finally {
+      renderer.render = render
+    }
+    if (samples.length < 24) throw new Error('Camera motion did not redraw the viewport.')
+    const times = samples.slice(-21).sort((a, b) => a - b)
+    orbitMs = { median: +times[10].toFixed(3), p95: +times[19].toFixed(3), samples: times.length }
+  }
 
   const vertices = Object.values(geo.vertices)
   const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity]
@@ -148,7 +178,7 @@ async function measure({ min, max, png }) {
     iou = union ? intersection / union : 0
   }
   return {
-    ...info, calls, drawn, alreadyFitted, textures: paints.length, mapped,
+    ...info, calls, drawn, alreadyFitted, orbitMs, textures: paints.length, mapped,
     textureFaces: Object.values(geo.faces).filter(f => f.uvs?.length === 6).length,
     renderReadyMs: Math.round(end - start), maxTaskMs: Math.max(0, ...tasks),
     flushMs: Math.round(settled - end),
@@ -165,7 +195,7 @@ await withBrowser(async ({ url, newContext }) => {
       const page = await context.newPage()
       await page.addInitScript(() => localStorage.setItem('threemesh-welcome-dismissed', '1'))
       await page.goto(url)
-      await page.waitForFunction(() => !!globalThis.__getViewportRenderer?.())
+      await page.waitForFunction(() => !!globalThis.__getViewportRenderer?.(), null, { timeout: 15000 })
       await page.evaluate(() => {
         const input = document.createElement('input')
         input.id = 'fixture'
@@ -180,7 +210,7 @@ await withBrowser(async ({ url, newContext }) => {
         await cdp.send('Profiler.enable')
         await cdp.send('Profiler.start')
       }
-      const data = await page.evaluate(measure, { min, max, png })
+      const data = await page.evaluate(measure, { min, max, png, orbit: process.env.ORBIT === '1' })
       if (process.env.ASSET_PROFILE) {
         const { profile } = await cdp.send('Profiler.stop')
         await mkdir('.profiles', { recursive: true })

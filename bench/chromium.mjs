@@ -37,7 +37,8 @@ export async function withBrowser(check, { hooks = false } = {}) {
       executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
       chromiumSandbox: true,
       headless: true,
-      args: process.env.SOFTWARE_GL === '1' ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : [],
+      args: process.env.SOFTWARE_GL === '1' ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+        : process.env.HARDWARE_GL === '1' ? ['--enable-gpu', '--use-angle=gl'] : [],
     })
     const proc = launcher.process()
     console.error(`[${new Date().toISOString()}] chrome pid=${proc.pid} ${proc.spawnargs.find(arg => arg.startsWith('--user-data-dir='))}`)
