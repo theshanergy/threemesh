@@ -5,6 +5,7 @@ import { InferenceRenderer } from '@/renderer/InferenceRenderer'
 import { AnnotationRenderer } from '@/renderer/AnnotationRenderer'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
+import { useMaterialPreview, previewMaterials } from '@/store/materialPreview'
 import type { ToolContext } from '@/tools/BaseTool'
 import { setToolManager, setViewportRenderer, releaseViewport } from '@/utils/globals'
 import { ContextMenu } from './ContextMenu'
@@ -29,6 +30,8 @@ export const Viewport: React.FC = () => {
 	const prevModelVersionRef = useRef(-1)
 	const prevFrameVersionRef = useRef(-1)
 	const prevPathRef = useRef<string[] | null>(null)
+	const draft = useMaterialPreview(s => s.draft)
+	const prevDraftRef = useRef(draft)
 
 	const modelVersion = useSceneStore((s) => s.modelVersion)
 	const selection = useSceneStore((s) => s.selection)
@@ -183,9 +186,11 @@ export const Viewport: React.FC = () => {
 		const vr = rendererRef.current
 		if (!vr) return
 		const current = useSceneStore.getState()
-		const { model: currentModel, selection: currentSelection } = current
+		const { selection: currentSelection } = current
+		const currentModel = previewMaterials(current.model, draft)
 		const selectedSet = new Set(currentSelection.ids)
-		if (current.modelVersion !== prevModelVersionRef.current || current.editingPath !== prevPathRef.current) {
+		if (current.modelVersion !== prevModelVersionRef.current || current.editingPath !== prevPathRef.current || draft !== prevDraftRef.current) {
+			prevDraftRef.current = draft
 			prevModelVersionRef.current = current.modelVersion
 			prevPathRef.current = current.editingPath
 			vr.sceneSync.setEditingPath(current.editingPath)
@@ -200,7 +205,7 @@ export const Viewport: React.FC = () => {
 		} else {
 			vr.sceneSync.updateSelection(selectedSet, currentModel)
 		}
-	}, [modelVersion, selection, editingPath])
+	}, [modelVersion, selection, editingPath, draft])
 
 	// Event handlers (P4.3: pointer events end-to-end — mouse, touch and pen.
 	// NOTE for synthetic test harnesses: dispatch PointerEvent('pointerdown')

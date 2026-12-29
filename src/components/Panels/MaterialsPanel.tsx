@@ -1,8 +1,10 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Plus, Trash2, Edit2, Image as ImageIcon, X } from 'lucide-react'
 import { PanelContainer } from './PanelContainer'
 import { AccordionHeaderAction } from '@/components/ui/AccordionHeader'
 import { useSceneStore } from '@/store/sceneStore'
+import { beginMaterialEdit, cancelMaterialEdit, commitMaterialEdit, updateMaterialDraft, useMaterialPreview } from '@/store/materialPreview'
+import { showToast } from '@/store/dialogStore'
 import { getToolManager } from '@/utils/globals'
 import { imageFileToDataURL, DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 import type { Material } from '@/types'
@@ -10,13 +12,12 @@ import type { PaintTool } from '@/tools/PaintTool'
 
 export const MaterialsPanel: React.FC = () => {
 	const materials = useSceneStore((s) => s.model.materials)
-	const [editingId, setEditingId] = useState<string | null>(null)
-	// Snapshot of the material when editing began — restored on Cancel.
-	const [editOriginal, setEditOriginal] = useState<Material | null>(null)
+	const draft = useMaterialPreview(s => s.draft)
+	useEffect(() => cancelMaterialEdit, [])
 	const [activeMaterialId, setActiveMaterialId] = useState<string | null>(null)
 	const fileInputRef = useRef<HTMLInputElement>(null)
 
-	const editing = editingId ? materials[editingId] : undefined
+	const editing = draft?.value
 
 	const handleAdd = () => {
 		const id = useSceneStore.getState().addMaterialAction({
@@ -33,52 +34,11 @@ export const MaterialsPanel: React.FC = () => {
 		;(getToolManager()?.getTool('paint') as PaintTool | undefined)?.setMaterial(id)
 	}
 
-	const handleEdit = (id: string) => {
-		// Switching materials while an edit is open discards the open edit.
-		if (editingId && editingId !== id && editOriginal) {
-			useSceneStore.getState().updateMaterialAction(editingId, editOriginal)
-		}
-		setEditingId(id)
-		setEditOriginal(materials[id])
-	}
-
-	// Live-preview edit: writes straight to the model (no history) so the
-	// viewport updates as you drag the slider / pick a color. Save pushes ONE
-	// history entry; Cancel restores the snapshot.
 	const applyEdit = (updates: Partial<Material>) => {
-		if (!editingId) return
-		useSceneStore.getState().updateMaterialAction(editingId, updates)
-	}
-
-	const handleSaveEdit = () => {
-		if (!editingId) return
-		useSceneStore.getState().pushToHistory('Edit Material')
-		setEditingId(null)
-		setEditOriginal(null)
-	}
-
-	const handleCancelEdit = () => {
-		if (editingId && editOriginal) {
-			// Full snapshot restore (clears texture fields added during the edit —
-			// updateMaterial shallow-merges, so explicitly write undefined).
-			useSceneStore.getState().updateMaterialAction(editingId, {
-				name: editOriginal.name,
-				color: editOriginal.color,
-				opacity: editOriginal.opacity,
-				textureUrl: editOriginal.textureUrl,
-				textureScaleU: editOriginal.textureScaleU,
-				textureScaleV: editOriginal.textureScaleV,
-			})
-		}
-		setEditingId(null)
-		setEditOriginal(null)
+		if (draft) updateMaterialDraft(draft, updates)
 	}
 
 	const handleDelete = (id: string) => {
-		if (editingId === id) {
-			setEditingId(null)
-			setEditOriginal(null)
-		}
 		useSceneStore.getState().removeMaterialAction(id)
 		useSceneStore.getState().pushToHistory('Delete Material')
 		if (activeMaterialId === id) setActiveMaterialId(null)
@@ -101,7 +61,9 @@ export const MaterialsPanel: React.FC = () => {
 				color: '#ffffff',
 			})
 		} catch (e) {
-			console.warn('Texture import failed:', e)
+			if (draft === useMaterialPreview.getState().draft) {
+				showToast(e instanceof Error ? e.message : 'Could not read texture.', 'error')
+			}
 		}
 	}
 
@@ -119,7 +81,7 @@ export const MaterialsPanel: React.FC = () => {
 				}
 			: { backgroundColor: mat.color, opacity: mat.opacity }
 
-	const matList = Object.values(materials)
+	const matList = Object.values(materials).map(mat => mat === draft?.original ? draft.value : mat)
 
 	return (
 		<PanelContainer
@@ -243,12 +205,12 @@ export const MaterialsPanel: React.FC = () => {
 
 					<div className='flex gap-2'>
 						<button
-							onClick={handleSaveEdit}
+							onClick={() => commitMaterialEdit(draft)}
 							className='flex-1 text-xs bg-accent-main text-white rounded-md px-2 py-1.5 hover:bg-accent-hover transition-colors font-medium'>
 							Save
 						</button>
 						<button
-							onClick={handleCancelEdit}
+							onClick={cancelMaterialEdit}
 							className='flex-1 text-xs bg-item-active text-text-main rounded-md px-2 py-1.5 hover:bg-panel-border transition-colors font-medium'>
 							Cancel
 						</button>
@@ -271,14 +233,16 @@ export const MaterialsPanel: React.FC = () => {
 						{/* Edit/delete overlay */}
 						<div className='absolute top-1 right-1 gap-1 hidden group-hover:flex'>
 							<button
+								aria-label={`Edit ${mat.name}`}
 								className='p-1 bg-panel-glass backdrop-blur-md rounded-md shadow-sm text-text-main hover:text-accent-main transition-colors'
 								onClick={(e) => {
 									e.stopPropagation()
-									handleEdit(mat.id)
+									beginMaterialEdit(mat.id)
 								}}>
 								<Edit2 size={10} />
 							</button>
 							<button
+								aria-label={`Delete ${mat.name}`}
 								className='p-1 bg-panel-glass backdrop-blur-md rounded-md shadow-sm text-text-main hover:text-red-400 transition-colors'
 								onClick={(e) => {
 									e.stopPropagation()

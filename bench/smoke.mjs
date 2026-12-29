@@ -120,6 +120,26 @@ await withBrowser(async ({ url, newContext, errors }) => {
     await label(page, '2F').waitFor()
     assert.deepEqual((await save(page)).model, latest.model)
     console.log('Native reopen, cancel, concurrent tabs, recovery download and reload passed')
+
+    await page.getByRole('button', { name: 'Open Materials', exact: true }).click()
+    const editBlue = async () => {
+      await page.locator('[title="Blue"]').hover()
+      await page.getByRole('button', { name: 'Edit Blue', exact: true }).click()
+    }
+    const name = page.getByPlaceholder('Material name')
+    await editBlue()
+    await name.fill('Pending')
+    await choose(page, 'Open…', null, first)
+    await label(page, '1F').waitFor()
+    await name.waitFor({ state: 'hidden' })
+    await editBlue()
+    assert.equal(await name.inputValue(), 'Blue')
+    await name.fill('Ocean')
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    assert.equal((await save(page)).model.materials['color-blue'].name, 'Ocean')
+    await page.keyboard.press('Control+z')
+    assert.equal((await save(page)).model.materials['color-blue'].name, 'Blue')
+    console.log('Isolated material previews, explicit commit and undo passed')
   } catch (error) {
     console.error('Page errors', errors)
     console.error(await page.locator('body').innerText().then(t => t.slice(-800)).catch(() => 'Page unavailable'))

@@ -99,6 +99,7 @@ function replaceDocument(state: SceneState, model: SceneModel) {
     editingPath: initial.editingPath,
     modelVersion: state.modelVersion + 1,
     frameVersion: state.frameVersion + 1,
+    documentVersion: state.documentVersion + 1,
   }
 }
 
@@ -145,6 +146,8 @@ export interface SceneState {
   modelVersion: number
   /** Frame the next synchronized scene after Open, New or a first import. */
   frameVersion: number
+  /** Reset document-scoped inspector state even when the next file reuses IDs. */
+  documentVersion: number
 
   /**
    * Edit-in-place context stack: instance ids from the root down to the open
@@ -290,6 +293,7 @@ export const useSceneStore = create<SceneState>()(
     historyRevision: 0,
     modelVersion: 0,
     frameVersion: 0,
+    documentVersion: 0,
     editingPath: [],
 
     // ── Edit Context Actions ──

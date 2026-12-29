@@ -19,6 +19,7 @@ import { ScenesPanel } from '@/components/Panels/ScenesPanel'
 import { SoftenEdgesPanel } from '@/components/Panels/SoftenEdgesPanel'
 import { StylesPanel } from '@/components/Panels/StylesPanel'
 import { ComponentsPanel } from '@/components/Panels/ComponentsPanel'
+import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore, type RightPanelTab } from '@/store/uiStore'
 import { RailIconButton } from '@/components/ui/RailIconButton'
 import { RIGHT_OVERLAY_CARD_WIDTH, RIGHT_OVERLAY_GAP, RIGHT_OVERLAY_RAIL_WIDTH } from './layout'
@@ -38,6 +39,7 @@ const TABS: Array<{ id: RightPanelTab; label: string; icon: React.ReactNode }> =
 export const RightPanel: React.FC = () => {
 	const { activeTab, collapsed } = useUIStore((s) => s.rightPanel)
 	const open = !collapsed
+	const documentVersion = useSceneStore(s => s.documentVersion)
 
 	const handleTabClick = (tab: RightPanelTab) => {
 		const store = useUIStore.getState()
@@ -76,7 +78,7 @@ export const RightPanel: React.FC = () => {
 				<div
 					className='panel-enter pointer-events-auto absolute top-0 max-h-full overflow-y-auto overflow-x-hidden rounded-lg border border-panel-border bg-panel-bg/95 shadow-xl backdrop-blur-md'
 					style={{ width: RIGHT_OVERLAY_CARD_WIDTH, right: RIGHT_OVERLAY_RAIL_WIDTH + RIGHT_OVERLAY_GAP }}>
-					{renderPanel()}
+					<React.Fragment key={documentVersion}>{renderPanel()}</React.Fragment>
 				</div>
 			)}
 
