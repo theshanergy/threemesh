@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { expect, test, vi } from 'vitest'
 import { commitLoop } from '@/core/CommitGeometry'
 import { buildFaceBatches } from '@/core/FaceBatches'
-import { createEmptyModel, updateLayer, updateMaterial } from '@/core/GeometryModel'
+import { createEmptyModel, moveVertices, updateLayer, updateMaterial } from '@/core/GeometryModel'
 import { addSectionPlane } from '@/core/SectionPlanes'
 import { CameraController } from '@/renderer/CameraController'
 import { SceneSync } from '@/renderer/SceneSync'
@@ -216,4 +216,96 @@ test('merged triangulation retains a cutout and per-face smooth normals at share
   expect(batch.geometry.getAttribute('normal').getX(4)).toBe(1)
   expect(batch.geometry.getAttribute('normal').getX(8)).toBe(0)
   batch.geometry.dispose()
+})
+
+test('large root edits and deletions rebuild only affected material pages', () => {
+  const { model, geometry, sync } = fixture(700, 0)
+  const root = { ...model, ...geometry }
+  sync.sync(root, new Set())
+  expect(sync.faceGroup.children.length).toBeLessThan(10)
+  const first = sync.getFaceMeshById('face0')!
+  const last = sync.getFaceMeshById('face699')!
+  const lastGeometry = last.geometry
+  const original = first.geometry
+  const disposeBase = vi.fn()
+  original.addEventListener('dispose', disposeBase)
+  const selected = new Set(['face1', 'face3'])
+  sync.updateSelection(selected, root)
+  expect(first.geometry.groups[1].count).toBe(6)
+  const disposeSelection = vi.fn()
+  first.geometry.addEventListener('dispose', disposeSelection)
+  const moved = moveVertices(root, new Map([['face0-0', [-1,0,0]]]))
+  sync.sync(moved, selected)
+  expect(first.geometry.getAttribute('position').getX(0)).toBe(-1)
+  expect(first.geometry.groups[1].count).toBe(6)
+  expect(disposeBase).toHaveBeenCalledOnce()
+  expect(disposeSelection).toHaveBeenCalledOnce()
+  const fewer = { ...moved, faces: { ...moved.faces } }
+  delete fewer.faces.face0
+  sync.sync(fewer, new Set())
+  expect(sync.getFaceMeshById('face0')).toBeUndefined()
+  expect(sync.getFaceMeshById('face699')!.geometry).toBe(lastGeometry)
+  expect(sync.faceGroup.children.reduce((sum, obj) => sum + (obj as THREE.Mesh).geometry.index!.count, 0)).toBe(699 * 3)
+  sync.dispose()
+})
+
+test('large root pages follow layer and material edits, transparency and context transitions', () => {
+  const { model, geometry, sync } = fixture(100)
+  const root = { ...model, ...geometry }
+  sync.sync(root, new Set())
+  expect(sync.faceGroup.children).toHaveLength(1)
+  const tagged = {
+    ...root,
+    layers: { ...root.layers, extra: { ...root.layers[root.activeLayerId], id: 'extra', color: '#006600' } },
+    faces: {
+      ...root.faces,
+      face0: { ...root.faces.face0, materialId: 'color-blue' },
+      face1: { ...root.faces.face1, layerId: 'extra' },
+    },
+  }
+  sync.sync(tagged, new Set())
+  expect(sync.faceGroup.children).toHaveLength(3)
+  sync.setRenderStyle('colorbytag')
+  const tag = sync.getFaceMeshById('face1')!
+  expect((tag.material as THREE.MeshLambertMaterial).color.getHexString()).toBe('006600')
+  const hidden = updateLayer(tagged, 'extra', { visible: false })
+  sync.sync(hidden, new Set())
+  expect(sync.getFaceMeshById('face1')).toBeUndefined()
+  sync.setRenderStyle('shaded')
+  const glass = updateMaterial(tagged, 'color-red', { opacity: 0.4 })
+  sync.sync(glass, new Set())
+  expect(sync.faceGroup.children).toHaveLength(100)
+  sync.sync(root, new Set())
+  expect(sync.faceGroup.children).toHaveLength(1)
+  sync.setRenderStyle('xray')
+  expect(sync.faceGroup.children).toHaveLength(100)
+  sync.setRenderStyle('shaded')
+  sync.setEditingPath(['copy0'])
+  sync.sync(root, new Set(['face0']))
+  expect(sync.faceGroup.children).toHaveLength(100)
+  expect((sync.getFaceMeshById('face0')!.material as THREE.Material).transparent).toBe(true)
+  sync.setEditingPath([])
+  sync.sync(root, new Set())
+  expect(sync.faceGroup.children).toHaveLength(1)
+  sync.dispose()
+})
+
+test('adding and removing a face at a page boundary keeps existing buffers and selection alive', () => {
+  const { model, geometry, sync } = fixture(257, 0)
+  const full = { ...model, ...geometry }
+  const firstPage = { ...full, faces: { ...full.faces } }
+  delete firstPage.faces.face256
+  const selection = new Set(['face0'])
+  sync.sync(firstPage, selection)
+  const first = sync.getFaceMeshById('face0')!.geometry
+  expect(first.groups[1].count).toBe(3)
+  sync.sync(full, selection)
+  expect(sync.getFaceMeshById('face0')!.geometry).toBe(first)
+  const dispose = vi.fn()
+  sync.getFaceMeshById('face256')!.geometry.addEventListener('dispose', dispose)
+  sync.sync(firstPage, selection)
+  expect(dispose).toHaveBeenCalledOnce()
+  expect(sync.getFaceMeshById('face0')!.geometry).toBe(first)
+  expect(sync.getFaceMeshById('face256')).toBeUndefined()
+  sync.dispose()
 })

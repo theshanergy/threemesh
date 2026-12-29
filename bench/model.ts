@@ -9,6 +9,7 @@ import { buildExportGroup, importObjectAsComponent } from '@/core/fileIO'
 import { serializeModel, deserializeModel } from '@/core/fileFormat'
 import { useSceneStore } from '@/store/sceneStore'
 import { SceneSync } from '@/renderer/SceneSync'
+import { runRootBench } from './rootFaces'
 import { rayFromCamera, screenToNDC } from '@/utils/math3d'
 
 function grid(width: number, height: number) {
@@ -144,8 +145,9 @@ export async function run() {
     sync.updateSelection(new Set([ids[i]]), repeated)
   }, 21)
   sync.dispose()
+  const rootMeshes = runRootBench(measure)
   return {
     node: process.version, units: 'ms per operation', nativeBytes: Buffer.byteLength(native),
-    exportMeshes, renderMeshes, timings,
+    exportMeshes, renderMeshes, rootMeshes, timings,
   }
 }

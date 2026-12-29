@@ -107,9 +107,13 @@ export function buildFaceBatches(
  */
 export function partitionSelection(batch: FaceBatch, selected: ReadonlySet<string>): THREE.BufferGeometry | 'all' | 'none' {
 	if (!selected.size) return 'none'
+	if (batch.ranges.length === 1) return selected.has(batch.face.id) ? 'all' : 'none'
 	let selectedCount = 0
+	const ranges: FaceBatch['ranges'] = []
 	for (const range of batch.ranges) {
-		if (selected.has(range.id)) selectedCount += range.count
+		if (!selected.has(range.id)) continue
+		selectedCount += range.count
+		ranges.push(range)
 	}
 	if (!selectedCount) return 'none'
 	const source = batch.geometry.index!
@@ -117,14 +121,21 @@ export function partitionSelection(batch: FaceBatch, selected: ReadonlySet<strin
 	const geometry = batch.geometry.clone()
 	const dest = geometry.index!.array
 	const split = source.count - selectedCount
+	// Copy contiguous runs of unselected faces together. A one-face pick on
+	// a large mesh then needs at most three typed-array views and copies.
+	let cursor = 0
 	let next = 0
 	let nextSelected = split
-	for (const { id, start, count } of batch.ranges) {
-		const chosen = selected.has(id)
-		dest.set(source.array.subarray(start, start + count), chosen ? nextSelected : next)
-		if (chosen) nextSelected += count
-		else next += count
+	for (const { start, count } of ranges) {
+		if (cursor < start) {
+			dest.set(source.array.subarray(cursor, start), next)
+			next += start - cursor
+		}
+		cursor = start + count
+		dest.set(source.array.subarray(start, cursor), nextSelected)
+		nextSelected += count
 	}
+	if (cursor < source.count) dest.set(source.array.subarray(cursor), next)
 	geometry.addGroup(0, split, 0)
 	geometry.addGroup(split, selectedCount, 1)
 	return geometry

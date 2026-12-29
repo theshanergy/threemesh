@@ -4,10 +4,11 @@
  */
 
 import * as THREE from 'three'
-import type { SceneModel, Face, Material, Vertex, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
-import { triangulate, buildPlaneAxes } from '@/utils/math3d'
+import type { SceneModel, Face, Material, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
+import { triangulateWithHoles, buildPlaneAxes } from '@/utils/math3d'
 import { GUIDE_EXTENT } from '@/core/GeometryModel'
-import { buildFaceBatch, buildFaceBatches, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
+import { buildFaceBatches, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
+import { RootFaces } from './RootFaces'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
 import { getAnnotations, isAnnotationVisible, dimensionLayout } from '@/core/Annotations'
 import { computeSmoothNormals, type SmoothNormalMap, type EdgeGeometrySource } from '@/core/SoftenEdges'
@@ -35,28 +36,10 @@ interface CachedTexture {
 	waiting: THREE.MeshLambertMaterial[]
 }
 
-/**
- * P4.1 — everything a root face's BufferGeometry was built from, by REFERENCE.
- * The model is immutable-with-structural-sharing (GeometryModel ops spread-copy
- * dicts and replace only changed records), so reference equality on the face
- * record and its vertex records plus the material's UV scale prove the geometry
- * inputs are unchanged. Include hole vertices because moving a cutout can
- * leave the host face record untouched. Smooth normals are value-compared
- * because recomputing an unchanged neighborhood produces fresh arrays.
- */
-interface FaceGeomDeps {
-	face: Face
-	textureScaleU?: number
-	textureScaleV?: number
-	vertexIds: string[]
-	verts: (Vertex | undefined)[]
-	smooth: (Vec3 | null)[] | null
-}
-
 /** P4.1 — inputs the batched root edge buffers were built from (by reference). */
 interface EdgeBaseDeps {
 	edges: Record<string, Edge>
-	vertices: Record<string, Vertex>
+	vertices: SceneModel['vertices']
 	layers: Record<string, Layer>
 	hiddenGeometry: boolean
 	dimRoot: boolean
@@ -130,9 +113,7 @@ export class SceneSync {
 	/** Signature of the currently applied cut, to skip redundant sweeps. */
 	private lastClipKey = ''
 
-	private faceMeshes = new Map<string, THREE.Mesh>()
-	// P4.1 — per-face geometry dependency records (rebuild only when changed).
-	private faceGeomDeps = new Map<string, FaceGeomDeps>()
+	private rootFaces: RootFaces
 	// P4.1 — inputs of the current root edge buffers; selection key of the
 	// selected-edge overlay buffer.
 	private edgeBaseDeps: EdgeBaseDeps | null = null
@@ -367,6 +348,10 @@ export class SceneSync {
 		// Groups
 		this.faceGroup = new THREE.Group()
 		this.faceGroup.name = 'faces'
+		this.rootFaces = new RootFaces(this.faceGroup, (face, model, selected, dimmed) => {
+			if (dimmed && !selected) return [this.dimmedMaterial, this.dimmedBackMaterial]
+			return [this.getFaceMaterial(face, model, selected), this.getBackFaceMaterial(selected, model, face.layerId)]
+		})
 		this.edgeGroup = new THREE.Group()
 		this.edgeGroup.name = 'edges'
 		this.instanceGroup = new THREE.Group()
@@ -509,23 +494,7 @@ export class SceneSync {
 		if (!this.lastSyncedModel) return
 		const model = this.lastSyncedModel
 		const selectedIds = this.lastSyncedSelection
-		if (this.editingPath.length > 0) {
-			// Editing context: dimming interacts with materials — full resync of
-			// faces/edges/instances is the simple correct path.
-			this.syncFaces(model, selectedIds)
-			this.syncEdges(model, selectedIds)
-			this.syncInstances(model, selectedIds)
-			return
-		}
-		for (const [id, mesh] of this.faceMeshes) {
-			const face = model.faces[id]
-			if (!face) continue
-			const selected = selectedIds.has(id)
-			const ghost = face.hidden && this.hiddenGeometry && !selected
-			mesh.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected)
-			const backMesh = mesh.children[0] as THREE.Mesh | undefined
-			if (backMesh) backMesh.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, face.layerId)
-		}
+		this.syncFaces(model, selectedIds)
 		this.syncInstances(model, selectedIds)
 	}
 
@@ -545,18 +514,8 @@ export class SceneSync {
 			this.dirty()
 			return
 		}
-		// A normal click changes one or two ids. Resolve those through the
-		// maps instead of walking every mesh in the scene.
+		this.rootFaces.updateSelection(newSelectedIds)
 		const restyle = (id: string, isSelected: boolean) => {
-			const mesh = this.faceMeshes.get(id)
-			const face = model.faces[id]
-			if (mesh && face) {
-				const ghost = face.hidden && this.hiddenGeometry && !isSelected
-				mesh.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, isSelected)
-				const backMesh = mesh.children[0] as THREE.Mesh | undefined
-				if (backMesh) backMesh.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(isSelected, model, face.layerId)
-				return
-			}
 			const group = this.instanceObjects.get(id)
 			if (!group) return
 			this.applyInstanceMaterials(group, model, isSelected)
@@ -586,124 +545,15 @@ export class SceneSync {
 		this.dirty()
 	}
 
-	private syncFaces(model: SceneModel, selectedIds: Set<string>): void {
-		// Remove deleted faces (front + back mesh SHARE one geometry — dispose once)
-		for (const [id, mesh] of this.faceMeshes) {
-			if (!model.faces[id]) {
-				this.faceGroup.remove(mesh)
-				mesh.geometry.dispose()
-				this.faceMeshes.delete(id)
-				this.faceGeomDeps.delete(id)
-			}
-		}
-
-		// While an edit context is open the root soup is outside the context —
-		// render it dimmed and never selection-highlighted.
-		const dimRoot = this.editingPath.length > 0
-
-		const smoothMap = this.getSmoothNormals(model)
-
-		// Add/update faces. Hidden faces render GHOSTED (dimmed material) while
-		// View → Hidden Geometry is on, invisible otherwise (P3.4).
-		for (const face of Object.values(model.faces)) {
-			const layer = model.layers[face.layerId]
-			const visible = (!face.hidden || this.hiddenGeometry) && (layer ? layer.visible : true)
-			const ghost = face.hidden && this.hiddenGeometry
-
-			if (this.faceMeshes.has(face.id)) {
-				// Update existing mesh. P4.1: rebuild the geometry ONLY when its
-				// inputs changed (face record, vertex records, material record,
-				// smooth-normal values) — materials/visibility are reassigned
-				// unconditionally (cheap, and identical to previous behavior).
-				const mesh = this.faceMeshes.get(face.id)!
-				const selected = !dimRoot && selectedIds.has(face.id)
-				mesh.visible = visible
-				if (this.faceGeometryDirty(face, model, smoothMap)) {
-					this.updateFaceGeometry(mesh, face, model)
-					this.faceGeomDeps.set(face.id, this.collectFaceGeomDeps(face, model, smoothMap))
-				}
-				mesh.material = dimRoot || (ghost && !selected) ? this.dimmedMaterial : this.getFaceMaterial(face, model, selected)
-				const backMesh = mesh.children[0] as THREE.Mesh | undefined
-				if (backMesh) backMesh.material = dimRoot || (ghost && !selected) ? this.dimmedBackMaterial : this.getBackFaceMaterial(selected, model, face.layerId)
-			} else {
-				// Create new mesh
-				const selected = !dimRoot && selectedIds.has(face.id)
-				const mesh = this.buildFaceMesh(face, model, selected)
-				this.faceGeomDeps.set(face.id, this.collectFaceGeomDeps(face, model, smoothMap))
-				if (dimRoot || (ghost && !selected)) {
-					mesh.material = this.dimmedMaterial
-					const backMesh = mesh.children[0] as THREE.Mesh | undefined
-					if (backMesh) backMesh.material = this.dimmedBackMaterial
-				}
-				mesh.visible = visible
-				this.faceGroup.add(mesh)
-				this.faceMeshes.set(face.id, mesh)
-			}
-		}
-	}
-
-	/** P4.1 — snapshot the references a face's geometry was built from. */
-	private collectFaceGeomDeps(face: Face, model: SceneModel, smoothMap: SmoothNormalMap): FaceGeomDeps {
-		const vertexIds = face.holes?.length ? face.vertices.concat(face.holes.flat()) : face.vertices
-		const mat = face.materialId ? model.materials[face.materialId] : undefined
-		return {
-			face,
-			textureScaleU: mat?.textureScaleU,
-			textureScaleV: mat?.textureScaleV,
-			vertexIds,
-			verts: vertexIds.map((vid) => model.vertices[vid]),
-			smooth: smoothMap.size ? vertexIds.map((vid) => smoothMap.get(`${face.id}|${vid}`) ?? null) : null,
-		}
-	}
-
-	/**
-	 * P4.1 — true when the face's geometry inputs changed since it was built.
-	 * Vertex positions are checked via vertex RECORD identity (moveVertices
-	 * replaces moved vertex objects); smooth normals are value-compared since
-	 * the map holds fresh arrays each recompute. A neighbor's edit can change
-	 * this face's smoothed normals without touching its own records — the
-	 * value compare catches exactly that case.
-	 */
-	private faceGeometryDirty(face: Face, model: SceneModel, smoothMap: SmoothNormalMap): boolean {
-		const prev = this.faceGeomDeps.get(face.id)
-		if (!prev || prev.face !== face) return true
-		const mat = face.materialId ? model.materials[face.materialId] : undefined
-		if (prev.textureScaleU !== mat?.textureScaleU || prev.textureScaleV !== mat?.textureScaleV) return true
-		const verts = prev.vertexIds
-		for (let i = 0; i < verts.length; i++) {
-			if (prev.verts[i] !== model.vertices[verts[i]]) return true
-		}
-		if (!prev.smooth && !smoothMap.size) return false
-		for (let i = 0; i < verts.length; i++) {
-			const n = smoothMap.get(`${face.id}|${verts[i]}`) ?? null
-			const p = prev.smooth?.[i] ?? null
-			if (n === null || p === null) {
-				if (n !== p) return true
-				continue
-			}
-			if (n[0] !== p[0] || n[1] !== p[1] || n[2] !== p[2]) return true
-		}
-		return false
-	}
-
-	private buildFaceMesh(face: Face, model: SceneModel, selected: boolean): THREE.Mesh {
-		const geometry = this.buildFaceGeometry(face, model)
-		const material = this.getFaceMaterial(face, model, selected)
-
-		const mesh = new THREE.Mesh(geometry, material)
-		mesh.castShadow = true
-		mesh.receiveShadow = true
-		mesh.userData = { faceId: face.id, type: 'face' }
-		mesh.name = `face_${face.id}`
-
-		// Back-face mesh for double-sided rendering
-		const backMat = this.getBackFaceMaterial(selected, model, face.layerId)
-		const backMesh = new THREE.Mesh(geometry, backMat)
-		backMesh.userData = { faceId: face.id, type: 'face_back' }
-		backMesh.name = `face_back_${face.id}`
-		mesh.add(backMesh)
-
-		return mesh
+	private syncFaces(model: SceneModel, selection: Set<string>): void {
+		this.rootFaces.sync({
+			model,
+			selection,
+			smooth: this.getSmoothNormals(model),
+			style: this.currentRenderStyle,
+			dimmed: this.editingPath.length > 0,
+			hiddenGeometry: this.hiddenGeometry,
+		})
 	}
 
 	// ─── Component Instances ───────────────────────────────────────────────────
@@ -1103,22 +953,6 @@ export class SceneSync {
 				child.geometry.dispose()
 			}
 		})
-	}
-
-	private buildFaceGeometry(face: Face, model: SceneModel): THREE.BufferGeometry {
-		const material = face.materialId ? model.materials[face.materialId] : undefined
-		return buildFaceBatch(model, [face], material, this.getSmoothNormals(model)).geometry
-	}
-
-	private updateFaceGeometry(mesh: THREE.Mesh, face: Face, model: SceneModel): void {
-		const newGeo = this.buildFaceGeometry(face, model)
-		// Front and back mesh SHARE one geometry — dispose the old one ONCE
-		// (P4.1 fix: it was disposed twice, once per mesh).
-		const oldGeo = mesh.geometry
-		mesh.geometry = newGeo
-		const backMesh = mesh.children[0] as THREE.Mesh | undefined
-		if (backMesh) backMesh.geometry = newGeo
-		oldGeo.dispose()
 	}
 
 	/**
@@ -1677,9 +1511,9 @@ export class SceneSync {
 		return mesh
 	}
 
-	addTempPolygon(points: Vec3[], color = 0x1a73e8, opacity = 0.2): THREE.Mesh {
-		const positions = points.flatMap((p) => [...p])
-		const indices = triangulate(points)
+	addTempPolygon(points: Vec3[], color = 0x1a73e8, opacity = 0.2, holes: Vec3[][] = []): THREE.Mesh {
+		const positions = holes.length ? points.concat(holes.flat()).flat() : points.flat()
+		const indices = triangulateWithHoles(points, holes)
 
 		const geo = new THREE.BufferGeometry()
 		geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
@@ -1833,7 +1667,7 @@ export class SceneSync {
 	}
 
 	getFaceMeshById(faceId: string): THREE.Mesh | undefined {
-		return this.faceMeshes.get(faceId)
+		return this.rootFaces.getMesh(faceId)
 	}
 
 	dispose(): void {
@@ -1848,12 +1682,7 @@ export class SceneSync {
 			this.editBoundaryLines = null
 		}
 		this.editBoundaryCorners = null
-		for (const [, mesh] of this.faceMeshes) {
-			mesh.geometry.dispose()
-		}
-		this.faceMeshes.clear()
-		this.faceGeomDeps.clear()
-		this.faceGroup.clear()
+		this.rootFaces.dispose()
 		this.scene.remove(this.faceGroup)
 		for (const [, group] of this.instanceObjects) {
 			this.disposeInstanceObject(group)

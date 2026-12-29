@@ -6,12 +6,13 @@ import { addSectionPlane } from '@/core/SectionPlanes'
 import { CameraController } from '@/renderer/CameraController'
 import { SceneSync } from '@/renderer/SceneSync'
 
-test('moving just a hole updates both sides of the host face and leaves unrelated faces intact', () => {
+test('moving just a hole updates both sides of the host face and leaves unrelated material batches intact', () => {
   const outer = commitLoop(createEmptyModel(), [[0,0,0], [10,0,0], [10,0,10], [0,0,10]]).model
   const island = commitLoop(outer, [[2,0,2], [4,0,2], [4,0,4], [2,0,4]]).model
   const model = commitLoop(island, [[20,0,0], [21,0,0], [21,0,1]]).model
   const host = Object.values(model.faces).find(face => face.holes?.length)!
   const otherId = Object.keys(model.faces).find(id => !(id in island.faces))!
+  model.faces[otherId].materialId = 'color-blue'
   const sync = new SceneSync(new THREE.Scene())
   sync.sync(model, new Set())
   const mesh = sync.getFaceMeshById(host.id)!
@@ -86,4 +87,17 @@ test('tool previews release both geometry and material, including at unmount', (
   expect(disposeGeometry).toHaveBeenCalledTimes(2)
   expect(disposeMaterial).toHaveBeenCalledTimes(2)
   expect(scene.children).toHaveLength(0)
+})
+
+test('hover previews keep cutouts open', () => {
+  const sync = new SceneSync(new THREE.Scene())
+  const mesh = sync.addTempPolygon(
+    [[0,0,0], [10,0,0], [10,0,10], [0,0,10]], 0xffaa00, 0.3,
+    [[[2,0,2], [4,0,2], [4,0,4], [2,0,4]]],
+  )
+  const ray = new THREE.Raycaster(new THREE.Vector3(3, 5, 3), new THREE.Vector3(0, -1, 0))
+  expect(ray.intersectObject(mesh)).toHaveLength(0)
+  ray.ray.origin.set(1, 5, 3)
+  expect(ray.intersectObject(mesh).length).toBeGreaterThan(0)
+  sync.dispose()
 })
