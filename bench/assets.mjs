@@ -1,4 +1,5 @@
 import { withBrowser } from './chromium.mjs'
+import { roundtrip } from './roundtrip.mjs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
@@ -187,7 +188,7 @@ async function measure({ min, max, png, orbit }) {
   }
 }
 
-await withBrowser(async ({ url, newContext }) => {
+await withBrowser(async ({ url, newContext, scratch }) => {
   for (const row of matches) {
     const { asset, path, min, max, silhouette } = row
     const context = await newContext()
@@ -219,6 +220,7 @@ await withBrowser(async ({ url, newContext }) => {
       await cdp.send('HeapProfiler.collectGarbage')
       const memory = await cdp.send('Runtime.getHeapUsage')
       await cdp.detach()
+      if (process.env.ROUNDTRIP === '1' && data.triangles) data.roundtrip = await roundtrip(page, scratch)
       console.log(JSON.stringify({ asset, ...data, retainedHeap: memory.usedSize, buffers: memory.backingStorageSize }))
     } finally {
       await context.close()
