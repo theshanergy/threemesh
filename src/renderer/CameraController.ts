@@ -24,7 +24,7 @@ import * as THREE from 'three'
 const SCENE_HELPER_NAMES = new Set([
 	'axes', 'groundPlane', 'groundColorPlane',
 	'horizonBackground', 'ambient', 'sun', 'fill', 'sectionPlanes', 'temp',
-	'editContextBoundary',
+	'editContextBoundary', 'guides', 'annotations',
 ])
 
 export class CameraController {
@@ -324,19 +324,24 @@ export class CameraController {
 		this.zoomExtents({ min: new THREE.Vector3(...min), max: new THREE.Vector3(...max) })
 	}
 
-	/** Compute the bounding box of all user geometry, excluding scene helpers. Returns null if the scene is empty. */
+	/** Fit visible model geometry, including sketches that consist only of lines. */
 	computeSceneBounds(): { min: THREE.Vector3; max: THREE.Vector3 } | null {
 		const box = new THREE.Box3()
+		const transformed = new THREE.Box3()
 		const walk = (obj: THREE.Object3D) => {
-			if (SCENE_HELPER_NAMES.has(obj.name)) return
-			if (obj instanceof THREE.Mesh && obj.geometry) {
-				obj.geometry.computeBoundingBox()
-				if (obj.geometry.boundingBox)
-					box.union(obj.geometry.boundingBox.clone().applyMatrix4(obj.matrixWorld))
+			if (!obj.visible || SCENE_HELPER_NAMES.has(obj.name)) return
+			// Front and back share the same geometry and transform. A named
+			// view can be requested before the first frame after a model edit.
+			if (obj.userData.type === 'face_back' || obj.userData.type === 'instance_face_back') return
+			obj.updateWorldMatrix(false, false, true)
+			if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+				const geometry = obj.geometry
+				if (!geometry.boundingBox) geometry.computeBoundingBox()
+				if (geometry.boundingBox) box.union(transformed.copy(geometry.boundingBox).applyMatrix4(obj.matrixWorld))
 			}
 			for (const child of obj.children) walk(child)
 		}
-		for (const child of this.scene.children) walk(child)
+		walk(this.scene)
 		return box.isEmpty() ? null : { min: box.min, max: box.max }
 	}
 

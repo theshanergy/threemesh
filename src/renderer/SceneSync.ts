@@ -40,17 +40,18 @@ interface CachedTexture {
  * P4.1 — everything a root face's BufferGeometry was built from, by REFERENCE.
  * The model is immutable-with-structural-sharing (GeometryModel ops spread-copy
  * dicts and replace only changed records), so reference equality on the face
- * record, its vertex records and its material record proves the geometry
- * inputs are unchanged. Smooth normals are value-compared (the map is
- * recomputed per model object, producing fresh arrays with identical values
- * when the neighborhood is unchanged). Undo/redo structuredClones the model,
- * breaking ALL identities → full rebuild (correct, acceptable).
+ * record and its vertex records plus the material's UV scale prove the geometry
+ * inputs are unchanged. Include hole vertices because moving a cutout can
+ * leave the host face record untouched. Smooth normals are value-compared
+ * because recomputing an unchanged neighborhood produces fresh arrays.
  */
 interface FaceGeomDeps {
 	face: Face
-	material: Material | undefined
+	textureScaleU?: number
+	textureScaleV?: number
+	vertexIds: string[]
 	verts: (Vertex | undefined)[]
-	smooth: (Vec3 | null)[]
+	smooth: (Vec3 | null)[] | null
 }
 
 /** P4.1 — inputs the batched root edge buffers were built from (by reference). */
@@ -552,27 +553,25 @@ export class SceneSync {
 			this.dirty()
 			return
 		}
-		const oldSelectedIds = this.lastSyncedSelection
-		for (const [id, mesh] of this.faceMeshes) {
-			const wasSelected = oldSelectedIds.has(id)
-			const isSelected = newSelectedIds.has(id)
-			if (wasSelected === isSelected) continue
-			const face = model.faces[id]
-			if (!face) continue
-			const ghost = face.hidden && this.hiddenGeometry && !isSelected
-			mesh.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, isSelected)
-			const backMesh = mesh.children[0] as THREE.Mesh | undefined
-			if (backMesh) backMesh.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(isSelected, model, face.layerId)
-		}
+		// A normal click changes one or two ids. Resolve those through the
+		// maps instead of walking every mesh in the scene.
 		let ghostInstanceChanged = false
-		for (const [id, group] of this.instanceObjects) {
-			const wasSelected = oldSelectedIds.has(id)
-			const isSelected = newSelectedIds.has(id)
-			if (wasSelected === isSelected) continue
+		const restyle = (id: string, isSelected: boolean) => {
+			const mesh = this.faceMeshes.get(id)
+			const face = model.faces[id]
+			if (mesh && face) {
+				const ghost = face.hidden && this.hiddenGeometry && !isSelected
+				mesh.material = ghost ? this.dimmedMaterial : this.getFaceMaterial(face, model, isSelected)
+				const backMesh = mesh.children[0] as THREE.Mesh | undefined
+				if (backMesh) backMesh.material = ghost ? this.dimmedBackMaterial : this.getBackFaceMaterial(isSelected, model, face.layerId)
+				return
+			}
+			const group = this.instanceObjects.get(id)
+			if (!group) return
 			// Hidden-ghost instances need a rebuild to restore dimmed materials.
 			if (model.componentInstances[id]?.hidden && this.hiddenGeometry) {
 				ghostInstanceChanged = true
-				continue
+				return
 			}
 			this.applyInstanceMaterials(group, model, isSelected)
 			// Restyled in place — keep the P4.1 signature current so the next
@@ -580,12 +579,21 @@ export class SceneSync {
 			const sig = this.instanceSigs.get(id)
 			if (sig) sig.selectedAsWhole = isSelected
 		}
+		for (const id of this.lastSyncedSelection) if (!newSelectedIds.has(id)) restyle(id, false)
+		for (const id of newSelectedIds) if (!this.lastSyncedSelection.has(id)) restyle(id, true)
 		if (ghostInstanceChanged) this.syncInstances(model, newSelectedIds)
 		// P4.1: only the small selected-edge overlay buffer rebuilds here — the
 		// base edge buffers are input-unchanged and skipped inside syncEdges.
 		this.syncEdges(model, newSelectedIds)
-		// Widget frames recolor on selection; cheap full rebuild (few planes).
-		this.syncSectionPlanes(model, newSelectedIds)
+		// Recomputing a widget frame would project every model vertex again.
+		for (const widget of this.sectionGroup.children) {
+			if (!(widget instanceof THREE.LineLoop)) continue
+			const plane = getSectionPlanes(model)[widget.userData.sectionPlaneId]
+			if (!plane) continue
+			widget.material = newSelectedIds.has(plane.id)
+				? this.sectionFrameSelectedMaterial
+				: plane.active ? this.sectionFrameActiveMaterial : this.sectionFrameInactiveMaterial
+		}
 		// Dimension lines recolor on selection (skipped unless the annotation
 		// selection actually changed).
 		this.syncAnnotations(model, newSelectedIds)
@@ -594,11 +602,9 @@ export class SceneSync {
 	}
 
 	private syncFaces(model: SceneModel, selectedIds: Set<string>): void {
-		const modelFaceIds = new Set(Object.keys(model.faces))
-
 		// Remove deleted faces (front + back mesh SHARE one geometry — dispose once)
 		for (const [id, mesh] of this.faceMeshes) {
-			if (!modelFaceIds.has(id)) {
+			if (!model.faces[id]) {
 				this.faceGroup.remove(mesh)
 				mesh.geometry.dispose()
 				this.faceMeshes.delete(id)
@@ -653,11 +659,15 @@ export class SceneSync {
 
 	/** P4.1 — snapshot the references a face's geometry was built from. */
 	private collectFaceGeomDeps(face: Face, model: SceneModel, smoothMap: SmoothNormalMap): FaceGeomDeps {
+		const vertexIds = face.holes?.length ? face.vertices.concat(face.holes.flat()) : face.vertices
+		const mat = face.materialId ? model.materials[face.materialId] : undefined
 		return {
 			face,
-			material: face.materialId ? model.materials[face.materialId] : undefined,
-			verts: face.vertices.map((vid) => model.vertices[vid]),
-			smooth: face.vertices.map((vid) => smoothMap.get(`${face.id}|${vid}`) ?? null),
+			textureScaleU: mat?.textureScaleU,
+			textureScaleV: mat?.textureScaleV,
+			vertexIds,
+			verts: vertexIds.map((vid) => model.vertices[vid]),
+			smooth: smoothMap.size ? vertexIds.map((vid) => smoothMap.get(`${face.id}|${vid}`) ?? null) : null,
 		}
 	}
 
@@ -673,14 +683,15 @@ export class SceneSync {
 		const prev = this.faceGeomDeps.get(face.id)
 		if (!prev || prev.face !== face) return true
 		const mat = face.materialId ? model.materials[face.materialId] : undefined
-		if (prev.material !== mat) return true
-		const verts = face.vertices
+		if (prev.textureScaleU !== mat?.textureScaleU || prev.textureScaleV !== mat?.textureScaleV) return true
+		const verts = prev.vertexIds
 		for (let i = 0; i < verts.length; i++) {
 			if (prev.verts[i] !== model.vertices[verts[i]]) return true
 		}
+		if (!prev.smooth && !smoothMap.size) return false
 		for (let i = 0; i < verts.length; i++) {
 			const n = smoothMap.get(`${face.id}|${verts[i]}`) ?? null
-			const p = prev.smooth[i]
+			const p = prev.smooth?.[i] ?? null
 			if (n === null || p === null) {
 				if (n !== p) return true
 				continue
@@ -1468,11 +1479,7 @@ export class SceneSync {
 		if (guides === this.lastGuidesRef) return
 		this.lastGuidesRef = guides
 
-		while (this.guideGroup.children.length > 0) {
-			const child = this.guideGroup.children[0] as THREE.Line | THREE.LineSegments
-			if (child.geometry) child.geometry.dispose()
-			this.guideGroup.remove(child)
-		}
+		this.clearHelpers(this.guideGroup)
 
 		for (const guide of Object.values(model.guides ?? {})) {
 			if (guide.type === 'line') {
@@ -1540,11 +1547,7 @@ export class SceneSync {
 		if (deps && deps.annotations === annotations && deps.layers === model.layers && deps.selKey === selKey) return
 		this.annotationDeps = { annotations, layers: model.layers, selKey }
 
-		while (this.annotationGroup.children.length > 0) {
-			const child = this.annotationGroup.children[0] as THREE.LineSegments
-			if (child.geometry) child.geometry.dispose()
-			this.annotationGroup.remove(child)
-		}
+		this.clearHelpers(this.annotationGroup)
 
 		for (const ann of Object.values(getAnnotations(model))) {
 			if (ann.kind !== 'dimension' || !isAnnotationVisible(model, ann)) continue
@@ -1593,11 +1596,7 @@ export class SceneSync {
 	 * shared clipping array. Planes are few — full rebuild per sync is fine.
 	 */
 	private syncSectionPlanes(model: SceneModel, selectedIds: Set<string>): void {
-		while (this.sectionGroup.children.length > 0) {
-			const child = this.sectionGroup.children[0] as THREE.Mesh | THREE.Line
-			if (child.geometry) child.geometry.dispose()
-			this.sectionGroup.remove(child)
-		}
+		this.clearHelpers(this.sectionGroup)
 
 		for (const sp of Object.values(getSectionPlanes(model))) {
 			if (sp.hidden) continue // hidden widget — an active hidden plane still cuts
@@ -1698,12 +1697,18 @@ export class SceneSync {
 
 	// ─── Temporary Objects ────────────────────────────────────────────────────
 
-	clearTemp(): void {
-		while (this.tempGroup.children.length > 0) {
-			const child = this.tempGroup.children[0] as THREE.Mesh | THREE.Line
-			if (child.geometry) child.geometry.dispose()
-			this.tempGroup.remove(child)
+	/** Only temporary tool previews own their materials. Other helpers share them. */
+	private clearHelpers(group: THREE.Group): void {
+		for (const child of group.children) {
+			if (!(child instanceof THREE.Mesh || child instanceof THREE.Line)) continue
+			child.geometry.dispose()
+			if (group === this.tempGroup) child.material.dispose()
 		}
+		group.clear()
+	}
+
+	clearTemp(): void {
+		this.clearHelpers(this.tempGroup)
 		this.dirty()
 	}
 
@@ -1863,24 +1868,6 @@ export class SceneSync {
 		return lines
 	}
 
-	highlightFace(faceId: string, color = 0x1a73e8): void {
-		const mesh = this.faceMeshes.get(faceId)
-		if (!mesh) return
-		;(mesh.material as THREE.MeshLambertMaterial).color.setHex(color)
-		;(mesh.material as THREE.MeshLambertMaterial).opacity = 0.5
-		;(mesh.material as THREE.MeshLambertMaterial).transparent = true
-		this.dirty()
-	}
-
-	resetFaceHighlight(faceId: string, model: SceneModel): void {
-		const mesh = this.faceMeshes.get(faceId)
-		if (!mesh) return
-		const face = model.faces[faceId]
-		if (!face) return
-		mesh.material = this.getFaceMaterial(face, model, false)
-		this.dirty()
-	}
-
 	setEdgesVisible(show: boolean): void {
 		this.edgeGroup.visible = show
 		this.dirty()
@@ -1902,6 +1889,11 @@ export class SceneSync {
 	}
 
 	dispose(): void {
+		this.onDirty = null
+		for (const group of [this.edgeGroup, this.guideGroup, this.sectionGroup, this.annotationGroup, this.tempGroup]) {
+			this.clearHelpers(group)
+			this.scene.remove(group)
+		}
 		if (this.editBoundaryLines) {
 			this.scene.remove(this.editBoundaryLines)
 			this.editBoundaryLines.geometry.dispose()
@@ -1913,14 +1905,23 @@ export class SceneSync {
 		}
 		this.faceMeshes.clear()
 		this.faceGeomDeps.clear()
+		this.faceGroup.clear()
+		this.scene.remove(this.faceGroup)
 		for (const [, group] of this.instanceObjects) {
 			this.disposeInstanceObject(group)
 		}
 		this.instanceObjects.clear()
 		this.instanceSigs.clear()
+		this.instanceGroup.clear()
+		this.scene.remove(this.instanceGroup)
 		for (const cache of this.defRenderCaches.values()) this.disposeDefRenderCache(cache)
 		this.defRenderCaches.clear()
 		this.edgeBaseDeps = null
+		this.edgeLineSegments = this.selectedLineSegments = this.hiddenLineSegments = null
+		this.smoothNormalMemo = null
+		this.lastSyncedModel = null
+		this.lastSyncedSelection = new Set()
+		this.lastGuidesRef = null
 		this.annotationDeps = null
 		this.materialCache.forEach((entry) => entry.material.dispose())
 		this.materialCache.clear()
