@@ -11,6 +11,7 @@
 import type { SceneModel, Vertex, Edge, Face, Material, Layer, Guide, Vec3 } from '@/types'
 import { genId } from '@/utils/id'
 import { polygonNormal, vec3Equal, isPointOnSegment } from '@/utils/math3d'
+import { mapGeometry, mapRecords } from './mapGeometry'
 import {
   adoptEdgeGridWithEdge,
   adoptEdgePairMap,
@@ -378,15 +379,13 @@ export function updateMaterial(model: SceneModel, id: string, updates: Partial<M
 }
 
 export function removeMaterial(model: SceneModel, id: string): SceneModel {
+  if (!model.materials[id]) return model
   const { [id]: _, ...materials } = model.materials
-  // Reset faces that used this material
-  const faces = Object.fromEntries(
-    Object.entries(model.faces).map(([fid, f]) => [
-      fid,
-      f.materialId === id ? { ...f, materialId: null } : f,
-    ]),
-  )
-  return { ...model, materials, faces }
+  const updated = mapGeometry(model, geometry => {
+    const faces = mapRecords(geometry.faces, face => face.materialId === id ? { ...face, materialId: null } : face)
+    return faces === geometry.faces ? geometry : { ...geometry, faces }
+  })
+  return { ...updated, materials }
 }
 
 // ─── Layer Operations ─────────────────────────────────────────────────────────
