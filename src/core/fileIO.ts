@@ -9,7 +9,7 @@
  */
 
 import * as THREE from 'three'
-import type { SceneModel, Vertex, Edge, Face } from '@/types'
+import type { SceneModel } from '@/types'
 import { insertInstance } from './EditContext'
 import { isSceneCurrent } from '@/store/sceneRevision'
 import { useSceneStore } from '@/store/sceneStore'
@@ -18,13 +18,15 @@ import { getViewportRenderer } from '@/utils/globals'
 import { IDENTITY_MAT4 } from './GroupOperations'
 import { genId } from '@/utils/id'
 import { formatLength } from '@/utils/math3d'
+import { startImport } from '@/store/importStore'
+import { importMesh, importMeshSync, packMesh, type MeshImport } from './meshImport'
 import { readMesh } from './meshLoaders'
 import { buildExportGroup, type ExportTextureContext } from './modelMeshes'
 import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
 export { buildExportGroup, buildDefinitionGroup } from './modelMeshes'
 import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
-const MAX_NATIVE_FILE_BYTES = 50 * 1024 * 1024
+const MAX_NATIVE_FILE_BYTES = 128 * 1024 * 1024
 const MAX_FOREIGN_FILE_BYTES = 100 * 1024 * 1024
 
 // ─── Download helper ─────────────────────────────────────────────────────────
@@ -253,16 +255,6 @@ export async function exportSVG(): Promise<void> {
 
 // ─── Foreign import (STL / OBJ / FBX / glTF / SVG → component definition) ────────
 
-const MAX_IMPORT_TRIANGLES = 50_000
-const WELD_TOLERANCE = 1e-4
-
-interface ImportedGeometry {
-	vertices: Record<string, Vertex>
-	edges: Record<string, Edge>
-	faces: Record<string, Face>
-	triangleCount: number
-}
-
 interface SVGPathStyle {
 	fill?: string
 	fillOpacity?: number
@@ -457,103 +449,6 @@ async function parseSVG(text: string): Promise<ParsedSVG> {
 	return { object: group, widthInches, heightInches, sizingDescription }
 }
 
-/** Convert every mesh in an Object3D tree into welded ThreeMesh geometry. */
-function object3DToGeometry(object: THREE.Object3D, layerId: string): ImportedGeometry {
-	object.updateMatrixWorld(true)
-
-	// Pre-count triangles so we can refuse oversized meshes before doing work.
-	let triangleCount = 0
-	object.traverse((child) => {
-		if (child instanceof THREE.Mesh && child.geometry instanceof THREE.BufferGeometry) {
-			const g = child.geometry
-			triangleCount += Math.floor((g.index ? g.index.count : g.getAttribute('position')?.count ?? 0) / 3)
-		}
-	})
-	if (triangleCount === 0) throw new Error('The file contains no triangle geometry.')
-	if (triangleCount > MAX_IMPORT_TRIANGLES) {
-		throw new Error(
-			`This mesh has ${triangleCount.toLocaleString()} triangles — the current renderer handles up to ${MAX_IMPORT_TRIANGLES.toLocaleString()}. Please simplify it and try again.`,
-		)
-	}
-
-	const vertices: Record<string, Vertex> = {}
-	const edges: Record<string, Edge> = {}
-	const faces: Record<string, Face> = {}
-	const vertexByKey = new Map<string, string>()
-	const edgeByKey = new Set<string>()
-
-	const getVertexId = (x: number, y: number, z: number): string => {
-		const key = `${Math.round(x / WELD_TOLERANCE)},${Math.round(y / WELD_TOLERANCE)},${Math.round(z / WELD_TOLERANCE)}`
-		const existing = vertexByKey.get(key)
-		if (existing) return existing
-		const id = genId()
-		vertices[id] = { id, x, y, z }
-		vertexByKey.set(key, id)
-		return id
-	}
-
-	const ensureEdge = (a: string, b: string): void => {
-		const key = a < b ? `${a}|${b}` : `${b}|${a}`
-		if (edgeByKey.has(key)) return
-		edgeByKey.add(key)
-		const id = genId()
-		edges[id] = { id, v1: a, v2: b, soft: false, smooth: false, layerId, hidden: false }
-	}
-
-	const pa = new THREE.Vector3()
-	const pb = new THREE.Vector3()
-	const pc = new THREE.Vector3()
-
-	const addTriangle = (): void => {
-		const va = getVertexId(pa.x, pa.y, pa.z)
-		const vb = getVertexId(pb.x, pb.y, pb.z)
-		const vc = getVertexId(pc.x, pc.y, pc.z)
-		if (va === vb || vb === vc || vc === va) return // degenerate after welding
-		const ab = new THREE.Vector3().subVectors(pb, pa)
-		const ac = new THREE.Vector3().subVectors(pc, pa)
-		const n = new THREE.Vector3().crossVectors(ab, ac)
-		if (n.lengthSq() < 1e-12) return
-		n.normalize()
-		const id = genId()
-		faces[id] = {
-			id,
-			vertices: [va, vb, vc],
-			normal: [n.x, n.y, n.z],
-			materialId: null,
-			layerId,
-			hidden: false,
-			reversed: false,
-		}
-		ensureEdge(va, vb)
-		ensureEdge(vb, vc)
-		ensureEdge(vc, va)
-	}
-
-	object.traverse((child) => {
-		if (!(child instanceof THREE.Mesh) || !(child.geometry instanceof THREE.BufferGeometry)) return
-		const geom = child.geometry
-		const pos = geom.getAttribute('position')
-		if (!pos) return
-		const index = geom.index
-		const count = index ? index.count : pos.count
-		const mirrored = child.matrixWorld.determinant() < 0
-		for (let i = 0; i + 2 < count; i += 3) {
-			const i0 = index ? index.getX(i) : i
-			const second = i + (mirrored ? 2 : 1)
-			const third = i + (mirrored ? 1 : 2)
-			const i1 = index ? index.getX(second) : second
-			const i2 = index ? index.getX(third) : third
-			pa.fromBufferAttribute(pos, i0).applyMatrix4(child.matrixWorld)
-			pb.fromBufferAttribute(pos, i1).applyMatrix4(child.matrixWorld)
-			pc.fromBufferAttribute(pos, i2).applyMatrix4(child.matrixWorld)
-			addTriangle()
-		}
-	})
-
-	if (Object.keys(faces).length === 0) throw new Error('The file contains no usable (non-degenerate) triangles.')
-	return { vertices, edges, faces, triangleCount }
-}
-
 interface ParsedForeignFile {
 	object: THREE.Object3D
 	svg?: Omit<ParsedSVG, 'object'>
@@ -581,14 +476,20 @@ async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
  * Returns the new instance id. Throws on empty/oversized meshes.
  */
 export function importObjectAsComponent(object: THREE.Object3D, name: string, description = ''): string {
+	const layerId = useSceneStore.getState().model.activeLayerId
+	return placeMesh(importMeshSync(packMesh(object), layerId), name, description)
+}
+
+function placeMesh(mesh: MeshImport, name: string, description: string): string {
 	const store = useSceneStore.getState()
 	const model = store.model
-	const geo = object3DToGeometry(object, model.activeLayerId)
-
 	const defId = genId()
 	const instId = genId()
 	const newModel: SceneModel = {
 		...model,
+		materials: mesh.materials.length
+			? { ...model.materials, ...Object.fromEntries(mesh.materials.map(mat => [mat.id, mat])) }
+			: model.materials,
 		componentDefinitions: {
 			...model.componentDefinitions,
 			[defId]: {
@@ -596,7 +497,7 @@ export function importObjectAsComponent(object: THREE.Object3D, name: string, de
 				name,
 				description,
 				isGroup: false,
-				geometry: { vertices: geo.vertices, edges: geo.edges, faces: geo.faces, instances: {} },
+				geometry: mesh.geometry,
 			},
 		},
 	}
@@ -618,12 +519,18 @@ export function importObjectAsComponent(object: THREE.Object3D, name: string, de
 export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx,.glb,.gltf,.svg'): Promise<void> {
 	const file = fileArg ?? (await pickFile(accept))
 	if (!file) return
+	const job = startImport(file.name)
 	try {
 		if (file.size > MAX_FOREIGN_FILE_BYTES) {
 			throw new Error('File is larger than the 100 MB safety limit.')
 		}
 		const start = useSceneStore.getState()
+		const ensureCurrent = () => {
+			job.signal.throwIfAborted()
+			if (!isSceneCurrent(start)) throw new Error('The model or editing context changed. Import the file again.')
+		}
 		const parsed = await parseForeignFile(file)
+		ensureCurrent()
 		if (parsed.svg) {
 			const settings = await showSVGImportDialog({
 				fileName: file.name,
@@ -634,14 +541,22 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 			if (!settings) return
 			parsed.object.scale.multiplyScalar(settings.scale)
 		}
-		if (!isSceneCurrent(start)) throw new Error('The model or editing context changed. Import the file again.')
+		ensureCurrent()
 		const baseName = file.name.replace(/\.[^.]+$/, '')
-		importObjectAsComponent(parsed.object, baseName, `Imported from ${file.name}`)
+		const packed = packMesh(parsed.object, true)
+		const mesh = await importMesh(packed, start.model.activeLayerId, fraction => {
+			ensureCurrent()
+			job.update(fraction)
+		})
+		ensureCurrent()
+		placeMesh(mesh, baseName, `Imported from ${file.name}`)
 		const size = parsed.svg
 			? ` at ${formatLength(parsed.svg.widthInches * parsed.object.scale.x)} × ${formatLength(parsed.svg.heightInches * parsed.object.scale.y)}`
 			: ''
 		showToast(`Imported "${file.name}"${size}.`, 'success')
 	} catch (e) {
-		showToast(`Could not import "${file.name}": ${e instanceof Error ? e.message : String(e)}`, 'error')
+		if (!job.signal.aborted) showToast(`Could not import "${file.name}": ${e instanceof Error ? e.message : String(e)}`, 'error')
+	} finally {
+		job.finish()
 	}
 }

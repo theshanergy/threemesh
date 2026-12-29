@@ -1,5 +1,6 @@
 import React from 'react'
 import { Info, CheckCircle2, AlertTriangle, X } from 'lucide-react'
+import { useImportStore } from '@/store/importStore'
 import { useDialogStore } from '@/store/dialogStore'
 import type { ToastKind } from '@/store/dialogStore'
 
@@ -22,10 +23,22 @@ const BORDER: Record<ToastKind, string> = {
 
 export const Toasts: React.FC = () => {
 	const toasts = useDialogStore((s) => s.toasts)
-	if (toasts.length === 0) return null
+	const job = useImportStore(s => s.pending)
+	if (!job && toasts.length === 0) return null
 
 	return (
 		<div className='fixed bottom-12 left-1/2 -translate-x-1/2 z-[120] flex flex-col items-center gap-2 pointer-events-none'>
+			{job && (
+				<div className='pointer-events-auto flex items-center gap-4 max-w-[90vw] px-4 py-3 rounded-lg border border-panel-border bg-panel-bg text-sm text-text-main shadow-xl'>
+					<div className='min-w-0 w-64'>
+						<div role='status' className='truncate'>Importing {job.name}</div>
+						<progress aria-label='Model import' className='block w-full h-1.5 mt-1.5' max={1} value={job.fraction ?? undefined} />
+					</div>
+					<button type='button' className='text-accent-main cursor-pointer' onClick={() => job.controller.abort()}>
+						Cancel
+					</button>
+				</div>
+			)}
 			{toasts.map((t) => (
 				<div
 					key={t.id}
