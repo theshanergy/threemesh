@@ -26,12 +26,10 @@ import type {
   Mat4,
 } from '@/types'
 import { genId } from '@/utils/id'
+import { countDefinitionInstances } from './EditContext'
+import { expandGeometrySelection, mergeGeometry } from './GeometryBatch'
+import { buildEdgeFaceMap, edgeKey } from './SoftenEdges'
 import {
-  findEdge,
-  getFacesForVertexPair,
-  getOrCreateVertex,
-  addEdge,
-  addFace,
   removeOrphanedVertices,
   garbageCollectDefinitions,
   mapFaceHoles,
@@ -122,46 +120,6 @@ export function getInstanceBounds(
   return { min, max }
 }
 
-// ─── Selection Expansion ──────────────────────────────────────────────────────
-
-/**
- * Expand a selection for grouping following SketchUp semantics: faces bring
- * their bounding edges and vertices; edges bring their vertices.
- */
-function expandGroupSelection(model: SceneModel, selectedIds: string[]) {
-  const faceIds = new Set<string>()
-  const edgeIds = new Set<string>()
-  const vertexIds = new Set<string>()
-  const instanceIds = new Set<string>()
-
-  for (const id of selectedIds) {
-    if (model.faces[id]) faceIds.add(id)
-    else if (model.edges[id]) edgeIds.add(id)
-    else if (model.vertices[id]) vertexIds.add(id)
-    else if (model.componentInstances[id]) instanceIds.add(id)
-  }
-
-  for (const fid of faceIds) {
-    const face = model.faces[fid]
-    // Outer boundary AND hole rings (P0.4) — a grouped holed face brings its
-    // hole boundary geometry so the group keeps the hole.
-    for (const loop of [face.vertices, ...(face.holes ?? [])]) {
-      for (let i = 0; i < loop.length; i++) {
-        vertexIds.add(loop[i])
-        const edge = findEdge(model, loop[i], loop[(i + 1) % loop.length])
-        if (edge) edgeIds.add(edge.id)
-      }
-    }
-  }
-  for (const eid of edgeIds) {
-    const edge = model.edges[eid]
-    vertexIds.add(edge.v1)
-    vertexIds.add(edge.v2)
-  }
-
-  return { faceIds, edgeIds, vertexIds, instanceIds }
-}
-
 // ─── Make Group / Make Component ─────────────────────────────────────────────
 
 export interface MakeGroupResult {
@@ -184,7 +142,7 @@ export function makeGroup(
   selectedIds: string[],
   opts: { name?: string; isGroup?: boolean } = {},
 ): MakeGroupResult | null {
-  const { faceIds, edgeIds, vertexIds, instanceIds } = expandGroupSelection(model, selectedIds)
+  const { faceIds, edgeIds, vertexIds, instanceIds } = expandGeometrySelection(model, selectedIds)
   if (faceIds.size === 0 && edgeIds.size === 0 && instanceIds.size === 0) return null
 
   // Copy geometry into the definition with fresh ids (definition-local storage).
@@ -261,14 +219,12 @@ export function makeGroup(
   const rootFaces = Object.fromEntries(
     Object.entries(model.faces).filter(([id]) => !faceIds.has(id)),
   )
-  const afterFaces: SceneModel = { ...model, faces: rootFaces }
-  const rootEdges = Object.fromEntries(
-    Object.entries(model.edges).filter(([id, e]) => {
-      if (!edgeIds.has(id)) return true
-      // Keep an edge that still bounds a remaining (unselected) root face.
-      return getFacesForVertexPair(afterFaces, e.v1, e.v2).length > 0
-    }),
-  )
+  // Keep shared boundaries, including hole rings, in the original context.
+  // Index the remaining faces once for the whole selection.
+  const boundaries = edgeIds.size ? buildEdgeFaceMap({ ...model, faces: rootFaces }) : null
+  const rootEdges = boundaries ? Object.fromEntries(
+    Object.entries(model.edges).filter(([id, e]) => !edgeIds.has(id) || boundaries.has(edgeKey(e.v1, e.v2))),
+  ) : model.edges
 
   // Selected instances leave the current context (they now live inside the
   // new definition); the new wrapper instance is added alongside.
@@ -323,49 +279,27 @@ export function explodeInstance(model: SceneModel, instanceId: string): ExplodeR
   const { [instanceId]: _removed, ...remainingInstances } = model.componentInstances
   let m: SceneModel = { ...model, componentInstances: remainingInstances }
 
-  const newIds: string[] = []
-  const vidMap = new Map<string, string>()
-  for (const v of Object.values(def.geometry.vertices)) {
-    const [m2, vid] = getOrCreateVertex(m, xform([v.x, v.y, v.z]))
-    m = m2
-    vidMap.set(v.id, vid)
-  }
-  for (const e of Object.values(def.geometry.edges)) {
-    const v1 = vidMap.get(e.v1)
-    const v2 = vidMap.get(e.v2)
-    if (!v1 || !v2 || v1 === v2) continue
-    const [m2, eid] = addEdge(m, v1, v2, {
-      soft: e.soft,
-      smooth: e.smooth,
-      curve: e.curve,
-      layerId: e.layerId,
-      hidden: e.hidden,
-    })
-    m = m2
-    newIds.push(eid)
-  }
-  for (const f of Object.values(def.geometry.faces)) {
-    const mapped = f.vertices.map(vid => vidMap.get(vid))
-    if (mapped.some(v => !v) || new Set(mapped).size < 3) continue
-    const [m2, fid] = addFace(m, mapped as string[], {
-      materialId: f.materialId,
-      layerId: f.layerId,
-      hidden: f.hidden,
-      reversed: f.reversed,
-      holes: mapFaceHoles(f, vidMap), // P0.4 — holes survive explode
-    })
-    m = m2
-    newIds.push(fid)
-  }
+  const merged = mergeGeometry(m, {
+    vertices: Object.values(def.geometry.vertices),
+    edges: Object.values(def.geometry.edges),
+    faces: Object.values(def.geometry.faces),
+  }, xform)
+  m = merged.model
+  const { newIds } = merged
 
   // Re-parent nested child instances into the current context with composed
   // transforms (parentT * childLocalT).
   const parentMatrix = new THREE.Matrix4().fromArray(instance.transform)
   const reparented: Record<string, ComponentInstance> = { ...m.componentInstances }
-  for (const child of Object.values(def.geometry.instances ?? {})) {
+  const children = Object.values(def.geometry.instances ?? {})
+  const shared = children.length > 0 && countDefinitionInstances(model, def.id) > 1
+  for (const child of children) {
     const t = parentMatrix.clone().multiply(new THREE.Matrix4().fromArray(child.transform))
-    reparented[child.id] = { ...child, transform: t.toArray() }
-    newIds.push(child.id)
+    // Exploding one copy of a reusable wrapper must not steal the child
+    // identity still used by the other copies or overwrite an earlier child.
+    const id = shared || reparented[child.id] ? genId() : child.id
+    reparented[id] = { ...child, id, transform: t.toArray() }
+    newIds.push(id)
   }
   m = { ...m, componentInstances: reparented }
 
@@ -381,14 +315,23 @@ export interface DuplicateResult {
 
 /** Duplicate an instance in the current context (same definition, same transform). */
 export function duplicateInstance(model: SceneModel, instanceId: string): DuplicateResult | null {
-  const instance = model.componentInstances[instanceId]
-  if (!instance) return null
-  const newId = genId()
-  const copy: ComponentInstance = { ...instance, id: newId, transform: [...instance.transform] }
-  return {
-    model: { ...model, componentInstances: { ...model.componentInstances, [newId]: copy } },
-    instanceId: newId,
+  const result = duplicateInstances(model, [instanceId])
+  return result.newIds.length ? { model: result.model, instanceId: result.newIds[0] } : null
+}
+
+/** Duplicate an entire selection with a single instance dictionary copy. */
+export function duplicateInstances(model: SceneModel, ids: Iterable<string>): { model: SceneModel; newIds: string[] } {
+  let componentInstances = model.componentInstances
+  const newIds: string[] = []
+  for (const id of ids) {
+    const instance = model.componentInstances[id]
+    if (!instance) continue
+    if (componentInstances === model.componentInstances) componentInstances = { ...componentInstances }
+    const newId = genId()
+    componentInstances[newId] = { ...instance, id: newId, transform: [...instance.transform] }
+    newIds.push(newId)
   }
+  return { model: newIds.length ? { ...model, componentInstances } : model, newIds }
 }
 
 // ─── Instance Transforms ──────────────────────────────────────────────────────
@@ -399,16 +342,15 @@ function applyWorldMatrixToInstances(
   instanceIds: string[],
   world: THREE.Matrix4,
 ): SceneModel {
-  let changed = false
-  const componentInstances = { ...model.componentInstances }
+  let componentInstances = model.componentInstances
   for (const id of instanceIds) {
     const inst = componentInstances[id]
     if (!inst) continue
+    if (componentInstances === model.componentInstances) componentInstances = { ...componentInstances }
     const t = new THREE.Matrix4().fromArray(inst.transform).premultiply(world)
     componentInstances[id] = { ...inst, transform: t.toArray() }
-    changed = true
   }
-  return changed ? { ...model, componentInstances } : model
+  return componentInstances === model.componentInstances ? model : { ...model, componentInstances }
 }
 
 export function translateInstances(model: SceneModel, instanceIds: string[], delta: Vec3): SceneModel {

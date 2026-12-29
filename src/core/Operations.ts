@@ -4,7 +4,9 @@
 
 import type { SceneModel, Edge, Vec3 } from '@/types'
 import { canonicalCycleKey, edgePairKey as vertexPairKey } from './SpatialIndex'
+import { expandGeometrySelection, mergeGeometry } from './GeometryBatch'
 import {
+  appendGeometry,
   addVertex,
   addEdge,
   addFace,
@@ -12,11 +14,9 @@ import {
   reverseFace,
   findEdge,
   removeOrphanedVertices,
-  getOrCreateVertex,
   getVertexPos,
   getFaceVertexPositions,
   moveVertices,
-  mapFaceHoles,
 } from './GeometryModel'
 import {
   vec3Add,
@@ -34,7 +34,7 @@ import {
   rotateInstances,
   scaleInstances,
   getInstanceWorldVertexPositions,
-  duplicateInstance,
+  duplicateInstances,
 } from './GroupOperations'
 
 /** Split a selection into component-instance ids and everything else. */
@@ -243,6 +243,9 @@ export function pushPullFace(
 ): PushPullResult {
   const face = model.faces[faceId]
   if (!face) throw new Error(`Face ${faceId} not found`)
+  if (distance === 0 || !Number.isFinite(distance)) {
+    return { model, newFaceId: faceId, movedVertexIds: [] }
+  }
 
   const normal = face.normal as Vec3
   const offset = vec3Scale(normal, distance)
@@ -307,149 +310,41 @@ export function pushPullFace(
     }
   }
 
-  let m = model
-  const points = getFaceVertexPositions(model, face)
-  const newVertexIds: string[] = []
-  const n = originalVerts.length
-
-  // P2.11 (SketchUp parity): extruding a curve keeps the surface smooth.
-  // Boundary edge i of the source face (originalVerts[i] → [i+1]) passes its
-  // soft/smooth/curve flags to the corresponding new top edge, and the
-  // VERTICAL side edge at vertex i becomes soft+smooth when BOTH boundary
-  // edges meeting at that vertex are curve-like (drawn curve segment, soft
-  // or smooth) — so cylinder walls smooth while corners where an arc meets
-  // a straight edge stay hard.
-  const srcEdges: (Edge | undefined)[] = originalVerts.map((v1, i) =>
-    findEdge(model, v1, originalVerts[(i + 1) % n]),
-  )
+  // A standalone face becomes the far cap. Its winding must face away from
+  // a positive extrusion. Build all the new rings in one immutable append.
+  const base = distance > 0 ? reverseFace(model, faceId) : model
+  const topLoops: string[][] = []
   const isCurve = (e: Edge | undefined): boolean => !!e && (e.soft || e.smooth || !!e.curve)
-  const verticalSmooth = (i: number): boolean =>
-    isCurve(srcEdges[(i - 1 + n) % n]) && isCurve(srcEdges[i])
-
-  // Create new vertices offset from original
-  for (const pos of points) {
-    const newPos = vec3Add(pos, offset)
-    const [newModel, newId] = addVertex(m, newPos[0], newPos[1], newPos[2])
-    m = newModel
-    newVertexIds.push(newId)
-  }
-
-  // Create edges for new top face (inherit source boundary edge flags)
-  for (let i = 0; i < newVertexIds.length; i++) {
-    const a = newVertexIds[i]
-    const b = newVertexIds[(i + 1) % newVertexIds.length]
-    const [newModel] = addEdge(m, a, b, {
-      layerId: face.layerId,
-      soft: srcEdges[i]?.soft ?? false,
-      smooth: srcEdges[i]?.smooth ?? false,
-      curve: srcEdges[i]?.curve ?? false,
-    })
-    m = newModel
-  }
-
-  // Create side faces for each edge of original face
-  for (let i = 0; i < originalVerts.length; i++) {
-    const v1 = originalVerts[i]
-    const v2 = originalVerts[(i + 1) % originalVerts.length]
-    const v3 = newVertexIds[(i + 1) % newVertexIds.length]
-    const v4 = newVertexIds[i]
-
-    // Create side edges (soft+smooth along smooth curve walls — see above)
-    const s1 = verticalSmooth(i)
-    const s2 = verticalSmooth((i + 1) % n)
-    const [m1] = addEdge(m, v1, v4, { layerId: face.layerId, soft: s1, smooth: s1 })
-    m = m1
-    const [m2] = addEdge(m, v2, v3, { layerId: face.layerId, soft: s2, smooth: s2 })
-    m = m2
-
-    // Reverse side winding when pulling so normals always point outward.
-    const sideVerts = distance > 0 ? [v1, v2, v3, v4] : [v1, v4, v3, v2]
-    const [m3] = addFace(m, sideVerts, { materialId: face.materialId, layerId: face.layerId })
-    m = m3
-  }
-
-  // P0.4 hole support: extrude every hole ring too (doughnut walls) and
-  // carry the holes onto the new top cap. Hole loop winding is arbitrary in
-  // the data model, so each ring is first normalized to the OUTER loop's
-  // winding (loop normal parallel to the face normal); hole walls then wind
-  // OPPOSITE the outer walls so their normals face into the cavity (outward
-  // from the solid material).
-  const holeLoops = (face.holes ?? []).filter(
-    loop => loop.length >= 3 && loop.every(v => !!model.vertices[v]),
-  )
-  const topHoleLoops: string[][] = []
-  for (const rawLoop of holeLoops) {
-    const rawPts = rawLoop.map(v => getVertexPos(model, v))
-    const sameWinding = vec3Dot(polygonNormal(rawPts), normal) > 0
-    const ring = sameWinding ? rawLoop : [...rawLoop].reverse()
-    const hn = ring.length
-
-    const srcHoleEdges: (Edge | undefined)[] = ring.map((v1, i) =>
-      findEdge(model, v1, ring[(i + 1) % hn]),
-    )
-    const holeVerticalSmooth = (i: number): boolean =>
-      isCurve(srcHoleEdges[(i - 1 + hn) % hn]) && isCurve(srcHoleEdges[i])
-
-    // Offset ring vertices
-    const topIds: string[] = []
-    for (const vid of ring) {
-      const p = vec3Add(getVertexPos(m, vid), offset)
-      const [nm, nid] = addVertex(m, p[0], p[1], p[2])
-      m = nm
-      topIds.push(nid)
+  const { layerId, materialId, hidden } = face
+  let newFaceId = ''
+  const result = appendGeometry(base, add => {
+    for (const [index, loop] of boundaryLoops.entries()) {
+      const hole = index !== 0
+      if (hole && (loop.length < 3 || loop.some(id => !model.vertices[id]))) continue
+      // Hole winding is arbitrary. Align all rings with the outer loop, then
+      // reverse the wall winding at holes to face into each cavity.
+      const reverse = hole && vec3Dot(polygonNormal(loop.map(id => getVertexPos(model, id))), normal) < 0
+      const ring = reverse ? [...loop].reverse() : loop
+      const n = ring.length
+      const top = ring.map(id => add.vertex(vec3Add(getVertexPos(model, id), offset)))
+      topLoops.push(top)
+      const sources = ring.map((id, i) => findEdge(model, id, ring[(i + 1) % n]))
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n
+        add.edge(top[i], top[j], { ...sources[i], layerId })
+        // Smooth verticals only between two curved boundary segments.
+        const smooth = isCurve(sources[(i + n - 1) % n]) && isCurve(sources[i])
+        add.edge(ring[i], top[i], { layerId, soft: smooth, smooth })
+        const wall = (distance > 0) !== hole
+          ? [ring[i], ring[j], top[j], top[i]]
+          : [ring[i], top[i], top[j], ring[j]]
+        add.face(wall, { layerId, materialId, hidden })
+      }
     }
-
-    // Top hole-ring edges (inherit source ring edge flags)
-    for (let i = 0; i < hn; i++) {
-      const [nm] = addEdge(m, topIds[i], topIds[(i + 1) % hn], {
-        layerId: face.layerId,
-        soft: srcHoleEdges[i]?.soft ?? false,
-        smooth: srcHoleEdges[i]?.smooth ?? false,
-        curve: srcHoleEdges[i]?.curve ?? false,
-      })
-      m = nm
-    }
-
-    // Hole wall faces + vertical edges (smooth along curve rings)
-    for (let i = 0; i < hn; i++) {
-      const v1 = ring[i]
-      const v2 = ring[(i + 1) % hn]
-      const v3 = topIds[(i + 1) % hn]
-      const v4 = topIds[i]
-      const s1 = holeVerticalSmooth(i)
-      const s2 = holeVerticalSmooth((i + 1) % hn)
-      const [m1] = addEdge(m, v1, v4, { layerId: face.layerId, soft: s1, smooth: s1 })
-      m = m1
-      const [m2] = addEdge(m, v2, v3, { layerId: face.layerId, soft: s2, smooth: s2 })
-      m = m2
-      const sideVerts = distance > 0 ? [v1, v4, v3, v2] : [v1, v2, v3, v4]
-      const [m3] = addFace(m, sideVerts, { materialId: face.materialId, layerId: face.layerId })
-      m = m3
-    }
-
-    topHoleLoops.push(topIds)
-  }
-
-  // Create new top face (reversed winding relative to original), carrying
-  // the extruded hole rings (P0.4).
-  const [m4, newFaceId] = addFace(
-    m,
-    distance > 0 ? [...newVertexIds] : [...newVertexIds].reverse(),
-    { materialId: face.materialId, layerId: face.layerId, holes: topHoleLoops },
-  )
-  m = m4
-
-  // A standalone face becomes the far cap of the new solid. Keep it, but when
-  // pulling (distance > 0) flip it so its normal points outward, away from the
-  // extrusion. Existing solid caps returned through the move branch above.
-  if (distance > 0) {
-    // Pulling: the original face now bounds the solid from behind — flip its
-    // winding so the normal points outward (opposite the pull direction).
-    // Pushing (distance < 0) leaves it as the near cap, already outward.
-    m = reverseFace(m, faceId)
-  }
-
-  return { model: m, newFaceId, movedVertexIds: [...newVertexIds, ...topHoleLoops.flat()] }
+    const [outer, ...holes] = topLoops
+    newFaceId = add.face(distance > 0 ? outer : [...outer].reverse(), { ...face, holes })
+  })
+  return { model: result, newFaceId, movedVertexIds: topLoops.flat() }
 }
 
 // ─── Selection Vertex Gathering ────────────────────────────────────────────────────
@@ -630,98 +525,18 @@ function copySelectionTransformed(
   xformPoint: (p: Vec3) => Vec3,
   xformInstances: (m: SceneModel, newInstanceIds: string[]) => SceneModel,
 ): CopySelectionResult {
-  const { instanceIds, otherIds } = splitInstanceIds(model, selectedIds)
-
-  // Expand the soup selection: faces bring edges + vertices, edges bring vertices.
-  const faceIds = new Set<string>()
-  const edgeIds = new Set<string>()
-  const vertexIds = new Set<string>()
-  const bareVertexIds = new Set<string>()
-  for (const id of otherIds) {
-    if (model.faces[id]) faceIds.add(id)
-    else if (model.edges[id]) edgeIds.add(id)
-    else if (model.vertices[id]) {
-      vertexIds.add(id)
-      bareVertexIds.add(id)
-    }
-  }
-  for (const fid of faceIds) {
-    const face = model.faces[fid]
-    // Outer boundary AND hole rings (P0.4) — a copied holed face brings its
-    // hole boundary geometry so the copy keeps the hole.
-    for (const loop of [face.vertices, ...(face.holes ?? [])]) {
-      for (let i = 0; i < loop.length; i++) {
-        vertexIds.add(loop[i])
-        const e = findEdge(model, loop[i], loop[(i + 1) % loop.length])
-        if (e) edgeIds.add(e.id)
-      }
-    }
-  }
-  for (const eid of edgeIds) {
-    const e = model.edges[eid]
-    if (!e) continue
-    vertexIds.add(e.v1)
-    vertexIds.add(e.v2)
-  }
-
-  let m = model
-  const newIds: string[] = []
-
-  const vidMap = new Map<string, string>()
-  for (const vid of vertexIds) {
-    const v = m.vertices[vid]
-    if (!v) continue
-    const [nm, nid] = getOrCreateVertex(m, xformPoint([v.x, v.y, v.z]))
-    m = nm
-    vidMap.set(vid, nid)
-    if (bareVertexIds.has(vid)) newIds.push(nid)
-  }
-  for (const eid of edgeIds) {
-    const e = model.edges[eid]
-    if (!e) continue
-    const v1 = vidMap.get(e.v1)
-    const v2 = vidMap.get(e.v2)
-    if (!v1 || !v2 || v1 === v2) continue
-    const [nm, nid] = addEdge(m, v1, v2, {
-      soft: e.soft,
-      smooth: e.smooth,
-      curve: e.curve,
-      layerId: e.layerId,
-      hidden: e.hidden,
-    })
-    m = nm
-    newIds.push(nid)
-  }
-  for (const fid of faceIds) {
-    const f = model.faces[fid]
-    if (!f) continue
-    const mapped = f.vertices.map(v => vidMap.get(v))
-    if (mapped.some(v => !v) || new Set(mapped).size < 3) continue
-    const [nm, nid] = addFace(m, mapped as string[], {
-      materialId: f.materialId,
-      layerId: f.layerId,
-      hidden: f.hidden,
-      reversed: f.reversed,
-      // Hole loops follow when their island geometry is part of the copy
-      // (P0.4); loops with uncopied vertices are dropped (copy heals solid).
-      holes: mapFaceHoles(f, vidMap),
-    })
-    m = nm
-    newIds.push(nid)
-  }
+  const { faceIds, edgeIds, vertexIds, explicitVertices, instanceIds } = expandGeometrySelection(model, selectedIds)
+  const merged = mergeGeometry(model, {
+    vertices: [...vertexIds].map(id => model.vertices[id]).filter(Boolean),
+    edges: [...edgeIds].map(id => model.edges[id]),
+    faces: [...faceIds].map(id => model.faces[id]),
+  }, xformPoint, id => explicitVertices.has(id))
+  const { newIds } = merged
 
   // Instances: duplicate in place, then transform the duplicates.
-  const newInstanceIds: string[] = []
-  for (const iid of instanceIds) {
-    const r = duplicateInstance(m, iid)
-    if (!r) continue
-    m = r.model
-    newInstanceIds.push(r.instanceId)
-  }
-  m = xformInstances(m, newInstanceIds)
-  newIds.push(...newInstanceIds)
-
-  return { model: m, newIds }
+  const copies = duplicateInstances(merged.model, instanceIds)
+  if (copies.newIds.length === 0) return merged
+  return { model: xformInstances(copies.model, copies.newIds), newIds: newIds.concat(copies.newIds) }
 }
 
 /** Copy the selection and move the copies by delta (Ctrl+Move). */

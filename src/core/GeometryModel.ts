@@ -188,28 +188,32 @@ export function moveVertex(model: SceneModel, id: string, newPos: Vec3): SceneMo
 
 // ─── Edge Operations ─────────────────────────────────────────────────────────
 
-export function addEdge(
-  model: SceneModel,
-  v1: string,
-  v2: string,
-  opts: Partial<Omit<Edge, 'id' | 'v1' | 'v2'>> = {},
-): [SceneModel, string] {
-  // Check for existing edge between these vertices. P4.2: O(1) via the
-  // identity-cached pair map.
-  const existing = findEdge(model, v1, v2)
-  if (existing) return [model, existing.id]
+type EdgeOptions = Partial<Omit<Edge, 'id' | 'v1' | 'v2'>>
 
-  const id = genId()
-  const edge: Edge = {
-    id,
-    v1,
-    v2,
+function edgeRecord(model: SceneModel, v1: string, v2: string, opts: EdgeOptions): Edge {
+  return {
+    id: genId(), v1, v2,
     soft: opts.soft ?? false,
     smooth: opts.smooth ?? false,
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
     ...(opts.curve ? { curve: true } : {}),
   }
+}
+
+export function addEdge(
+  model: SceneModel,
+  v1: string,
+  v2: string,
+  opts: EdgeOptions = {},
+): [SceneModel, string] {
+  // Check for existing edge between these vertices. P4.2: O(1) via the
+  // identity-cached pair map.
+  const existing = findEdge(model, v1, v2)
+  if (existing) return [model, existing.id]
+
+  const edge = edgeRecord(model, v1, v2, opts)
+  const id = edge.id
   const edges = { ...model.edges, [id]: edge }
   if (isSpatialIndexingEnabled()) {
     // Transfer the pair map to keep edge lookup constant time.
@@ -262,25 +266,27 @@ export function findEdge(model: SceneModel, v1: string, v2: string): Edge | unde
 
 // ─── Face Operations ─────────────────────────────────────────────────────────
 
-export function addFace(
+type FaceOptions = Partial<Omit<Face, 'id' | 'vertices' | 'normal'>>
+
+function faceRecord(
   model: SceneModel,
   vertexIds: string[],
-  opts: Partial<Omit<Face, 'id' | 'vertices' | 'normal'>> = {},
-): [SceneModel, string] {
+  opts: FaceOptions,
+  addedVertices?: Record<string, Vertex>,
+): Face {
   if (vertexIds.length < 3) throw new Error('Face requires at least 3 vertices')
 
   // Compute normal
   const points = vertexIds.map(id => {
-    const v = model.vertices[id]
+    const v = addedVertices?.[id] ?? model.vertices[id]
     return [v.x, v.y, v.z] as Vec3
   })
   const normal = polygonNormal(points)
 
-  const id = genId()
-  const face: Face = {
-    id,
-    vertices: vertexIds,
-    normal: [normal[0], normal[1], normal[2]],
+  return {
+    id: genId(),
+    vertices: [...vertexIds],
+    normal,
     materialId: opts.materialId ?? null,
     layerId: opts.layerId ?? model.activeLayerId,
     hidden: opts.hidden ?? false,
@@ -288,6 +294,15 @@ export function addFace(
     // Hole loops (P0.4 island support) — copied defensively; empty = solid.
     ...(opts.holes && opts.holes.length > 0 ? { holes: opts.holes.map(l => [...l]) } : {}),
   }
+}
+
+export function addFace(
+  model: SceneModel,
+  vertexIds: string[],
+  opts: FaceOptions = {},
+): [SceneModel, string] {
+  const face = faceRecord(model, vertexIds, opts)
+  const id = face.id
   const faces = { ...model.faces, [id]: face }
   // P4.2: keep a cached cycle-key map live across the addition.
   if (isSpatialIndexingEnabled()) adoptFaceKeyMap(model.faces, faces, face)
@@ -428,6 +443,55 @@ export function clearGuides(model: SceneModel): SceneModel {
 }
 
 // ─── Batch Operations ─────────────────────────────────────────────────────────
+
+interface GeometryWriter {
+  vertex(position: Vec3): string
+  edge(v1: string, v2: string, options?: EdgeOptions): string
+  face(vertices: string[], options?: FaceOptions): string
+}
+
+/**
+ * Append a known set of geometry without spreading the whole dictionary per
+ * entity. Edges deduplicate against the source and earlier additions. Vertex
+ * creation is explicit: callers requiring welds use getOrCreateVerticesBatch
+ * first. Nothing is published if the operation throws.
+ */
+export function appendGeometry(model: SceneModel, build: (add: GeometryWriter) => void): SceneModel {
+  const vertices: Record<string, Vertex> = {}
+  const edges: Record<string, Edge> = {}
+  const faces: Record<string, Face> = {}
+  const byPair = new Map<string, string>()
+  build({
+    vertex([x, y, z]) {
+      const id = genId()
+      vertices[id] = { id, x, y, z }
+      return id
+    },
+    edge(v1, v2, options = {}) {
+      const key = edgePairKey(v1, v2)
+      const match = byPair.get(key) ?? (!vertices[v1] && !vertices[v2] ? findEdge(model, v1, v2)?.id : undefined)
+      if (match) return match
+      const edge = edgeRecord(model, v1, v2, options)
+      edges[edge.id] = edge
+      byPair.set(key, edge.id)
+      return edge.id
+    },
+    face(ids, options = {}) {
+      const face = faceRecord(model, ids, options, vertices)
+      faces[face.id] = face
+      return face.id
+    },
+  })
+  const hasVertices = Object.keys(vertices).length > 0
+  const hasFaces = Object.keys(faces).length > 0
+  if (!hasVertices && !byPair.size && !hasFaces) return model
+  return {
+    ...model,
+    vertices: hasVertices ? { ...model.vertices, ...vertices } : model.vertices,
+    edges: byPair.size ? { ...model.edges, ...edges } : model.edges,
+    faces: hasFaces ? { ...model.faces, ...faces } : model.faces,
+  }
+}
 
 export function removeEntities(model: SceneModel, ids: string[]): SceneModel {
   // Component instances are removed first (their definitions are
