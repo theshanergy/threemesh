@@ -137,11 +137,38 @@ test('stationary sorted faces retain composed world matrices until an instance m
 
   const copy1 = { ...model.componentInstances.copy1, transform: new THREE.Matrix4().makeTranslation(200, 5, 1).toArray() }
   sync.sync({ ...model, componentInstances: { ...model.componentInstances, copy1 } }, new Set())
+  expect(new THREE.Box3().setFromObject(sync.instanceGroup).max.x).toBe(207)
   sync.scene.updateMatrixWorld()
   const moved = fronts(sync, 'copy1')[0]
+  expect(moved).toBe(mesh)
   expect(moved.matrixWorld.toArray()).toEqual(copy1.transform)
   expect(moved.children[0].matrixWorld.toArray()).toEqual(copy1.transform)
   expect(moved.geometry).toBe(mesh.geometry)
+  sync.dispose()
+})
+
+test('editing a nested definition refreshes dependent groups and retains unrelated components', () => {
+  const { model, geometry, sync } = fixture(4, 2)
+  const child = { ...model.componentInstances.copy0, id: 'child' }
+  model.componentDefinitions.other = { ...model.componentDefinitions.part, id: 'other' }
+  model.componentDefinitions.assembly = {
+    id: 'assembly', name: 'Assembly', description: '', isGroup: false,
+    geometry: { faces: {}, edges: {}, vertices: {}, instances: { child } },
+  }
+  model.componentInstances.copy0.definitionId = 'assembly'
+  model.componentInstances.copy1.definitionId = 'other'
+  sync.sync(model, new Set())
+  const unrelated = fronts(sync, 'copy1')[0]
+  const nested = fronts(sync, 'child')[0]
+  const part = { ...model.componentDefinitions.part, name: 'Renamed' }
+  const renamed = { ...model, componentDefinitions: { ...model.componentDefinitions, part } }
+  sync.sync(renamed, new Set())
+  expect(fronts(sync, 'child')[0]).toBe(nested)
+  const changed = { ...part, geometry: { ...geometry, faces: { face0: geometry.faces.face0 } } }
+  sync.sync({ ...renamed, componentDefinitions: { ...renamed.componentDefinitions, part: changed } }, new Set())
+  expect(fronts(sync, 'child')[0].geometry.index!.count).toBe(3)
+  expect(fronts(sync, 'copy1')[0]).toBe(unrelated)
+  expect(unrelated.geometry.index!.count).toBe(12)
   sync.dispose()
 })
 

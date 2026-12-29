@@ -73,6 +73,7 @@ interface DefRenderCache {
 interface InstanceRenderSig {
 	instance: ComponentInstance
 	defs: Record<string, ComponentDefinition>
+	definitionIds: Set<string>
 	materials: Record<string, Material>
 	layers: Record<string, Layer>
 	renderStyle: RenderStyle
@@ -598,6 +599,13 @@ export class SceneSync {
 			const instance = model.componentInstances[id]
 			const sig = this.instanceSigs.get(id)
 			if (instance && sig && this.instanceSigValid(sig, instance, model, selectedIds, pathKey)) {
+				if (instance.transform !== sig.instance.transform) {
+					group.matrix.fromArray(instance.transform)
+					// Keep pre-render world bounds current for stationary child meshes.
+					group.updateWorldMatrix(true, true, true)
+				}
+				sig.instance = instance
+				sig.defs = model.componentDefinitions
 				if (sig.selection && sig.selection !== selectedIds) {
 					this.updateOpenSelection(model, sig.selection, selectedIds)
 					sig.selection = selectedIds
@@ -638,16 +646,18 @@ export class SceneSync {
 			const ghost = instance.hidden && this.hiddenGeometry
 			const dimmed = (path.length > 0 && !onPath) || ghost
 			const selectedAsWhole = path.length === 0 && selectedIds.has(instance.id)
+			const definitionIds = new Set<string>()
 			const group = this.buildInstanceObject(instance, def, model, selectedIds, {
 				openPath: onPath ? path.slice(1) : null,
 				dimmed,
 				selectedAsWhole,
-			})
+			}, definitionIds)
 			this.instanceGroup.add(group)
 			this.instanceObjects.set(instance.id, group)
 			this.instanceSigs.set(instance.id, {
 				instance,
 				defs: model.componentDefinitions,
+				definitionIds,
 				materials: model.materials,
 				layers: model.layers,
 				renderStyle: this.currentRenderStyle,
@@ -670,13 +680,21 @@ export class SceneSync {
 		pathKey: string,
 	): boolean {
 		if (
-			sig.instance !== instance ||
-			sig.defs !== model.componentDefinitions ||
+			sig.instance.definitionId !== instance.definitionId ||
+			sig.instance.layerId !== instance.layerId ||
+			sig.instance.hidden !== instance.hidden ||
 			sig.materials !== model.materials ||
 			sig.layers !== model.layers ||
 			sig.renderStyle !== this.currentRenderStyle ||
 			sig.hiddenGeometry !== this.hiddenGeometry
 		) return false
+		// Renaming a definition or editing an unrelated component leaves
+		// this complete subtree intact, including any sorted ghost meshes.
+		if (sig.defs !== model.componentDefinitions) {
+			for (const id of sig.definitionIds) {
+				if (sig.defs[id]?.geometry !== model.componentDefinitions[id]?.geometry) return false
+			}
+		}
 		const path = this.editingPath
 		const onPath = path.length > 0 && path[0] === instance.id
 		const ghost = instance.hidden && this.hiddenGeometry
@@ -803,7 +821,9 @@ export class SceneSync {
 			dimmed: boolean
 			selectedAsWhole: boolean
 		},
+		definitionIds: Set<string>,
 	): THREE.Group {
+		definitionIds.add(def.id)
 		const group = new THREE.Group()
 		group.name = `instance_${instance.id}`
 		group.userData = { instanceId: instance.id, type: 'instance' }
@@ -892,7 +912,7 @@ export class SceneSync {
 				childOpts = { openPath: null, dimmed: opts.dimmed, selectedAsWhole: opts.selectedAsWhole }
 			}
 			if (child.hidden) childOpts.dimmed = true
-			const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts)
+			const childGroup = this.buildInstanceObject(child, childDef, model, selectedIds, childOpts, definitionIds)
 			group.add(childGroup)
 			open?.children.set(child.id, childGroup)
 		}
