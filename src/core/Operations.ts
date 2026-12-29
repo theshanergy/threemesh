@@ -480,7 +480,9 @@ export function collectVertexIds(model: SceneModel, selectedIds: string[]): Set<
       vertexIds.add(model.edges[id].v1)
       vertexIds.add(model.edges[id].v2)
     } else if (model.faces[id]) {
-      model.faces[id].vertices.forEach(vid => vertexIds.add(vid))
+      const face = model.faces[id]
+      for (const vid of face.vertices) vertexIds.add(vid)
+      for (const hole of face.holes ?? []) for (const vid of hole) vertexIds.add(vid)
     }
   }
   return vertexIds

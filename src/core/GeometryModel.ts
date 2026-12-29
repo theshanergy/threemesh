@@ -183,13 +183,7 @@ export function removeVertex(model: SceneModel, id: string): SceneModel {
 }
 
 export function moveVertex(model: SceneModel, id: string, newPos: Vec3): SceneModel {
-  return {
-    ...model,
-    vertices: {
-      ...model.vertices,
-      [id]: { ...model.vertices[id], x: newPos[0], y: newPos[1], z: newPos[2] },
-    },
-  }
+  return moveVertices(model, new Map([[id, newPos]]))
 }
 
 // ─── Edge Operations ─────────────────────────────────────────────────────────
@@ -605,24 +599,28 @@ export function garbageCollectDefinitions(model: SceneModel): SceneModel {
 }
 
 export function moveVertices(model: SceneModel, moves: Map<string, Vec3>): SceneModel {
-  const vertices = { ...model.vertices }
-  for (const [id, pos] of moves) {
-    if (vertices[id]) {
-      vertices[id] = { ...vertices[id], x: pos[0], y: pos[1], z: pos[2] }
-    }
+  let vertices = model.vertices
+  for (const [id, [x, y, z]] of moves) {
+    const v = model.vertices[id]
+    if (!v || (v.x === x && v.y === y && v.z === z)) continue
+    if (vertices === model.vertices) vertices = { ...vertices }
+    vertices[id] = { ...v, x, y, z }
   }
-  // Recompute normals for affected faces
-  const affectedFaceIds = new Set<string>()
-  for (const [id] of moves) {
-    for (const face of Object.values(model.faces)) {
-      if (face.vertices.includes(id)) affectedFaceIds.add(face.id)
-    }
+  if (vertices === model.vertices) return model
+
+  // Drag previews may move every vertex. Visit each face once and copy each
+  // dictionary at most once. Hole rings affect triangulation through the
+  // vertex records, but only the outer loop determines the face normal.
+  let faces = model.faces
+  const moved = (id: string) => vertices[id] !== model.vertices[id]
+  for (const face of Object.values(model.faces)) {
+    if (!face.vertices.some(moved)) continue
+    const normal = polygonNormal(getFaceVertexPositions({ vertices }, face))
+    if (normal.every((value, axis) => value === face.normal[axis])) continue
+    if (faces === model.faces) faces = { ...faces }
+    faces[face.id] = { ...face, normal }
   }
-  let newModel = { ...model, vertices }
-  for (const faceId of affectedFaceIds) {
-    newModel = updateFaceNormal(newModel, faceId)
-  }
-  return newModel
+  return { ...model, vertices, faces }
 }
 
 // ─── Orphan Cleanup ───────────────────────────────────────────────────────────
@@ -675,9 +673,9 @@ export function splitEdgeAtVertex(
   let m: SceneModel = { ...model, edges }
 
   // Add two replacement half-edges (inherit soft/smooth/curve/layer)
-  const [m1] = addEdge(m, v1, midVertexId, { soft: edge.soft, smooth: edge.smooth, curve: edge.curve, layerId: edge.layerId })
+  const [m1] = addEdge(m, v1, midVertexId, edge)
   m = m1
-  const [m2] = addEdge(m, midVertexId, v2, { soft: edge.soft, smooth: edge.smooth, curve: edge.curve, layerId: edge.layerId })
+  const [m2] = addEdge(m, midVertexId, v2, edge)
   m = m2
 
   // Update faces: wherever consecutive vertices (v1,v2) or (v2,v1) appear,
@@ -796,19 +794,21 @@ export function getFacesForEdge(model: SceneModel, edgeId: string): Face[] {
 }
 
 export function getFacesForVertexPair(model: SceneModel, v1: string, v2: string): Face[] {
-  return Object.values(model.faces).filter(f => {
-    const verts = f.vertices
+  const hasEdge = (verts: string[]) => {
     for (let i = 0; i < verts.length; i++) {
       const a = verts[i]
       const b = verts[(i + 1) % verts.length]
       if ((a === v1 && b === v2) || (a === v2 && b === v1)) return true
     }
     return false
-  })
+  }
+  return Object.values(model.faces).filter(f => hasEdge(f.vertices) || f.holes?.some(hasEdge))
 }
 
 export function getFacesForVertex(model: SceneModel, vertexId: string): Face[] {
-  return Object.values(model.faces).filter(f => f.vertices.includes(vertexId))
+  return Object.values(model.faces).filter(f =>
+    f.vertices.includes(vertexId) || f.holes?.some(loop => loop.includes(vertexId)),
+  )
 }
 
 export function getConnectedVertices(model: SceneModel, vertexId: string): string[] {

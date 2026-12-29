@@ -491,12 +491,12 @@ export function getFaceAdjacentFaces(model: SceneModel, faceId: string): string[
   if (!face) return []
   const adjacent = new Set<string>()
 
-  for (let i = 0; i < face.vertices.length; i++) {
-    const v1 = face.vertices[i]
-    const v2 = face.vertices[(i + 1) % face.vertices.length]
-    const sharedFaces = getFacesForVertexPair(model, v1, v2)
-    for (const sf of sharedFaces) {
-      if (sf.id !== faceId) adjacent.add(sf.id)
+  for (const loop of [face.vertices, ...(face.holes ?? [])]) {
+    for (let i = 0; i < loop.length; i++) {
+      const sharedFaces = getFacesForVertexPair(model, loop[i], loop[(i + 1) % loop.length])
+      for (const sf of sharedFaces) {
+        if (sf.id !== faceId) adjacent.add(sf.id)
+      }
     }
   }
 
