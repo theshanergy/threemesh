@@ -12,10 +12,10 @@
  * workhorse and the only flow SketchUp Web users are guided toward.
  */
 
-import type { ToolId, Vec3 } from '@/types'
+import type { ToolId } from '@/types'
 import { BaseTool } from './BaseTool'
 import { useToolStore } from '@/store/toolStore'
-import { getFaceVertexPositions, getVertexPos } from '@/core/GeometryModel'
+import { getVertexPos } from '@/core/GeometryModel'
 import { raycastModel } from '@/core/InferenceEngine'
 import { followMe } from '@/core/SweepOperations'
 
@@ -63,11 +63,7 @@ export class FollowMeTool extends BaseTool {
       this.ctx.sceneSync.addTempLine(getVertexPos(model, e.v1), getVertexPos(model, e.v2), 0xcc00cc)
     }
     if (this.hoveredFaceId) {
-      const face = model.faces[this.hoveredFaceId]
-      if (face) {
-        const points = getFaceVertexPositions(model, face)
-        this.ctx.sceneSync.addTempPolygon(points as Vec3[], 0x1a73e8, 0.25)
-      }
+      this.highlightFace(model, this.hoveredFaceId, 0x1a73e8, 0.25)
     }
   }
 

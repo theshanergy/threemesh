@@ -122,13 +122,9 @@ export class PushPullTool extends SnapshotBasedTool {
         if (snap) {
           // Highlight the reference face (from snapshot) in magenta
           if (snap.guideEntityType === 'face' && snap.guideFacePoints) {
-            this.ctx.sceneSync.addTempPolygon(snap.guideFacePoints, 0xcc00cc, 0.25)
+            this.ctx.sceneSync.addTempPolygon(snap.guideFacePoints, 0xcc00cc, 0.25, snap.guideFaceHoles)
           } else if (snap.guideEntityType === 'face' && snap.guideEntityId) {
-            const refFace = focus.faces[snap.guideEntityId]
-            if (refFace) {
-              const pts = getFaceVertexPositions(focus, refFace)
-              this.ctx.sceneSync.addTempPolygon(pts as Vec3[], 0xcc00cc, 0.25)
-            }
+            this.highlightFace(focus, snap.guideEntityId, 0xcc00cc, 0.25)
           }
 
           // Magenta guide line + snap dot (autoClear=false — axis line already drawn)
@@ -162,11 +158,7 @@ export class PushPullTool extends SnapshotBasedTool {
 
     if (this.state.hoveredFaceId) {
       // Highlight hovered face
-      const face = model.faces[this.state.hoveredFaceId]
-      if (face) {
-        const points = getFaceVertexPositions(model, face)
-        this.ctx.sceneSync.addTempPolygon(points as Vec3[], 0x1a73e8, 0.25)
-      }
+      this.highlightFace(model, this.state.hoveredFaceId, 0x1a73e8, 0.25)
       useToolStore.getState().setCursor('ns-resize')
     } else {
       useToolStore.getState().setCursor('default')

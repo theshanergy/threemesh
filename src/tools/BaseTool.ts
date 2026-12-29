@@ -12,6 +12,8 @@ import { computeInference } from '@/core/InferenceEngine'
 import type { AxisLock } from '@/core/InferenceEngine'
 import { rayFromCamera, screenToNDC, worldToScreen } from '@/utils/math3d'
 import { getFocusModel, withEditContext } from '@/core/EditContext'
+import { getFaceVertexPositions } from '@/core/GeometryModel'
+import { getFaceHoleLoops } from '@/core/FaceGeometry'
 import type { ParsedMeasurement } from '@/utils/measurement'
 
 /** Methods tools may call on the preview/temp-object layer. */
@@ -19,7 +21,7 @@ export interface ToolPreviewAPI {
 	clearTemp(): void
 	addTempLine(p1: Vec3, p2: Vec3, color?: number): THREE.Line
 	addTempPoint(pos: Vec3, color?: number, size?: number): THREE.Mesh
-	addTempPolygon(points: Vec3[], color?: number, opacity?: number): THREE.Mesh
+	addTempPolygon(points: Vec3[], color?: number, opacity?: number, holes?: Vec3[][]): THREE.Mesh
 	addTempCircle(center: Vec3, radius: number, segments?: number, color?: number, normal?: Vec3): THREE.Line
 	addTempBox(min: Vec3, max: Vec3, color?: number): THREE.LineSegments
 }
@@ -142,6 +144,15 @@ export abstract class BaseTool {
 	protected getEditModel(): SceneModel {
 		const s = useSceneStore.getState()
 		return getFocusModel(s.model, s.editingPath)
+	}
+
+	/** Use the same cutouts for a hover overlay as for picking and drawing. */
+	protected highlightFace(model: SceneModel, id: string, color: number, opacity: number): void {
+		const face = model.faces[id]
+		if (!face) return
+		this.ctx.sceneSync.addTempPolygon(
+			getFaceVertexPositions(model, face), color, opacity, getFaceHoleLoops(model, face).points,
+		)
 	}
 
 	/**

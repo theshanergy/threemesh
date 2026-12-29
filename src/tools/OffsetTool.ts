@@ -101,11 +101,7 @@ export class OffsetTool extends SnapshotBasedTool {
 		this.state.hoveredFaceId = hit?.type === 'face' ? hit.id : null
 
 		if (this.state.hoveredFaceId) {
-			const face = model.faces[this.state.hoveredFaceId]
-			if (face) {
-				const pts = getFaceVertexPositions(model, face)
-				this.ctx.sceneSync.addTempPolygon(pts as Vec3[], 0x1a73e8, 0.25)
-			}
+			this.highlightFace(model, this.state.hoveredFaceId, 0x1a73e8, 0.25)
 			useToolStore.getState().setCursor('crosshair')
 		} else {
 			useToolStore.getState().setCursor('default')

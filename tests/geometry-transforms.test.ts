@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest'
+import { OrthographicCamera } from 'three'
 import { commitLoop } from '@/core/CommitGeometry'
 import { getFocusModel, withEditContext } from '@/core/EditContext'
 import { getFaceAdjacentFaces } from '@/core/FaceDetection'
@@ -7,7 +8,8 @@ import {
   createEmptyModel, findEdge, getFacesForVertex, getVertexPos,
   moveVertex, moveVertices, splitEdgeAtVertex, addVertex,
 } from '@/core/GeometryModel'
-import { makeGroup } from '@/core/GroupOperations'
+import { makeGroup, translateInstances } from '@/core/GroupOperations'
+import { computeConstrainedSnap } from '@/core/InferenceEngine'
 import { moveSelection, rotateSelection, scaleSelection } from '@/core/Operations'
 
 function sketch() {
@@ -76,4 +78,23 @@ test('splitting a hidden boundary carries all display flags into both halves', (
   expect(split.faces[island].vertices).toContain(mid)
   expect(findEdge(split, ring[0], mid)).toMatchObject(flags)
   expect(findEdge(split, mid, ring[1])).toMatchObject(flags)
+})
+
+test('snap guide overlays carry transformed holes from nested instances', () => {
+  const { model, host, island } = sketch()
+  const grouped = makeGroup(model, [host, island])!
+  const nested = makeGroup(grouped.model, [grouped.instanceId])!
+  const moved = translateInstances(nested.model, [nested.instanceId], [0,5,0])
+  const camera = new OrthographicCamera(-10,10,10,-10,0.1,100)
+  camera.position.set(7,20,7)
+  camera.up.set(0,0,-1)
+  camera.lookAt(7,0,7)
+  camera.updateMatrixWorld()
+  const snap = computeConstrainedSnap({
+    camera, model: moved, startPoint: [0,0,0], axis: [0,1,0], currentDistance: 3,
+    canvasWidth: 600, canvasHeight: 600, mouseX: 300, mouseY: 300,
+  })
+  expect(snap?.guideEntityId).toBe(nested.instanceId)
+  expect(snap?.guideFaceHoles).toHaveLength(1)
+  expect(snap?.guideFaceHoles?.[0].map(p => p[1])).toEqual([5,5,5,5])
 })

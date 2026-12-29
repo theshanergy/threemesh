@@ -3,7 +3,6 @@ import { BaseTool } from './BaseTool'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import { raycastModel } from '@/core/InferenceEngine'
-import { getFaceVertexPositions } from '@/core/GeometryModel'
 import { surfaceFaceIds } from '@/core/Connectivity'
 
 export class PaintTool extends BaseTool {
@@ -39,9 +38,7 @@ export class PaintTool extends BaseTool {
 
     if (hit && hit.type === 'face') {
       this.hoveredFaceId = hit.id
-      const face = model.faces[hit.id]
-      const points = getFaceVertexPositions(model, face)
-      this.ctx.sceneSync.addTempPolygon(points, 0xffaa00, 0.3)
+      this.highlightFace(model, hit.id, 0xffaa00, 0.3)
     } else {
       this.hoveredFaceId = null
     }

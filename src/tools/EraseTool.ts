@@ -177,14 +177,7 @@ export class EraseTool extends BaseTool {
       this.hoveredId = hit.id
       // Highlight hovered entity
       if (hit.type === 'face') {
-        const face = model.faces[hit.id]
-        if (face) {
-          const points = face.vertices.map(vid => {
-            const v = model.vertices[vid]
-            return [v.x, v.y, v.z] as [number, number, number]
-          })
-          this.ctx.sceneSync.addTempPolygon(points, 0xff2200, 0.3)
-        }
+        this.highlightFace(model, hit.id, 0xff2200, 0.3)
       } else if (hit.type === 'edge') {
         const edge = model.edges[hit.id]
         if (edge) {

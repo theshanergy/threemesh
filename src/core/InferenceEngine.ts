@@ -155,6 +155,7 @@ export interface ConstrainedSnapResult {
 	guideEntityType: 'face' | 'edge' | 'vertex' | 'midpoint'
 	/** World-space polygon for face candidates that live inside an instance. */
 	guideFacePoints?: Vec3[]
+	guideFaceHoles?: Vec3[][]
 	label: string
 }
 
@@ -197,7 +198,7 @@ export function computeConstrainedSnap(opts: {
 
 	function consider(
 		source: Vec3, id: string, type: 'face' | 'vertex' | 'midpoint',
-		tier: number, score: number, guideFacePoints?: Vec3[],
+		tier: number, score: number, guideFace?: SnapFace,
 	) {
 		if (tier > priority || (tier === priority && score >= error)) return
 		const distance = vec3Dot(vec3Sub(source, startPoint), axis)
@@ -206,7 +207,8 @@ export function computeConstrainedSnap(opts: {
 		error = score
 		best = {
 			distance, snapPoint: vec3Add(startPoint, vec3Scale(axis, distance)),
-			guideSource: source, guideEntityId: id, guideEntityType: type, guideFacePoints,
+			guideSource: source, guideEntityId: id, guideEntityType: type,
+			guideFacePoints: guideFace?.points, guideFaceHoles: guideFace?.holes,
 			label: type === 'face' ? 'On Face' : type === 'vertex' ? 'On Point' : 'On Midpoint',
 		}
 	}
@@ -221,7 +223,7 @@ export function computeConstrainedSnap(opts: {
 			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
 			const hit = intersectFace(ray, face)
 			if (hit && query.visible(hit)) {
-				consider(vec3Centroid(face.points), face.id, 'face', 0, vec3Distance(ray.origin, hit), instanceId !== undefined ? face.points : undefined)
+				consider(vec3Centroid(face.points), face.id, 'face', 0, vec3Distance(ray.origin, hit), instanceId !== undefined ? face : undefined)
 			}
 		}
 		if (priority === 0) return
@@ -249,7 +251,7 @@ export function computeConstrainedSnap(opts: {
 			if (diff >= threshold || !query.visible(center)) continue
 			const face = query.worldFace(local, instanceId, world)
 			if (Math.abs(vec3Dot(face.normal, axis)) < 0.95) continue
-			consider(center, face.id, 'face', 2, diff, instanceId !== undefined ? face.points : undefined)
+			consider(center, face.id, 'face', 2, diff, instanceId !== undefined ? face : undefined)
 			if (priority === 2 && error === 0) break
 		}
 		if (priority === 2) return
