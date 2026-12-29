@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import type { SceneModel, ComponentInstance, DefinitionGeometry } from '@/types'
 import { UNIT_TO_INCHES } from '@/utils/units'
 import { assertComponentGraph } from './ComponentGraph'
-import { buildFaceBatches } from './FaceBatches'
+import { DEFAULT_FACE_COLOR, buildFaceBatches } from './FaceBatches'
 import { computeSmoothNormals } from './SoftenEdges'
 
 /**
@@ -67,7 +67,7 @@ function buildMeshes(
 			if (!material) {
 				const mat = face.materialId ? model.materials[face.materialId] : null
 				material = new THREE.MeshStandardMaterial({
-					color: new THREE.Color(mat?.color ?? '#d4d4d4'),
+					color: new THREE.Color(mat?.color ?? DEFAULT_FACE_COLOR),
 					opacity: mat?.opacity ?? 1,
 					transparent: (mat?.opacity ?? 1) < 1 || !!mat?.blendTexture,
 					alphaTest: mat?.alphaCutoff ?? 0,

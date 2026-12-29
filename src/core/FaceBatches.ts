@@ -6,6 +6,9 @@ import type { Face, Material, SceneModel, Vec3 } from '@/types'
 import { planarFaceUVs } from '@/utils/math3d'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 
+/** Default shaded front color, shared by unpainted draws and interchange. */
+export const DEFAULT_FACE_COLOR = 0x888888
+
 /** The first face represents the common display material for this batch. */
 export interface FaceBatch {
 	geometry: THREE.BufferGeometry

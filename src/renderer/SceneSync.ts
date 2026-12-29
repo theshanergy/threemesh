@@ -7,7 +7,7 @@ import * as THREE from 'three'
 import type { SceneModel, Face, Material, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
 import { triangulateWithHoles, buildPlaneAxes } from '@/utils/math3d'
 import { GUIDE_EXTENT } from '@/core/GeometryModel'
-import { buildFaceBatch, buildFaceBatches, needsTransparentPages, partitionSelection, transparentPages, type FaceBatch } from '@/core/FaceBatches'
+import { DEFAULT_FACE_COLOR, buildFaceBatch, buildFaceBatches, needsTransparentPages, partitionSelection, transparentPages, type FaceBatch } from '@/core/FaceBatches'
 import { RootFaces } from './RootFaces'
 import { detachChildren } from './detachChildren'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
@@ -250,7 +250,7 @@ export class SceneSync {
 		this.scene = scene
 
 		// Materials
-		this.defaultMaterial = this.createShadedMaterial(0x888888, THREE.FrontSide)
+		this.defaultMaterial = this.createShadedMaterial(DEFAULT_FACE_COLOR, THREE.FrontSide)
 		this.defaultBackMaterial = this.createShadedMaterial(0x555555, THREE.BackSide)
 		this.edgeMaterial = new THREE.LineBasicMaterial({ color: 0x4a4a52, linewidth: 1, clippingPlanes: this.activeClippingPlanes })
 		this.selectedEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x528bff, linewidth: 2, clippingPlanes: this.activeClippingPlanes })

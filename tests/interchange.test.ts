@@ -7,6 +7,7 @@ import { explodeInstance, scaleInstances } from '@/core/GroupOperations'
 import { createEmptyModel, setFaceMaterial } from '@/core/GeometryModel'
 import { importForeignFile, importObjectAsComponent } from '@/core/fileIO'
 import { buildExportGroup } from '@/core/modelMeshes'
+import { SceneSync } from '@/renderer/SceneSync'
 import { useSceneStore } from '@/store/sceneStore'
 import { useDialogStore } from '@/store/dialogStore'
 
@@ -53,6 +54,19 @@ test.each([true, false])('mirrored import corrects winding for indexed=%j', inde
   expect(Object.keys(geo.edges)).toHaveLength(5)
   for (const face of Object.values(geo.faces)) expect(face.normal[2]).toBeCloseTo(1)
   expect(signedAreas(buildExportGroup(model))).toEqual([12])
+})
+
+test('unpainted GLB base color matches the displayed front of a face', () => {
+  const model = commitLoop(createEmptyModel(), [[0,0,0],[1,0,0],[0,1,0]]).model
+  const sync = new SceneSync(new THREE.Scene())
+  try {
+    sync.sync(model, new Set())
+    const [front] = meshes(sync.faceGroup)
+    const [exported] = meshes(buildExportGroup(model, undefined, 'gltf'))
+    expect(exported.material.color.getHex()).toBe(front.material.color.getHex())
+  } finally {
+    sync.dispose()
+  }
 })
 
 test('linked copies reuse one buffer in GLB, while only mirrored flat exports reverse winding', () => {
