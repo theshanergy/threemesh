@@ -83,8 +83,13 @@ await withBrowser(async ({ url, newContext, errors }) => {
     assert.equal(glb.buffer.toString('ascii', 0, 4), 'glTF')
     const gltf = JSON.parse(glb.buffer.toString('utf8', 20, 20 + glb.buffer.readUInt32LE(12)))
     assert.ok(gltf.nodes.some(node => Math.abs(node.matrix?.[0] - 0.0254) < 1e-7))
+    await page.keyboard.press('l')
+    await page.mouse.click(420, 400)
     await menu(page, 'New')
     await label(page, '0F').waitFor()
+    await page.mouse.click(530, 500)
+    await page.keyboard.press('Escape')
+    assert.equal(Object.keys((await save(page)).model.edges).length, 0)
     await choose(page, 'Import', 'glTF (.glb, .gltf)', glb)
     await page.getByText(/^Imported "/).first().waitFor()
     const roundtrip = (await save(page)).model

@@ -277,6 +277,16 @@ export class CameraController {
 		this.camera.lookAt(this.target)
 	}
 
+	/** Keep the current view direction, including named orthographic views.
+	 * An empty document starts back at drawing scale around the origin. */
+	frameDocument(): void {
+		const bounds = this.computeSceneBounds()
+		if (bounds) return this.zoomExtents(bounds)
+		this.notifyUserMove()
+		this.target.set(0, 0, 0)
+		this.camera.position.set(0, 0, Math.hypot(15, 10, 15)).applyQuaternion(this.camera.quaternion)
+	}
+
 	zoomExtents(bbox: { min: THREE.Vector3; max: THREE.Vector3 } | null): void {
 		const resolved = bbox ?? this.computeSceneBounds()
 		if (!resolved) return

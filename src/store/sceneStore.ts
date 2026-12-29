@@ -34,6 +34,8 @@ import { useUIStore } from '@/store/uiStore'
 import { pauseSceneAutosave, sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
 import { assertComponentGraph } from '@/core/ComponentGraph'
 import { showToast } from '@/store/dialogStore'
+import { getToolManager } from '@/utils/globals'
+import { useImportStore } from '@/store/importStore'
 
 function canInstallGraph(model: SceneModel, current: SceneModel): boolean {
   if (current.componentDefinitions === model.componentDefinitions &&
@@ -96,7 +98,19 @@ function replaceDocument(state: SceneState, model: SceneModel) {
     historyRevision: state.historyRevision + 1,
     editingPath: initial.editingPath,
     modelVersion: state.modelVersion + 1,
+    frameVersion: state.frameVersion + 1,
   }
+}
+
+function endDocumentInteractions() {
+  const { pending } = useImportStore.getState()
+  if (pending && !pending.controller.signal.aborted) {
+    pending.controller.abort()
+    useImportStore.setState({ pending: null })
+    showToast('Import canceled because the model changed.', 'info')
+  }
+  getToolManager()?.resetInteraction(true)
+  useUIStore.getState().setActiveScene(null)
 }
 
 // Active tags and scene visibility are persistent, non-undoable settings.
@@ -129,6 +143,8 @@ export interface SceneState {
 
   // Version counter — increment whenever model changes so subscribers re-render
   modelVersion: number
+  /** Frame the next synchronized scene after Open, New or a first import. */
+  frameVersion: number
 
   /**
    * Edit-in-place context stack: instance ids from the root down to the open
@@ -253,7 +269,7 @@ export interface SceneState {
 
   // Actions — Model
   loadModel(model: SceneModel): void
-  applyModel(model: SceneModel): boolean
+  applyModel(model: SceneModel, options?: { frame?: boolean }): boolean
   resetModel(): void
 }
 
@@ -273,6 +289,7 @@ export const useSceneStore = create<SceneState>()(
     historyIndex: 0,
     historyRevision: 0,
     modelVersion: 0,
+    frameVersion: 0,
     editingPath: [],
 
     // ── Edit Context Actions ──
@@ -698,6 +715,7 @@ export const useSceneStore = create<SceneState>()(
     },
 
     applySceneLayerVisibility(visibility) {
+      getToolManager()?.resetInteraction()
       set(changeView(get(), model => {
         let changed = false
         const layers = { ...model.layers }
@@ -713,6 +731,7 @@ export const useSceneStore = create<SceneState>()(
     },
 
     applySceneSectionState(activePlaneId) {
+      getToolManager()?.resetInteraction()
       set(changeView(get(), model => applySectionActiveState(model, activePlaneId)))
     },
 
@@ -736,6 +755,8 @@ export const useSceneStore = create<SceneState>()(
     },
 
     setActiveLayer(id) {
+      if (!get().model.layers[id] || get().model.activeLayerId === id) return
+      getToolManager()?.resetInteraction()
       // Intentionally does NOT bump modelVersion — active layer is draw-target
       // metadata only; no geometry or visual state changes.
       set(changeView(get(), model => model.layers[id] && id !== model.activeLayerId
@@ -802,7 +823,8 @@ export const useSceneStore = create<SceneState>()(
       const state = get()
       if (state.historyIndex <= 0) return
 
-      set(restoreHistoryEntry(state, state.historyIndex - 1))
+      getToolManager()?.resetInteraction()
+      set(restoreHistoryEntry(get(), state.historyIndex - 1))
       useUIStore.getState().markUnsaved()
     },
 
@@ -810,27 +832,31 @@ export const useSceneStore = create<SceneState>()(
       const state = get()
       if (state.historyIndex >= state.history.length - 1) return
 
-      set(restoreHistoryEntry(state, state.historyIndex + 1))
+      getToolManager()?.resetInteraction()
+      set(restoreHistoryEntry(get(), state.historyIndex + 1))
       useUIStore.getState().markUnsaved()
     },
 
     loadModel(model) {
       assertComponentGraph(model.componentDefinitions, model.componentInstances)
+      endDocumentInteractions()
       set(replaceDocument(get(), model))
     },
 
-    applyModel(model) {
+    applyModel(model, options) {
       const state = get()
       if (!canInstallGraph(model, state.model)) return false
       set({
         model,
         editingPath: validateEditingPath(model, state.editingPath),
+        frameVersion: state.frameVersion + (options?.frame ? 1 : 0),
         modelVersion: state.modelVersion + 1,
       })
       return true
     },
 
     resetModel() {
+      endDocumentInteractions()
       set(replaceDocument(get(), createEmptyModel()))
     },
   }

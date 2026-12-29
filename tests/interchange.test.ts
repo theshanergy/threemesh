@@ -88,6 +88,16 @@ test('exports preserve a cutout, applied paint and tag visibility', () => {
   expect(meshes(buildExportGroup(model))).toHaveLength(0)
 })
 
+test('only the first placement in an empty document requests camera framing', () => {
+  const start = scene().frameVersion
+  const object = new THREE.Mesh(new THREE.PlaneGeometry(2, 3))
+  importObjectAsComponent(object, 'first')
+  expect(scene().frameVersion).toBe(start + 1)
+  importObjectAsComponent(object, 'second')
+  expect(scene().frameVersion).toBe(start + 1)
+  object.geometry.dispose()
+})
+
 test('an import goes into the open component and can be undone there', () => {
   const root = importObjectAsComponent(new THREE.Mesh(new THREE.PlaneGeometry(2, 3)), 'outer')
   const before = scene().model

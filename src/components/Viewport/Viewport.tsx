@@ -6,7 +6,7 @@ import { AnnotationRenderer } from '@/renderer/AnnotationRenderer'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import type { ToolContext } from '@/tools/BaseTool'
-import { setToolManager, setViewportRenderer } from '@/utils/globals'
+import { setToolManager, setViewportRenderer, releaseViewport } from '@/utils/globals'
 import { ContextMenu } from './ContextMenu'
 import { resolveContextHit, buildContextMenuItems } from './contextMenuBuilder'
 import type { ContextHit } from './contextMenuBuilder'
@@ -27,6 +27,8 @@ export const Viewport: React.FC = () => {
 	// Match the server fallback for hydration; the effect immediately applies the live OS preference.
 	const [systemColorScheme, setSystemColorScheme] = useState<SystemColorScheme>('dark')
 	const prevModelVersionRef = useRef(-1)
+	const prevFrameVersionRef = useRef(-1)
+	const prevPathRef = useRef<string[] | null>(null)
 
 	const modelVersion = useSceneStore((s) => s.modelVersion)
 	const selection = useSceneStore((s) => s.selection)
@@ -98,13 +100,13 @@ export const Viewport: React.FC = () => {
 		inferenceRenderer.resize(w, h)
 		annotationRenderer.resize(w, h)
 
-		// Sync persisted model state on mount (handles page refresh case where
-		// the model is already loaded before the renderer is initialized)
-		const { model: initialModel, selection: initialSelection } = useSceneStore.getState()
-		const initialSelectedSet = new Set(initialSelection.ids)
-		vr.sceneSync.sync(initialModel, initialSelectedSet)
-		vr.setAxesTransform(initialModel.axes ?? null)
-		prevModelVersionRef.current = useSceneStore.getState().modelVersion
+		// The first model effect below sends the hydrated model and its edit
+		// context together. Reset these on StrictMode's second mount too.
+		prevModelVersionRef.current = -1
+		prevFrameVersionRef.current = -1
+		prevPathRef.current = null
+		setToolManager(toolManager)
+		setViewportRenderer(vr)
 
 		// ResizeObserver
 		const ro = new ResizeObserver((entries) => {
@@ -119,6 +121,7 @@ export const Viewport: React.FC = () => {
 
 		return () => {
 			ro.disconnect()
+			releaseViewport(toolManager, vr)
 			toolManager.dispose()
 			vr.onAfterRender = null
 			annotationRenderer.dispose()
@@ -179,28 +182,25 @@ export const Viewport: React.FC = () => {
 	useEffect(() => {
 		const vr = rendererRef.current
 		if (!vr) return
-		const { model: currentModel, selection: currentSelection } = useSceneStore.getState()
+		const current = useSceneStore.getState()
+		const { model: currentModel, selection: currentSelection } = current
 		const selectedSet = new Set(currentSelection.ids)
-		if (modelVersion !== prevModelVersionRef.current) {
-			prevModelVersionRef.current = modelVersion
+		if (current.modelVersion !== prevModelVersionRef.current || current.editingPath !== prevPathRef.current) {
+			prevModelVersionRef.current = current.modelVersion
+			prevPathRef.current = current.editingPath
+			vr.sceneSync.setEditingPath(current.editingPath)
 			vr.sceneSync.sync(currentModel, selectedSet)
 			// Keep the axes helper glued to the model's drawing axes (P2.10) —
 			// covers Set Axes, Reset Axes, undo/redo and file open.
 			vr.setAxesTransform(currentModel.axes ?? null)
+			if (current.frameVersion !== prevFrameVersionRef.current) {
+				prevFrameVersionRef.current = current.frameVersion
+				vr.cameraController.frameDocument()
+			}
 		} else {
 			vr.sceneSync.updateSelection(selectedSet, currentModel)
 		}
-	}, [modelVersion, selection])
-
-	// Edit-in-place: keep the renderer's context path in sync and force a full
-	// re-sync when it changes (dimming affects every material).
-	useEffect(() => {
-		const vr = rendererRef.current
-		if (!vr) return
-		vr.sceneSync.setEditingPath(editingPath)
-		const { model: currentModel, selection: currentSelection } = useSceneStore.getState()
-		vr.sceneSync.sync(currentModel, new Set(currentSelection.ids))
-	}, [editingPath])
+	}, [modelVersion, selection, editingPath])
 
 	// Event handlers (P4.3: pointer events end-to-end — mouse, touch and pen.
 	// NOTE for synthetic test harnesses: dispatch PointerEvent('pointerdown')
@@ -307,12 +307,6 @@ export const Viewport: React.FC = () => {
 	}, [contextMenu])
 
 	const closeContextMenu = useCallback(() => setContextMenu(null), [])
-
-	// Expose toolManager and renderer for external use
-	useEffect(() => {
-		if (toolManagerRef.current) setToolManager(toolManagerRef.current)
-		if (rendererRef.current) setViewportRenderer(rendererRef.current)
-	}, [])
 
 	return (
 		<div

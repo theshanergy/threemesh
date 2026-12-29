@@ -27,3 +27,9 @@ export function getViewportRenderer(): ViewportRenderer | undefined {
 export function setViewportRenderer(vr: ViewportRenderer): void {
   g.__viewportRenderer = vr
 }
+
+/** Only the viewport that installed these handles may remove them. */
+export function releaseViewport(tm: ToolManager, vr: ViewportRenderer): void {
+  if (g.__toolManager === tm) delete g.__toolManager
+  if (g.__viewportRenderer === vr) delete g.__viewportRenderer
+}

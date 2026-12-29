@@ -513,7 +513,8 @@ function placeMesh(mesh: MeshImport, name: string, description: string): string 
 		id: instId, definitionId: defId, name: '', transform: [...IDENTITY_MAT4],
 		layerId: model.activeLayerId, hidden: false, locked: false,
 	})
-	if (!store.applyModel(placed)) throw new Error('Could not place the component in this hierarchy.')
+	const frame = !store.editingPath.length && !Object.keys(model.componentInstances).length && !Object.keys(model.vertices).length
+	if (!store.applyModel(placed, { frame })) throw new Error('Could not place the component in this hierarchy.')
 	store.setSelection([instId])
 	store.pushToHistory(`Import ${name}`)
 	return instId

@@ -107,3 +107,21 @@ test('opposite saved views orbit the target at constant radius, including older 
   cc.tweenTo([0, 0, 0], [0, 0, 0], [0, 1, 0])
   expect(cc.isTweening).toBe(false)
 })
+
+test('document framing centers distant geometry and restores a usable scale on New', () => {
+  const view = viewport()
+  const cc = view.cameraController
+  view.setView('front')
+  const object = new THREE.Mesh(new THREE.BoxGeometry(90, 50, 180), new THREE.MeshBasicMaterial())
+  object.position.set(350000, -55000, 780)
+  cc.scene.add(object)
+  cc.frameDocument()
+  expect(cc.target.toArray()).toEqual(object.position.toArray())
+  cc.scene.remove(object)
+  object.geometry.dispose()
+  object.material.dispose()
+  cc.frameDocument()
+  expect(cc.target.length()).toBe(0)
+  expect(cc.camera.position.length()).toBeCloseTo(Math.hypot(15, 10, 15))
+  expect(cc.isLocked).toBe(true)
+})

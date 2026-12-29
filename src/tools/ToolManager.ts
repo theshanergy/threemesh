@@ -642,12 +642,26 @@ export class ToolManager {
     }
   }
 
-  dispose(): void {
+  private clearGesture(): void {
+    this.isNavigating = false
+    this.ctx?.cameraController?.stopNavigation()
     this.clearLongPress()
     this.touchPoints.clear()
     this.primaryTouch = null
     this.touchNav = null
     this.editExitPointerId = null
+  }
+
+  /** Release drag snapshots before unrelated view changes. A new document
+   * must also forget inactive tools' cached hits, anchors and material IDs. */
+  resetInteraction(newDocument = false): void {
+    this.clearGesture()
+    if (newDocument) this.registerTools()
+    this.setActiveTool(newDocument ? 'select' : this.activeTool?.id ?? 'select')
+  }
+
+  dispose(): void {
+    this.clearGesture()
     this.onLongPress = null
     this.activeTool?.deactivate()
     this.activeTool = null
