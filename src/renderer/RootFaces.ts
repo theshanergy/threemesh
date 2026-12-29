@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { buildFaceBatch, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
+import { buildFaceBatch, partitionSelection, transparentPages, type FaceBatch } from '@/core/FaceBatches'
 import type { SmoothNormalMap } from '@/core/SoftenEdges'
 import type { Face, RenderStyle, SceneModel } from '@/types'
 import { detachChildren } from './detachChildren'
@@ -15,12 +15,13 @@ interface Inputs {
 	smooth: SmoothNormalMap
 	style: RenderStyle
 	dimmed: boolean
+	paged: boolean
 	hiddenGeometry: boolean
 }
 
 interface Page {
 	ids: Set<string>
-	merge: boolean
+	kind: 'single' | 'material' | 'override'
 	layerId: string
 	materialId: string | null
 	draw?: { batch: FaceBatch; front: THREE.Mesh; back: THREE.Mesh }
@@ -31,7 +32,8 @@ type ResolveMaterials = (face: Face, model: SceneModel, selected: boolean, dimme
 /**
  * Root faces are individually editable. Group opaque faces into stable pages
  * by layer and material so deleting one face does not shift all later pages.
- * Keep transparent objects separate for Three's per-object depth sorting.
+ * Dense ghost and X-ray views instead sort spatial pages under an override
+ * material. Ordinary glass and small models retain per-face depth sorting.
  */
 export class RootFaces {
 	private pages = new Set<Page>()
@@ -50,6 +52,7 @@ export class RootFaces {
 		const dirty = new Set<Page>()
 		const membershipChanged = !prev || prev.model.faces !== model.faces || prev.model.layers !== model.layers ||
 			prev.model.materials !== model.materials || prev.dimmed !== next.dimmed ||
+			prev.paged !== next.paged ||
 			prev.hiddenGeometry !== next.hiddenGeometry || (prev.style === 'xray') !== (next.style === 'xray')
 		if (membershipChanged) this.syncMembership(next, dirty)
 
@@ -87,12 +90,15 @@ export class RootFaces {
 		return result
 	}
 
-	private syncMembership({ model, style, dimmed, hiddenGeometry }: Inputs, dirty: Set<Page>): void {
+	private syncMembership({ model, style, dimmed, hiddenGeometry, paged }: Inputs, dirty: Set<Page>): void {
 		const faces = Object.values(model.faces)
 		const batch = !dimmed && style !== 'xray'
 		const visible = (face: Face) => (!face.hidden || hiddenGeometry) && model.layers[face.layerId]?.visible !== false
-		const merge = (face: Face) => batch && !face.hidden &&
-			(!face.materialId || (model.materials[face.materialId]?.opacity ?? 1) === 1)
+		const kind = (face: Face): Page['kind'] => {
+			if (!batch || face.hidden) return paged ? 'override' : 'single'
+			if (face.materialId && (model.materials[face.materialId]?.opacity ?? 1) < 1) return 'single'
+			return 'material'
+		}
 		const available = new Map<string, Map<string | null, Page>>()
 		const removed = new Set<THREE.Mesh>()
 		const offer = (page: Page) => {
@@ -102,8 +108,8 @@ export class RootFaces {
 		for (const page of this.pages) {
 			for (const id of page.ids) {
 				const face = model.faces[id]
-				if (face && visible(face) && page.merge === merge(face) &&
-					(!page.merge || (face.layerId === page.layerId && face.materialId === page.materialId))) continue
+				if (page.kind !== 'override' && face && visible(face) && page.kind === kind(face) &&
+					(page.kind === 'single' || (face.layerId === page.layerId && face.materialId === page.materialId))) continue
 				page.ids.delete(id)
 				this.byId.delete(id)
 				dirty.add(page)
@@ -112,15 +118,28 @@ export class RootFaces {
 				this.release(page)
 				removed.add(page.draw!.front)
 				this.pages.delete(page)
-			} else if (page.merge && page.ids.size < PAGE_SIZE) offer(page)
+			} else if (page.kind === 'material' && page.ids.size < PAGE_SIZE) offer(page)
 		}
 		detachChildren(this.group, removed)
+		if (paged) {
+			const overrides = faces.filter(face => visible(face) && kind(face) === 'override')
+			for (const group of transparentPages(model, overrides)) {
+				const page: Page = { ids: new Set(), kind: 'override', layerId: group[0].layerId, materialId: null }
+				for (const { id } of group) {
+					page.ids.add(id)
+					this.byId.set(id, page)
+				}
+				this.pages.add(page)
+				dirty.add(page)
+			}
+			if (!batch) return
+		}
 		for (const face of faces) {
 			if (this.byId.has(face.id) || !visible(face)) continue
-			const canMerge = merge(face)
+			const canMerge = kind(face) === 'material'
 			let page = canMerge ? available.get(face.layerId)?.get(face.materialId) : undefined
 			if (!page || page.ids.size === PAGE_SIZE) {
-				page = { ids: new Set(), merge: canMerge, layerId: face.layerId, materialId: face.materialId }
+				page = { ids: new Set(), kind: canMerge ? 'material' : 'single', layerId: face.layerId, materialId: face.materialId }
 				this.pages.add(page)
 				if (canMerge) offer(page)
 			}

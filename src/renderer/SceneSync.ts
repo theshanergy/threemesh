@@ -7,7 +7,7 @@ import * as THREE from 'three'
 import type { SceneModel, Face, Material, Vec3, RenderStyle, ComponentInstance, ComponentDefinition, DefinitionGeometry, Layer, Edge } from '@/types'
 import { triangulateWithHoles, buildPlaneAxes } from '@/utils/math3d'
 import { GUIDE_EXTENT } from '@/core/GeometryModel'
-import { buildFaceBatches, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
+import { buildFaceBatch, buildFaceBatches, needsTransparentPages, partitionSelection, transparentPages, type FaceBatch } from '@/core/FaceBatches'
 import { RootFaces } from './RootFaces'
 import { detachChildren } from './detachChildren'
 import { getActiveSectionPlane, getSectionPlanes, sectionPlaneFrame, sectionPlaneCorners } from '@/core/SectionPlanes'
@@ -45,9 +45,8 @@ interface EdgeBaseDeps {
 }
 
 /**
- * One set of indexed face and edge buffers per definition. A transparent
- * rendering context needs an independently sortable object per face. Build
- * that variant lazily and release it when returning to an opaque root view.
+ * One set of indexed face and edge buffers per definition. Build depth-sortable
+ * overrides lazily and release them when returning to an opaque root view.
  */
 interface DefRenderCache {
 	container: DefinitionGeometry
@@ -58,6 +57,7 @@ interface DefRenderCache {
 	materialIds: Set<string>
 	batches: FaceBatch[] | null
 	sortedFaces: FaceBatch[] | null
+	paged: boolean
 	edgesBuilt: boolean
 	edgeGeo: THREE.BufferGeometry | null
 	hiddenEdgeGeo: THREE.BufferGeometry | null
@@ -75,6 +75,7 @@ interface InstanceRenderSig {
 	materials: Record<string, Material>
 	layers: Record<string, Layer>
 	renderStyle: RenderStyle
+	paged: boolean
 	hiddenGeometry: boolean
 	onPath: boolean
 	pathKey: string
@@ -129,6 +130,7 @@ export class SceneSync {
 	private lastClipKey = ''
 
 	private rootFaces: RootFaces
+	private pagedOverrides = false
 	// P4.1 — inputs of the current root edge buffers; selection key of the
 	// selected-edge overlay buffer.
 	private edgeBaseDeps: EdgeBaseDeps | null = null
@@ -560,12 +562,18 @@ export class SceneSync {
 	}
 
 	private syncFaces(model: SceneModel, selection: Set<string>): void {
+		const override = this.editingPath.length > 0 || this.currentRenderStyle === 'xray'
+		this.pagedOverrides = (override || this.hiddenGeometry) && needsTransparentPages(model, this.hiddenGeometry)
+		// Dense pages overlap in depth. Keep testing against the opaque model,
+		// but never let one translucent page occlude fragments of another.
+		this.dimmedMaterial.depthWrite = this.dimmedBackMaterial.depthWrite = !this.pagedOverrides
 		this.rootFaces.sync({
 			model,
 			selection,
 			smooth: this.getSmoothNormals(model),
 			style: this.currentRenderStyle,
 			dimmed: this.editingPath.length > 0,
+			paged: this.pagedOverrides,
 			hiddenGeometry: this.hiddenGeometry,
 		})
 	}
@@ -626,7 +634,8 @@ export class SceneSync {
 			if (!def || def.geometry !== cache.container || !this.cacheInputsMatch(cache, model)) {
 				this.disposeDefRenderCache(cache)
 				this.defRenderCaches.delete(defId)
-			} else if (cache.sortedFaces && !this.hiddenGeometry && !path.length && this.currentRenderStyle !== 'xray') {
+			} else if (cache.sortedFaces && (cache.paged !== this.pagedOverrides ||
+				(!this.hiddenGeometry && !path.length && this.currentRenderStyle !== 'xray'))) {
 				for (const batch of cache.sortedFaces) batch.geometry.dispose()
 				cache.sortedFaces = null
 			}
@@ -659,6 +668,7 @@ export class SceneSync {
 				materials: model.materials,
 				layers: model.layers,
 				renderStyle: this.currentRenderStyle,
+				paged: this.pagedOverrides,
 				hiddenGeometry: this.hiddenGeometry,
 				onPath,
 				pathKey: onPath ? pathKey : '',
@@ -684,6 +694,7 @@ export class SceneSync {
 			sig.materials !== model.materials ||
 			sig.layers !== model.layers ||
 			sig.renderStyle !== this.currentRenderStyle ||
+			sig.paged !== this.pagedOverrides ||
 			sig.hiddenGeometry !== this.hiddenGeometry
 		) return false
 		// Renaming a definition or editing an unrelated component leaves
@@ -707,6 +718,7 @@ export class SceneSync {
 
 	private cacheInputsMatch(cache: DefRenderCache, model: SceneModel): boolean {
 		if (cache.hiddenGeometry !== this.hiddenGeometry) return false
+		if (this.hiddenGeometry && cache.paged !== this.pagedOverrides) return false
 		if (cache.layers !== model.layers) {
 			for (const id of cache.layerIds) {
 				if ((cache.layers[id]?.visible === false) !== (model.layers[id]?.visible === false)) return false
@@ -737,6 +749,7 @@ export class SceneSync {
 				layerIds: new Set(),
 				batches: null,
 				sortedFaces: null,
+				paged: this.pagedOverrides,
 				edgesBuilt: false,
 				edgeGeo: null,
 				hiddenEdgeGeo: null,
@@ -757,7 +770,17 @@ export class SceneSync {
 			if (face.materialId) cache.materialIds.add(face.materialId)
 			return true
 		})
-		const batches = buildFaceBatches(geo, faces, cache.materials, this.getSmoothNormals(geo), sorted)
+		const smooth = this.getSmoothNormals(geo)
+		if (sorted) cache.paged = this.pagedOverrides
+		let batches: FaceBatch[]
+		if (this.pagedOverrides && (sorted || this.hiddenGeometry)) {
+			// In a normal view only the individually hidden faces are ghosted.
+			batches = sorted ? [] : buildFaceBatches(geo, faces.filter(f => !f.hidden), cache.materials, smooth)
+			const overrides = sorted ? faces : faces.filter(f => f.hidden)
+			for (const page of transparentPages(geo, overrides)) batches.push(buildFaceBatch(geo, page, undefined, smooth))
+		} else {
+			batches = buildFaceBatches(geo, faces, cache.materials, smooth, sorted)
+		}
 		cache[key] = batches
 		return batches
 	}

@@ -6,11 +6,117 @@ import type { Face, Material, SceneModel, Vec3 } from '@/types'
 import { planarFaceUVs } from '@/utils/math3d'
 import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
 
-/** All faces in a batch use the same source material. The first represents it. */
+/** The first face represents the common display material for this batch. */
 export interface FaceBatch {
 	geometry: THREE.BufferGeometry
 	face: Face
 	ranges: { id: string; start: number; count: number }[]
+}
+
+// A front/back mesh pair costs about 4 KiB even with shared buffers. Limit
+// that overhead to roughly 8 MiB before switching to spatial pages. In a
+// 6 x 5,000-face scene, 128 held edit latency close to 256 while offering
+// twice as many depth samples.
+const SORTED_FACE_LIMIT = 2048
+const TRANSPARENT_PAGE_SIZE = 128
+const faceCounts = new WeakMap<SceneModel['faces'], { layers: SceneModel['layers']; showHidden: boolean; count: number }>()
+
+/** Estimate the expanded workload once per stored mesh, including repeated subtrees. */
+export function needsTransparentPages(model: SceneModel, showHidden: boolean): boolean {
+	const count = (faces: SceneModel['faces']) => {
+		const cached = faceCounts.get(faces)
+		if (cached?.layers === model.layers && cached.showHidden === showHidden) return cached.count
+		let n = 0
+		for (const id in faces) {
+			const face = faces[id]
+			if ((!showHidden && face.hidden) || model.layers[face.layerId]?.visible === false) continue
+			if (++n > SORTED_FACE_LIMIT) break
+		}
+		faceCounts.set(faces, { layers: model.layers, showHidden, count: n })
+		return n
+	}
+	const totals = new Map<string, number>()
+	function expanded(instances: SceneModel['componentInstances'], total: number): number {
+		if (total > SORTED_FACE_LIMIT) return total
+		for (const instance of Object.values(instances)) {
+			if ((!showHidden && instance.hidden) || model.layers[instance.layerId]?.visible === false) continue
+			const id = instance.definitionId
+			let size = totals.get(id)
+			if (size === undefined) {
+				const geo = model.componentDefinitions[id]?.geometry
+				if (!geo) continue
+				size = expanded(geo.instances ?? {}, count(geo.faces))
+				totals.set(id, size)
+			}
+			total += size
+			if (total > SORTED_FACE_LIMIT) break
+		}
+		return total
+	}
+	return expanded(model.componentInstances, count(model.faces)) > SORTED_FACE_LIMIT
+}
+
+/** Spread ten bits across a 30-bit Morton code, leaving room for the other two axes. */
+function spreadBits(value: number): number {
+	let n = value & 1023
+	n = (n | (n << 16)) & 0x030000ff
+	n = (n | (n << 8)) & 0x0300f00f
+	n = (n | (n << 4)) & 0x030c30c3
+	return (n | (n << 2)) & 0x09249249
+}
+
+/**
+ * Three sorts transparent objects by their bounds' centers. In dense override
+ * styles approximate this with compact spatial pages, keeping opposing sides
+ * and hidden faces separate. Sorting in local space lets all copies reuse the
+ * same buffers while Three sorts each transformed page independently.
+ */
+export function transparentPages(source: VertexSource, faces: readonly Face[]): Face[][] {
+	type Entry = { face: Face; x: number; y: number; z: number; key: number }
+	const buckets = new Map<number, Entry[]>()
+	faceLoop: for (const face of faces) {
+		if (face.vertices.length < 3) continue
+		let x = 0, y = 0, z = 0
+		for (const id of face.vertices) {
+			const v = source.vertices[id]
+			if (!v) continue faceLoop
+			x += v.x
+			y += v.y
+			z += v.z
+		}
+		const n = face.normal
+		let axis = Math.abs(n[0]) > Math.abs(n[1]) ? 0 : 1
+		if (Math.abs(n[2]) > Math.abs(n[axis])) axis = 2
+		const direction = axis * 2 + (n[axis] < 0 ? 1 : 0) + (face.hidden ? 6 : 0)
+		if (!buckets.has(direction)) buckets.set(direction, [])
+		const size = face.vertices.length
+		buckets.get(direction)!.push({ face, x: x / size, y: y / size, z: z / size, key: 0 })
+	}
+	const pages: Face[][] = []
+	for (const entries of buckets.values()) {
+		if (entries.length > TRANSPARENT_PAGE_SIZE) {
+			let minX = Infinity, minY = Infinity, minZ = Infinity
+			let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+			for (const { x, y, z } of entries) {
+				minX = Math.min(minX, x)
+				minY = Math.min(minY, y)
+				minZ = Math.min(minZ, z)
+				maxX = Math.max(maxX, x)
+				maxY = Math.max(maxY, y)
+				maxZ = Math.max(maxZ, z)
+			}
+			const sx = 1023 / (maxX - minX || 1), sy = 1023 / (maxY - minY || 1), sz = 1023 / (maxZ - minZ || 1)
+			for (const p of entries) {
+				p.key = spreadBits((p.x - minX) * sx) |
+					(spreadBits((p.y - minY) * sy) << 1) | (spreadBits((p.z - minZ) * sz) << 2)
+			}
+			entries.sort((a, b) => a.key - b.key)
+		}
+		for (let i = 0; i < entries.length; i += TRANSPARENT_PAGE_SIZE) {
+			pages.push(entries.slice(i, i + TRANSPARENT_PAGE_SIZE).map(entry => entry.face))
+		}
+	}
+	return pages
 }
 
 /**
@@ -70,9 +176,9 @@ export function buildFaceBatch(
 }
 
 /**
- * Group visible faces by material. Transparent and ghost faces need separate
- * objects for Three's depth sort. X-ray and dimmed contexts request this for
- * every face. Callers decide which layers and hidden entities are visible.
+ * Group visible faces by material and preserve transparent faces as separate
+ * objects for Three's depth sort. Small X-ray and dimmed contexts request
+ * this for every face. Dense override styles use transparentPages instead.
  */
 export function buildFaceBatches(
 	source: VertexSource,

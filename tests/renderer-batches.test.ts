@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { expect, test, vi } from 'vitest'
 import { commitLoop } from '@/core/CommitGeometry'
-import { buildFaceBatches } from '@/core/FaceBatches'
+import { buildFaceBatches, transparentPages } from '@/core/FaceBatches'
 import { createEmptyModel, moveVertices, updateLayer, updateMaterial } from '@/core/GeometryModel'
 import { addSectionPlane } from '@/core/SectionPlanes'
 import { CameraController } from '@/renderer/CameraController'
@@ -396,5 +396,117 @@ test('adding and removing a face at a page boundary keeps existing buffers and s
   expect(dispose).toHaveBeenCalledOnce()
   expect(sync.getFaceMeshById('face0')!.geometry).toBe(first)
   expect(sync.getFaceMeshById('face256')).toBeUndefined()
+  sync.dispose()
+})
+
+test('six dense copies share ghost pages, retain all triangles, and keep selection and section cuts local', () => {
+  const { model, sync } = fixture(5000, 6)
+  const [cut] = addSectionPlane(model, [7,0,0], [1,0,0])
+  sync.setEditingPath(['copy0'])
+  sync.sync(cut, new Set(['face2222']))
+  const first = fronts(sync, 'copy1')
+  expect(first.length).toBeLessThanOrEqual(40)
+  expect(first.reduce((total, mesh) => total + mesh.geometry.index!.count, 0)).toBe(15000)
+  expect(fronts(sync, 'copy5')[0].geometry).toBe(first[0].geometry)
+  const ghost = first[0].material as THREE.Material
+  expect(ghost.transparent && ghost.depthTest && !ghost.depthWrite).toBe(true)
+  expect(ghost.clippingPlanes).toHaveLength(1)
+  expect(fronts(sync)[0].geometry.groups[1].count).toBe(3)
+  const dispose = vi.fn()
+  first[0].geometry.addEventListener('dispose', dispose)
+  sync.setRenderStyle('xray')
+  const active = fronts(sync)
+  expect(active.length).toBe(first.length)
+  expect(active.filter(mesh => mesh.geometry.groups.length)).toHaveLength(1)
+  const highlighted = active.find(mesh => mesh.geometry.groups.length)!
+  expect(highlighted.geometry.groups[1].count).toBe(3)
+  expect((highlighted.material as THREE.Material[])[1].clippingPlanes).toHaveLength(1)
+  expect(fronts(sync, 'copy5').every(mesh => !mesh.geometry.groups.length)).toBe(true)
+  sync.setSectionCutsEnabled(false)
+  expect(ghost.clippingPlanes).toHaveLength(0)
+  sync.updateSelection(new Set(), cut)
+  expect(fronts(sync)[0].geometry).toBe(first[0].geometry)
+  sync.setEditingPath([])
+  sync.sync(cut, new Set())
+  sync.setRenderStyle('shaded')
+  expect(fronts(sync)).toHaveLength(1)
+  expect(dispose).toHaveBeenCalledOnce()
+  sync.dispose()
+})
+
+test('crossing the expanded copy budget invalidates sorted buffers in both directions', () => {
+  const { model, sync } = fixture(600, 4)
+  const small = { ...model, componentInstances: { copy0: model.componentInstances.copy0, copy1: model.componentInstances.copy1 } }
+  sync.setRenderStyle('xray')
+  sync.sync(small, new Set())
+  expect(fronts(sync)).toHaveLength(600)
+  const release = vi.fn()
+  fronts(sync)[0].geometry.addEventListener('dispose', release)
+  sync.sync(model, new Set())
+  expect(fronts(sync)).toHaveLength(5)
+  expect(release).toHaveBeenCalledOnce()
+  fronts(sync)[0].geometry.addEventListener('dispose', release)
+  sync.sync(small, new Set())
+  expect(fronts(sync)).toHaveLength(600)
+  expect(release).toHaveBeenCalledTimes(2)
+  sync.dispose()
+})
+
+test('dense root overrides isolate hidden faces and restore the original material pages', () => {
+  const { model, geometry, sync } = fixture(2300)
+  geometry.faces.face1.materialId = 'color-blue'
+  geometry.faces.face2.hidden = true
+  const root = { ...model, ...geometry }
+  sync.setRenderStyle('xray')
+  sync.sync(root, new Set(['face1']))
+  expect(sync.faceGroup.children.length).toBeLessThan(20)
+  const highlight = sync.getFaceMeshById('face1')!
+  expect(highlight.geometry.groups[1].count).toBe(3)
+  expect(sync.getFaceMeshById('face2')).toBeUndefined()
+  sync.setHiddenGeometry(true)
+  const hidden = sync.getFaceMeshById('face2')!
+  expect(hidden).not.toBe(sync.getFaceMeshById('face1'))
+  expect((hidden.material as THREE.Material).opacity).toBe(0.25)
+  sync.updateSelection(new Set(), root)
+  sync.setRenderStyle('shaded')
+  expect((sync.getFaceMeshById('face1')!.material as THREE.MeshLambertMaterial).color.getHexString()).toBe('2244cc')
+  sync.setEditingPath(['copy0'])
+  sync.sync(root, new Set())
+  expect(sync.faceGroup.children.length).toBeLessThan(20)
+  expect((sync.getFaceMeshById('face0')!.material as THREE.Material).opacity).toBe(0.25)
+  sync.dispose()
+})
+
+test('transparent pages cluster shuffled geometry and split opposite orientations', () => {
+  const { geometry, sync } = fixture(512, 0)
+  const shuffled = Array.from({ length: 512 }, (_, i) => geometry.faces['face' + ((i * 137) % 512)])
+  for (const face of shuffled) if (geometry.vertices[face.vertices[0]].x % 4) face.normal = [0,0,-1]
+  const pages = transparentPages(geometry, shuffled)
+  expect(pages).toHaveLength(4)
+  expect(new Set(pages.flat()).size).toBe(512)
+  for (const page of pages) {
+    expect(page.every(face => face.normal[2] === page[0].normal[2])).toBe(true)
+    const x = page.map(face => geometry.vertices[face.vertices[0]].x)
+    expect(Math.max(...x) - Math.min(...x)).toBeLessThan(512)
+  }
+  sync.dispose()
+})
+
+test('revealing many hidden faces uses ghost pages independently of the visible material', () => {
+  const { model, geometry, sync } = fixture(2100)
+  for (const face of Object.values(geometry.faces)) face.hidden = face.id !== 'face0'
+  const both = { ...model, ...geometry }
+  sync.sync(both, new Set())
+  expect(fronts(sync)).toHaveLength(1)
+  const active = sync.getFaceMeshById('face0')!
+  sync.setHiddenGeometry(true)
+  expect(sync.faceGroup.children.length).toBeLessThan(20)
+  expect(fronts(sync).length).toBeLessThan(20)
+  expect(sync.getFaceMeshById('face0')).toBe(active)
+  expect((active.material as THREE.Material).transparent).toBe(false)
+  expect((sync.getFaceMeshById('face1')!.material as THREE.Material).transparent).toBe(true)
+  sync.setHiddenGeometry(false)
+  expect(sync.faceGroup.children).toHaveLength(1)
+  expect(fronts(sync)).toHaveLength(1)
   sync.dispose()
 })
