@@ -129,3 +129,31 @@ test('unreadable embedded paint aborts the GLB export before download', async ()
     vi.unstubAllGlobals()
   }
 })
+
+function binaryGltf(document: object) {
+  const json = JSON.stringify(document)
+  const chunk = new TextEncoder().encode(json.padEnd(Math.ceil(json.length / 4) * 4))
+  const data = new ArrayBuffer(chunk.length + 20)
+  new Uint32Array(data, 0, 5).set([0x46546c67, 2, data.byteLength, chunk.length, 0x4e4f534a])
+  new Uint8Array(data, 20).set(chunk)
+  return data
+}
+
+test('both glTF containers reject external buffers and images before loader creation', async () => {
+  const { inspectGltf } = await import('@/core/meshLoaders')
+  for (const uri of ['texture.png', 'https://invalid.example/foo.bin', 'blob:null/test', 'file:///data.bin']) {
+    for (const key of ['buffers', 'images']) {
+      const doc = { [key]: [{ uri }] }
+      expect(() => inspectGltf(JSON.stringify(doc))).toThrow(/External/)
+      expect(() => inspectGltf(binaryGltf(doc))).toThrow(/External/)
+    }
+  }
+  expect(() => inspectGltf(new ArrayBuffer(0))).toThrow(/binary/)
+  const embedded = binaryGltf({
+    buffers: [{ byteLength: 8 }], images: [{ uri: 'data:image/png;base64,AA==' }],
+    extensionsUsed: ['KHR_draco_mesh_compression'],
+  })
+  expect(inspectGltf(embedded)).toEqual(new Set(['KHR_draco_mesh_compression']))
+  new DataView(embedded).setUint32(12, 0xffffffff, true)
+  expect(() => inspectGltf(embedded)).toThrow(/Truncated/)
+})

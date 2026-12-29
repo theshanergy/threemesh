@@ -18,7 +18,7 @@ import { getViewportRenderer } from '@/utils/globals'
 import { IDENTITY_MAT4 } from './GroupOperations'
 import { genId } from '@/utils/id'
 import { formatLength } from '@/utils/math3d'
-import { UNIT_TO_INCHES } from '@/utils/units'
+import { readMesh } from './meshLoaders'
 import { buildExportGroup, type ExportTextureContext } from './modelMeshes'
 import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
 export { buildExportGroup, buildDefinitionGroup } from './modelMeshes'
@@ -559,57 +559,8 @@ interface ParsedForeignFile {
 	svg?: Omit<ParsedSVG, 'object'>
 }
 
-/** Prevent imported model files from causing background network requests. */
-function createLocalOnlyLoadingManager(): THREE.LoadingManager {
-	const manager = new THREE.LoadingManager()
-	manager.setURLModifier((url) => (/^(?:blob|data):/i.test(url) ? url : 'data:application/octet-stream;base64,'))
-	return manager
-}
-
-function assertGLTFResourcesAreEmbedded(text: string): void {
-	let document: unknown
-	try {
-		document = JSON.parse(text)
-	} catch {
-		throw new Error('glTF file is not valid JSON.')
-	}
-	if (typeof document !== 'object' || document === null) throw new Error('glTF file does not contain a JSON object.')
-	const gltf = document as { buffers?: Array<{ uri?: unknown }>; images?: Array<{ uri?: unknown }> }
-	const resources = [...(Array.isArray(gltf.buffers) ? gltf.buffers : []), ...(Array.isArray(gltf.images) ? gltf.images : [])]
-	if (resources.some((resource) => typeof resource?.uri === 'string' && !resource.uri.startsWith('data:'))) {
-		throw new Error('External glTF resources are blocked for privacy. Use a self-contained GLB or a glTF with embedded data URLs.')
-	}
-}
-
 async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 	const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
-	if (ext === 'stl') {
-		const { STLLoader } = await import('three/addons/loaders/STLLoader.js')
-		const geometry = new STLLoader().parse(await file.arrayBuffer())
-		return { object: new THREE.Mesh(geometry) }
-	}
-	if (ext === 'obj') {
-		const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
-		return { object: new OBJLoader().parse(await file.text()) }
-	}
-	if (ext === 'fbx') {
-		const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js')
-		return { object: new FBXLoader(createLocalOnlyLoadingManager()).parse(await file.arrayBuffer(), '') }
-	}
-	if (ext === 'glb' || ext === 'gltf') {
-		const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
-		const source = ext === 'gltf' ? await file.text() : await file.arrayBuffer()
-		if (typeof source === 'string') assertGLTFResourcesAreEmbedded(source)
-		const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-			new GLTFLoader(createLocalOnlyLoadingManager()).parse(source, '', resolve, reject)
-		})
-		// glTF world distances are meters. Apply the conversion outside the
-		// node hierarchy so translations and mesh positions scale together.
-		const root = new THREE.Group()
-		root.scale.setScalar(UNIT_TO_INCHES.m)
-		root.add(gltf.scene)
-		return { object: root }
-	}
 	if (ext === 'svg') {
 		const parsed = await parseSVG(await file.text())
 		return {
@@ -621,7 +572,7 @@ async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 			},
 		}
 	}
-	throw new Error(`Unsupported file type ".${ext}" — supported: STL, OBJ, FBX, glTF (.gltf/.glb), SVG.`)
+	return { object: await readMesh(file) }
 }
 
 /**
