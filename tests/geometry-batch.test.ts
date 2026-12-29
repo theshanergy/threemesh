@@ -89,6 +89,24 @@ test('clipboard paste transfers complete boundaries and undo preserves the origi
   expect(scene().model).toBe(model)
 })
 
+test('bulk reverse and deletion keep selection and normals consistent inside a group', () => {
+  const { model, id } = plate()
+  const group = makeGroup(model, [id])!
+  scene().loadModel(group.model)
+  scene().openEditContext(group.instanceId)
+  const geometry = () => scene().model.componentDefinitions[group.definitionId].geometry
+  const face = Object.values(geometry().faces)[0]
+  scene().reverseFacesAction([face.id, face.id, 'missing'])
+  face.normal.forEach((value, i) => expect(geometry().faces[face.id].normal[i]).toBeCloseTo(-value))
+  expect(geometry().faces[face.id].holes).toEqual(face.holes)
+  scene().pushToHistory('Reverse faces')
+  const [removed, kept] = Object.keys(geometry().edges)
+  scene().setSelection([face.id, removed, kept])
+  scene().removeEntitiesAction([removed])
+  expect(geometry().faces[face.id]).toBeUndefined()
+  expect(scene().selection.ids).toEqual([kept])
+})
+
 test('exploding duplicate wrappers keeps both children and their distinct transforms', () => {
   const { model, id } = plate()
   const group = makeGroup(model, [id])!

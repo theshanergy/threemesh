@@ -342,21 +342,25 @@ export function updateFaceNormal(model: SceneModel, faceId: string): SceneModel 
  * Reversing vertex order negates the normal, so we flip it directly.
  */
 export function reverseFace(model: SceneModel, faceId: string): SceneModel {
-  const face = model.faces[faceId]
-  if (!face) return model
-  const [nx, ny, nz] = face.normal
-  return {
-    ...model,
-    faces: {
-      ...model.faces,
-      [faceId]: {
-        ...face,
-        vertices: [...face.vertices].reverse(),
-        normal: [-nx, -ny, -nz],
-        reversed: !face.reversed,
-      },
-    },
+  return reverseFaces(model, [faceId])
+}
+
+/** A connected surface may contain thousands of selected triangles. */
+export function reverseFaces(model: SceneModel, ids: string[]): SceneModel {
+  let faces = model.faces
+  for (const id of ids) {
+    const face = model.faces[id]
+    if (!face || faces[id] !== face) continue
+    if (faces === model.faces) faces = { ...faces }
+    const [nx, ny, nz] = face.normal
+    faces[id] = {
+      ...face,
+      vertices: [...face.vertices].reverse(),
+      normal: [-nx, -ny, -nz],
+      reversed: !face.reversed,
+    }
   }
+  return faces === model.faces ? model : { ...model, faces }
 }
 
 // ─── Material Operations ──────────────────────────────────────────────────────

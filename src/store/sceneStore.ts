@@ -21,7 +21,7 @@ import {
   removeLayer,
   getOrCreateVertex,
   splitAllEdgesAtVertex,
-  reverseFace,
+  reverseFaces,
 } from '@/core/GeometryModel'
 import { runFaceDetection } from '@/core/FaceDetection'
 import { clearInferenceMemory } from '@/core/InferenceEngine'
@@ -369,11 +369,21 @@ export const useSceneStore = create<SceneState>()(
     },
 
     removeEntitiesAction(ids) {
+      if (!ids.length) return
       const state = get()
-      const newModel = withEditContext(state.model, state.editingPath, m => removeEntities(m, ids))
+      const [newModel, remaining] = withEditContextR(state.model, state.editingPath, m => {
+        const next = removeEntities(m, ids)
+        // Check the resulting focus model once per selected id. Deleting an
+        // edge may also have removed an incident face or orphaned vertex.
+        const selected = state.selection.ids.filter(id =>
+          next.faces[id] || next.edges[id] || next.vertices[id] || next.componentInstances[id] ||
+          next.annotations?.[id] || next.sectionPlanes?.[id] || next.guides?.[id],
+        )
+        return [next, selected]
+      })
       set({
         model: newModel,
-        selection: { ...state.selection, ids: state.selection.ids.filter(id => !ids.includes(id)) },
+        selection: { ...state.selection, ids: remaining },
         editingPath: validateEditingPath(newModel, state.editingPath),
         modelVersion: state.modelVersion + 1,
       })
@@ -425,13 +435,8 @@ export const useSceneStore = create<SceneState>()(
 
     reverseFacesAction(faceIds) {
       const state = get()
-      const newModel = withEditContext(state.model, state.editingPath, m => {
-        let model = m
-        for (const id of faceIds) {
-          model = reverseFace(model, id)
-        }
-        return model
-      })
+      const newModel = withEditContext(state.model, state.editingPath, m => reverseFaces(m, faceIds))
+      if (newModel === state.model) return
       set({ model: newModel, modelVersion: state.modelVersion + 1 })
     },
 
