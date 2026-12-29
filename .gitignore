@@ -47,3 +47,6 @@ coverage/
 
 # Netlify local state
 .netlify/
+
+# Local benchmark and profiling output
+.profiles/
