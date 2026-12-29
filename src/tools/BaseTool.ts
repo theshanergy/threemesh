@@ -11,7 +11,6 @@ import { useToolStore } from '@/store/toolStore'
 import { computeInference } from '@/core/InferenceEngine'
 import type { AxisLock } from '@/core/InferenceEngine'
 import { rayFromCamera, screenToNDC, worldToScreen } from '@/utils/math3d'
-import { cloneModel } from '@/core/GeometryModel'
 import { getFocusModel, withEditContext } from '@/core/EditContext'
 import type { ParsedMeasurement } from '@/utils/measurement'
 
@@ -23,8 +22,6 @@ export interface ToolPreviewAPI {
 	addTempPolygon(points: Vec3[], color?: number, opacity?: number): THREE.Mesh
 	addTempCircle(center: Vec3, radius: number, segments?: number, color?: number, normal?: Vec3): THREE.Line
 	addTempBox(min: Vec3, max: Vec3, color?: number): THREE.LineSegments
-	highlightFace(faceId: string, color?: number): void
-	resetFaceHighlight(faceId: string, model: SceneModel): void
 }
 
 /** Methods tools may call on the inference/overlay renderer. */
@@ -121,7 +118,7 @@ export abstract class BaseTool {
 	): boolean {
 		const store = useSceneStore.getState()
 		if (store.historyIndex !== expectedIndex || store.historyIndex < 1) return false
-		const base = cloneModel(store.history[store.historyIndex - 1].model)
+		const base = store.history[store.historyIndex - 1].model
 		// Route the recompute through the open edit context (identity at root).
 		let recomputed: SceneModel | null = null
 		const next = withEditContext(base, store.editingPath, m => {

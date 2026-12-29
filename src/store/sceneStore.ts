@@ -22,7 +22,6 @@ import {
   getOrCreateVertex,
   splitAllEdgesAtVertex,
   reverseFace,
-  cloneModel,
 } from '@/core/GeometryModel'
 import { runFaceDetection } from '@/core/FaceDetection'
 import { clearInferenceMemory } from '@/core/InferenceEngine'
@@ -36,19 +35,46 @@ import { sceneStorage, type ScenePersistedState } from '@/store/persistStorage'
 
 const MAX_HISTORY = 100
 
-/** Seed entry so history[0] is always the state before the first operation. */
-const createInitialHistoryEntry = (model: SceneModel): HistoryEntry => ({
+// Geometry operations return immutable roots and share unchanged dictionaries.
+// Keep those roots in history so a one-vertex edit doesn't also copy every
+// component, texture and scene. Selection ids belong to one edit context.
+interface SceneHistoryEntry extends HistoryEntry {
+  editingPath: string[]
+}
+
+const createInitialHistoryEntry = (model: SceneModel): SceneHistoryEntry => ({
   description: 'Initial',
-  model: cloneModel(model),
+  model,
   selection: { ids: [], mode: 'entity' },
+  editingPath: [],
 })
+
+function historyEntry(state: SceneState, description: string): SceneHistoryEntry {
+  return { description, model: state.model, selection: state.selection, editingPath: state.editingPath }
+}
+
+function restoreHistoryEntry(state: SceneState, historyIndex: number) {
+  const { model, selection, editingPath: recordedPath } = state.history[historyIndex]
+  const editingPath = validateEditingPath(model, state.editingPath)
+  // Preserve the current context when possible. Never restore ids recorded
+  // inside a different component, or on a path removed by this undo.
+  const sameContext = editingPath === state.editingPath &&
+    editingPath.length === recordedPath.length && editingPath.every((id, i) => id === recordedPath[i])
+  return {
+    model,
+    selection: sameContext ? selection : { ...selection, ids: [] },
+    historyIndex,
+    editingPath,
+    modelVersion: state.modelVersion + 1,
+  }
+}
 
 // ─── Store Shape ─────────────────────────────────────────────────────────────
 
 export interface SceneState {
   model: SceneModel
   selection: Selection
-  history: HistoryEntry[]
+  history: SceneHistoryEntry[]
   historyIndex: number
 
   // Version counter — increment whenever model changes so subscribers re-render
@@ -665,7 +691,7 @@ export const useSceneStore = create<SceneState>()(
     // ── Selection Actions ──
 
     setSelection(ids) {
-      set(state => ({ selection: { ...state.selection, ids } }))
+      set(state => ({ selection: { ...state.selection, ids: ids.slice() } }))
     },
 
     addToSelection(ids) {
@@ -697,14 +723,8 @@ export const useSceneStore = create<SceneState>()(
     // so history[historyIndex] always mirrors the current model.
     pushToHistory(description) {
       const state = get()
-      const entry: HistoryEntry = {
-        description,
-        model: cloneModel(state.model),
-        selection: { ...state.selection },
-      }
-
       const newHistory = state.history.slice(0, state.historyIndex + 1)
-      newHistory.push(entry)
+      newHistory.push(historyEntry(state, description))
 
       if (newHistory.length > MAX_HISTORY) newHistory.shift()
 
@@ -717,13 +737,8 @@ export const useSceneStore = create<SceneState>()(
     replaceTopHistoryEntry(description) {
       const state = get()
       if (state.historyIndex <= 0) return
-      const entry: HistoryEntry = {
-        description,
-        model: cloneModel(state.model),
-        selection: { ...state.selection },
-      }
-      const newHistory = state.history.slice()
-      newHistory[state.historyIndex] = entry
+      const newHistory = state.history.slice(0, state.historyIndex + 1)
+      newHistory[state.historyIndex] = historyEntry(state, description)
       set({ history: newHistory })
       useUIStore.getState().markUnsaved()
     },
@@ -732,21 +747,7 @@ export const useSceneStore = create<SceneState>()(
       const state = get()
       if (state.historyIndex <= 0) return
 
-      const newIndex = state.historyIndex - 1
-      const entry = state.history[newIndex]
-      const model = cloneModel(entry.model)
-      // Undo inside an edit context is allowed; if the undo removed part of
-      // the open path (e.g. the instance being edited), pop to the deepest
-      // still-valid level and drop the (now stale) recorded selection.
-      const editingPath = validateEditingPath(model, state.editingPath)
-      const pathBroken = editingPath !== state.editingPath
-      set({
-        model,
-        selection: pathBroken ? { ...entry.selection, ids: [] } : { ...entry.selection },
-        historyIndex: newIndex,
-        editingPath,
-        modelVersion: state.modelVersion + 1,
-      })
+      set(restoreHistoryEntry(state, state.historyIndex - 1))
       useUIStore.getState().markUnsaved()
     },
 
@@ -754,18 +755,7 @@ export const useSceneStore = create<SceneState>()(
       const state = get()
       if (state.historyIndex >= state.history.length - 1) return
 
-      const newIndex = state.historyIndex + 1
-      const entry = state.history[newIndex]
-      const model = cloneModel(entry.model)
-      const editingPath = validateEditingPath(model, state.editingPath)
-      const pathBroken = editingPath !== state.editingPath
-      set({
-        model,
-        selection: pathBroken ? { ...entry.selection, ids: [] } : { ...entry.selection },
-        historyIndex: newIndex,
-        editingPath,
-        modelVersion: state.modelVersion + 1,
-      })
+      set(restoreHistoryEntry(state, state.historyIndex + 1))
       useUIStore.getState().markUnsaved()
     },
 
@@ -780,7 +770,7 @@ export const useSceneStore = create<SceneState>()(
         history: [createInitialHistoryEntry(model)],
         historyIndex: 0,
         editingPath: [],
-        modelVersion: 0,
+        modelVersion: get().modelVersion + 1,
       })
     },
 
@@ -802,7 +792,7 @@ export const useSceneStore = create<SceneState>()(
         history: [createInitialHistoryEntry(model)],
         historyIndex: 0,
         editingPath: [],
-        modelVersion: 0,
+        modelVersion: get().modelVersion + 1,
       })
     },
   }
