@@ -18,7 +18,7 @@
  * definition's faces world-transformed by its instance matrix → three-bvh-csg
  * Brush/Evaluator (lazy-imported so the CSG library stays out of the main
  * chunk) → weld the result soup back into a fresh ComponentDefinition
- * (spatial-hash weld at 1e-4, per-triangle faces; coplanar-adjacent triangle
+ * (spatial-hash weld in normalized coordinates, per-triangle faces; coplanar-adjacent triangle
  * edges become soft+smooth "hidden diagonals", non-coplanar edges stay
  * visible, dihedral threshold = SoftenEdges.COPLANAR_EPS).
  *
@@ -41,11 +41,11 @@ import type {
 	ComponentInstance,
 	DefinitionGeometry,
 	Vertex,
-	Edge,
 	Face,
 	Vec3,
 } from '@/types'
 import { genId } from '@/utils/id'
+import { BoundsTree } from '@/core/BoundsTree'
 import { garbageCollectDefinitions } from '@/core/GeometryModel'
 import { getFaceTriangulation } from '@/core/FaceGeometry'
 import { IDENTITY_MAT4, getInstanceDefinition, instanceDisplayName } from '@/core/GroupOperations'
@@ -70,7 +70,13 @@ const RESULT_NAMES: Record<SolidOp, string> = {
 	intersect: 'Intersection',
 }
 
-const WELD_TOLERANCE = 1e-4
+// The clipped coordinates are in [-1, 1]. Allow eight Float32 epsilons
+// for roundoff without losing small features on physically small models.
+const WELD_TOLERANCE = 2 ** -20
+interface CsgFrame {
+	origin: THREE.Vector3
+	scale: number
+}
 
 // ─── Selection eligibility ───────────────────────────────────────────────────
 
@@ -120,31 +126,56 @@ export function checkSolidDefinition(def: ComponentDefinition): string | null {
 // ─── Model → CSG geometry ────────────────────────────────────────────────────
 
 /**
- * Triangulate a definition's faces into a world-space BufferGeometry
- * (positions only — the Evaluator is configured for position-only attributes),
- * transformed by the owning instance's matrix.
+ * The CSG evaluator interpolates vertex attributes as it splits triangles.
+ * Give each triangle three separate corners with the same material index so
+ * every fragment, including a new cut wall, retains its source face paint.
+ * A single shared material needs no extra attribute.
  */
-function instanceToCsgGeometry(def: ComponentDefinition, instance: ComponentInstance): THREE.BufferGeometry {
+function instanceToCsgGeometry(
+	def: ComponentDefinition,
+	instance: ComponentInstance,
+	{ origin, scale }: CsgFrame,
+	materials: ReadonlyMap<string | null, number>,
+): THREE.BufferGeometry | null {
 	const matrix = new THREE.Matrix4().fromArray(instance.transform)
+	const reflected = matrix.determinant() < 0
 	const v = new THREE.Vector3()
 	const coords: number[] = []
+	const paint: number[] | null = materials.size > 1 ? [] : null
 	for (const face of Object.values(def.geometry.faces)) {
-		if (face.vertices.length < 3) continue
-		// P0.4 hole support: shared triangulation excludes hole regions.
+		// Never silently drop a source face when preparing a solid.
 		let positions: Vec3[]
 		let indices: number[]
 		try {
 			;({ positions, indices } = getFaceTriangulation(def.geometry, face))
 		} catch {
-			continue
+			return null
 		}
-		for (const idx of indices) {
-			v.set(positions[idx][0], positions[idx][1], positions[idx][2]).applyMatrix4(matrix)
+		if (!indices.length) return null
+		const material = materials.get(face.materialId)!
+		for (let i = 0; i < indices.length; i++) {
+			// The transform is baked into positions, so restore the outward
+			// winding here before passing an identity-transform brush to CSG.
+			const idx = indices[reflected ? indices.length - 1 - i : i]
+			v.set(...positions[idx]).applyMatrix4(matrix).sub(origin).divideScalar(scale)
 			coords.push(v.x, v.y, v.z)
+			paint?.push(material)
 		}
 	}
+	// The output weld cannot recover an input edge whose ends already
+	// occupy one cell. With very different scales that can erase an entire
+	// operand while leaving a seemingly closed result for the other one.
+	const positions = new Float32Array(coords)
+	const sameCell = (i: number, j: number) =>
+		Math.round(positions[i] / WELD_TOLERANCE) === Math.round(positions[j] / WELD_TOLERANCE) &&
+		Math.round(positions[i + 1] / WELD_TOLERANCE) === Math.round(positions[j + 1] / WELD_TOLERANCE) &&
+		Math.round(positions[i + 2] / WELD_TOLERANCE) === Math.round(positions[j + 2] / WELD_TOLERANCE)
+	for (let i = 0; i < positions.length; i += 9) {
+		if (sameCell(i, i + 3) || sameCell(i + 3, i + 6) || sameCell(i + 6, i)) return null
+	}
 	const geometry = new THREE.BufferGeometry()
-	geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(coords), 3))
+	geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+	if (paint) geometry.setAttribute('paint', new THREE.BufferAttribute(new Float32Array(paint), 1))
 	return geometry
 }
 
@@ -152,26 +183,36 @@ function instanceToCsgGeometry(def: ComponentDefinition, instance: ComponentInst
 
 /**
  * Convert the CSG result triangle soup back into ThreeMesh definition
- * geometry: weld vertices (spatial hash, 1e-4 — the fileIO import pattern),
+ * geometry: weld vertices in the shared clipping frame, then emit
  * one Face per non-degenerate triangle, one Edge per undirected vertex pair.
  * Edges between coplanar triangles (dihedral ≤ COPLANAR_EPS) are marked
  * soft+smooth so triangulation diagonals stay invisible; real (non-coplanar)
  * seam edges stay hard/visible.
  */
-function csgGeometryToDefinitionGeometry(geometry: THREE.BufferGeometry, layerId: string): DefinitionGeometry | null {
+function csgGeometryToDefinitionGeometry(
+	geometry: THREE.BufferGeometry,
+	layerId: string,
+	{ origin, scale }: CsgFrame,
+	materials: readonly (string | null)[],
+): DefinitionGeometry | null | 'non-manifold' {
 	const pos = geometry.getAttribute('position')
 	if (!pos || pos.count < 3) return null
 	const index = geometry.index
+	const paint = geometry.getAttribute('paint')
 
+	// Work with short local indices while welding and repairing topology.
+	// Only a successful result needs permanent document ids.
 	const vertices: Record<string, Vertex> = {}
 	const faces: Record<string, Face> = {}
 	const vertexByKey = new Map<string, string>()
+	const welded = new Array<string>(pos.count)
+	let faceCount = 0
 
 	const getVertexId = (x: number, y: number, z: number): string => {
 		const key = `${Math.round(x / WELD_TOLERANCE)},${Math.round(y / WELD_TOLERANCE)},${Math.round(z / WELD_TOLERANCE)}`
 		const existing = vertexByKey.get(key)
 		if (existing) return existing
-		const id = genId()
+		const id = String(vertexByKey.size)
 		vertices[id] = { id, x, y, z }
 		vertexByKey.set(key, id)
 		return id
@@ -192,25 +233,27 @@ function csgGeometryToDefinitionGeometry(geometry: THREE.BufferGeometry, layerId
 		pa.fromBufferAttribute(pos, i0)
 		pb.fromBufferAttribute(pos, i1)
 		pc.fromBufferAttribute(pos, i2)
-		const va = getVertexId(pa.x, pa.y, pa.z)
-		const vb = getVertexId(pb.x, pb.y, pb.z)
-		const vc = getVertexId(pc.x, pc.y, pc.z)
+		const va = welded[i0] ??= getVertexId(pa.x, pa.y, pa.z)
+		const vb = welded[i1] ??= getVertexId(pb.x, pb.y, pb.z)
+		const vc = welded[i2] ??= getVertexId(pc.x, pc.y, pc.z)
 		if (va === vb || vb === vc || vc === va) continue // degenerate after welding
 		n.crossVectors(ab.subVectors(pb, pa), ac.subVectors(pc, pa))
-		if (n.lengthSq() < 1e-12) continue
+		// Squared cross-product magnitude has units of length to the fourth.
+		// A larger area threshold deletes thin, valid fragments of a cut.
+		if (n.lengthSq() < WELD_TOLERANCE ** 4) continue
 		n.normalize()
-		const id = genId()
+		const id = String(faceCount++)
 		faces[id] = {
 			id,
 			vertices: [va, vb, vc],
 			normal: [n.x, n.y, n.z],
-			materialId: null,
+			materialId: materials[paint ? Math.round(paint.getX(i0)) : 0],
 			layerId,
 			hidden: false,
 			reversed: false,
 		}
 	}
-	if (Object.keys(faces).length === 0) return null
+	if (!faceCount) return null
 
 	// Heal T-junctions: CSG clipping leaves vertices that lie mid-edge of a
 	// neighboring triangle (the neighbor was split, this one was not), which
@@ -218,26 +261,41 @@ function csgGeometryToDefinitionGeometry(geometry: THREE.BufferGeometry, layerId
 	// Insert such vertices into the face loops (splitEdgeAtVertex pattern) so
 	// boundary pairs match up again — then the result passes the same solid
 	// check the inputs must pass and can feed a follow-up solid operation.
-	healTJunctions(vertices, faces)
+	const edgeFaces = healTJunctions(vertices, faces)
+	for (const ids of edgeFaces.values()) {
+		if (ids.length !== 2 || ids[0] === ids[1]) return 'non-manifold'
+	}
+
+	// The records above are private to this conversion. Restore world
+	// coordinates and remap all references once before publishing them.
+	const result: DefinitionGeometry = { vertices: {}, edges: {}, faces: {}, instances: {} }
+	for (const vertex of Object.values(vertices)) {
+		vertex.id = genId()
+		vertex.x = vertex.x * scale + origin.x
+		vertex.y = vertex.y * scale + origin.y
+		vertex.z = vertex.z * scale + origin.z
+		result.vertices[vertex.id] = vertex
+	}
+	for (const face of Object.values(faces)) {
+		face.id = genId()
+		for (let i = 0; i < face.vertices.length; i++) face.vertices[i] = vertices[face.vertices[i]].id
+		result.faces[face.id] = face
+	}
 
 	// Edges: one per undirected pair; coplanar-adjacent pairs → soft+smooth
 	// (hidden triangulation diagonals), everything else a hard visible edge.
-	const geo = { vertices, edges: {} as Record<string, Edge>, faces }
-	const edgeFaces = buildEdgeFaceMap(geo)
-	const edges: Record<string, Edge> = {}
 	for (const [key, faceIds] of edgeFaces) {
-		const [v1, v2] = key.split('|')
-		let soften = false
-		if (faceIds.length === 2) {
-			const f1 = faces[faceIds[0]]
-			const f2 = faces[faceIds[1]]
-			soften = dihedralBetween(f1.normal as Vec3, f2.normal as Vec3) <= COPLANAR_EPS
-		}
+		const split = key.indexOf('|')
+		const v1 = vertices[key.slice(0, split)].id
+		const v2 = vertices[key.slice(split + 1)].id
+		const f1 = faces[faceIds[0]]
+		const f2 = faces[faceIds[1]]
+		const soften = dihedralBetween(f1.normal, f2.normal) <= COPLANAR_EPS
 		const id = genId()
-		edges[id] = { id, v1, v2, soft: soften, smooth: soften, layerId, hidden: false }
+		result.edges[id] = { id, v1, v2, soft: soften, smooth: soften, layerId, hidden: false }
 	}
 
-	return { vertices, edges, faces, instances: {} }
+	return result
 }
 
 /**
@@ -245,18 +303,20 @@ function csgGeometryToDefinitionGeometry(geometry: THREE.BufferGeometry, layerId
  * vertex pair NOT shared by exactly two faces, find welded vertices lying
  * strictly between its endpoints and insert them (ordered along the segment)
  * into the loops of every face using that pair. Runs a few passes until
- * stable (an inserted vertex can expose another mismatched pair). Targeted at
- * mismatched pairs only, so the O(bad-edges × V) scan stays small.
+ * stable (an inserted vertex can expose another mismatched pair). Only the
+ * face loops change, so the same vertex index serves every pass.
  */
-function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, Face>): void {
-	const EPS = 1e-4
-	const vertList = Object.values(vertices)
+function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, Face>): Map<string, string[]> {
+	const EPS = WELD_TOLERANCE
+	const tree = new BoundsTree(Object.values(vertices), v => [[v.x, v.y, v.z]])
+	const box = new THREE.Box3()
 	for (let pass = 0; pass < 8; pass++) {
 		const edgeFaces = buildEdgeFaceMap({ vertices, edges: {}, faces })
 		let changed = false
 		for (const [key, faceIds] of edgeFaces) {
 			if (faceIds.length === 2) continue
-			const [va, vb] = key.split('|')
+			const split = key.indexOf('|')
+			const va = key.slice(0, split), vb = key.slice(split + 1)
 			const a = vertices[va]
 			const b = vertices[vb]
 			if (!a || !b) continue
@@ -267,10 +327,13 @@ function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, 
 			if (lenSq < EPS * EPS) continue
 			// Welded vertices strictly between a and b, ordered by t along ab.
 			const onSeg: Array<{ id: string; t: number }> = []
-			for (const v of vertList) {
+			box.min.set(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.min(a.z, b.z))
+			box.max.set(Math.max(a.x, b.x), Math.max(a.y, b.y), Math.max(a.z, b.z))
+			box.expandByScalar(EPS)
+			for (const v of tree.query(node => node.intersectsBox(box))) {
 				if (v.id === va || v.id === vb) continue
 				const t = ((v.x - a.x) * dx + (v.y - a.y) * dy + (v.z - a.z) * dz) / lenSq
-				if (t <= EPS || t >= 1 - EPS) continue
+				if (t <= 0 || t >= 1) continue
 				const px = a.x + dx * t - v.x
 				const py = a.y + dy * t - v.y
 				const pz = a.z + dz * t - v.z
@@ -301,8 +364,10 @@ function healTJunctions(vertices: Record<string, Vertex>, faces: Record<string, 
 				}
 			}
 		}
-		if (!changed) return
+		// Reuse the stable adjacency map to build the result edges.
+		if (!changed) return edgeFaces
 	}
+	return buildEdgeFaceMap({ vertices, edges: {}, faces })
 }
 
 // ─── The operation ───────────────────────────────────────────────────────────
@@ -329,20 +394,42 @@ export async function performSolidOperation(
 	const defB = getInstanceDefinition(model, instB)
 	if (!defA || !defB) return 'Select exactly two solid groups/components.'
 
+	const materials = new Map<string | null, number>()
+	const bounds = new THREE.Box3()
+	const point = new THREE.Vector3()
 	for (const [inst, def] of [
 		[instA, defA],
 		[instB, defB],
 	] as const) {
 		const reason = checkSolidDefinition(def)
 		if (reason) return `"${instanceDisplayName(model, inst)}" is not a solid (${reason}).`
+		const matrix = new THREE.Matrix4().fromArray(inst.transform)
+		if (!matrix.determinant()) return 'A solid has a collapsed transform. Both inputs were kept.'
+		for (const vertex of Object.values(def.geometry.vertices)) {
+			bounds.expandByPoint(point.copy(vertex).applyMatrix4(matrix))
+		}
+		for (const face of Object.values(def.geometry.faces)) {
+			if (!materials.has(face.materialId)) materials.set(face.materialId, materials.size)
+		}
 	}
 
 	// Lazy-import the CSG library (keeps ~150 kB out of the main chunk; same
 	// pattern as the exporters and the 3D-text font).
 	const { Brush, Evaluator, ADDITION, SUBTRACTION, INTERSECTION } = await import('three-bvh-csg')
 
-	const geomA = instanceToCsgGeometry(defA, instA)
-	const geomB = instanceToCsgGeometry(defB, instB)
+	// Center both operands before conversion to Float32. A power-of-two
+	// scale gives a common tolerance across units without additional rounding.
+	const size = bounds.getSize(point)
+	const scale = 2 ** Math.floor(Math.log2(Math.max(size.x, size.y, size.z)))
+	if (!Number.isFinite(scale) || scale <= 0) return 'The solids have invalid bounds.'
+	const frame = { origin: bounds.getCenter(new THREE.Vector3()), scale }
+	const geomA = instanceToCsgGeometry(defA, instA, frame, materials)
+	const geomB = instanceToCsgGeometry(defB, instB, frame, materials)
+	if (!geomA || !geomB) {
+		geomA?.dispose()
+		geomB?.dispose()
+		return 'A face is degenerate or too small at this scale. Both inputs were kept.'
+	}
 	try {
 		const brushA = new Brush(geomA)
 		const brushB = new Brush(geomB)
@@ -350,20 +437,32 @@ export async function performSolidOperation(
 		brushB.updateMatrixWorld()
 
 		const evaluator = new Evaluator()
-		evaluator.attributes = ['position']
+		evaluator.attributes = materials.size > 1 ? ['position', 'paint'] : ['position']
 		evaluator.useGroups = false
 
-		// Operation mapping — see the module doc comment. Subtract/Trim compute
-		// B − A (first selected = cutter, SketchUp semantics).
-		const resultBrush =
-			op === 'union'
+		// Subtract and Trim compute B − A. Paint follows the original
+		// surfaces, including the cutter faces exposed by subtraction.
+		const palette = [...materials.keys()]
+		const evaluate = () => {
+			const result = op === 'union'
 				? evaluator.evaluate(brushA, brushB, ADDITION)
 				: op === 'intersect'
 					? evaluator.evaluate(brushA, brushB, INTERSECTION)
 					: evaluator.evaluate(brushB, brushA, SUBTRACTION)
-
-		const resultGeo = csgGeometryToDefinitionGeometry(resultBrush.geometry, instB.layerId)
-		resultBrush.geometry.dispose()
+			try {
+				return csgGeometryToDefinitionGeometry(result.geometry, instB.layerId, frame, palette)
+			} finally {
+				result.geometry.dispose()
+			}
+		}
+		let resultGeo = evaluate()
+		// Constrained Delaunay clipping recovers some failed splits. It
+		// costs more and can fail on different surfaces, so retry selectively.
+		if (resultGeo === 'non-manifold' && 'useCDTClipping' in evaluator) {
+			evaluator.useCDTClipping = true
+			resultGeo = evaluate()
+		}
+		if (resultGeo === 'non-manifold') return 'The result would not be a closed solid. Both inputs were kept.'
 		if (!resultGeo) return 'The result is empty — the solids may not overlap. Operation cancelled.'
 
 		// Build the result definition + identity-transform instance (geometry is
@@ -426,7 +525,13 @@ export async function runSolidTool(op: SolidOp): Promise<void> {
 		setStatus(`${label}: Selection must be exactly two solid groups/components.`)
 		return
 	}
-	const result = await performSolidOperation(s.model, pair[0], pair[1], op)
+	let result: SolidToolResult | string
+	try {
+		result = await performSolidOperation(s.model, pair[0], pair[1], op)
+	} catch (error) {
+		console.warn('Solid operation failed', error)
+		result = 'The operation failed. Both inputs were kept.'
+	}
 	if (!isSceneCurrent(s)) {
 		setStatus(`${label}: Model or editing context changed. Try the operation again.`)
 		return
