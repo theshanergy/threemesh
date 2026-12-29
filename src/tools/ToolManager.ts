@@ -558,9 +558,10 @@ export class ToolManager {
         return
       }
       // Non-printable keys (arrows, etc.) fall through to normal handling
-    } else if (toolStore.measurementEditable && /^[0-9.\-]$/.test(measurementKey)) {
+    } else if (!e.altKey && /^[0-9.\-]$/.test(measurementKey) &&
+      (toolStore.measurementEditable || this.activeTool?.canReapplyMeasurement())) {
       // Empty buffer: only measurement-starter characters begin VCB entry —
-      // and only while the active operation can accept a value. Letters remain
+      // while drawing or correcting the most recent operation. Letters remain
       // tool shortcuts ('m' = Move tool; '3m' = 3 meters).
       e.preventDefault()
       toolStore.setMeasurementBuffer(measurementKey)

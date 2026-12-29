@@ -29,6 +29,10 @@ export class CircleTool extends BaseTool {
   private plane: DrawingPlane | null = null
   private lastCommit: CircleCommit | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     super.deactivate()
     this.center = null
@@ -67,6 +71,8 @@ export class CircleTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (!this.center) {
+      this.lastCommit = null
+      this.tool.setMeasurement('', true)
       this.center = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       useToolStore.getState().setStatusText('Circle: Click to set radius.')
@@ -102,6 +108,7 @@ export class CircleTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.center = null
       this.plane = null
       this.ctx.sceneSync.clearTemp()

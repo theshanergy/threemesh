@@ -45,6 +45,10 @@ export class RotatedRectangleTool extends BaseTool {
   private lastWidth = 0
   private lastCommit: RotRectCommit | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     super.deactivate()
     this.reset()
@@ -139,6 +143,7 @@ export class RotatedRectangleTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (this.phase === 'first') {
+      this.lastCommit = null
       this.pointA = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       this.phase = 'second'
@@ -150,6 +155,7 @@ export class RotatedRectangleTool extends BaseTool {
       if (Math.hypot(bu - au, bv - av) < 1e-4) return
       this.pointB = b
       this.phase = 'width'
+      this.tool.setMeasurement('', true)
       useToolStore.getState().setStatusText('Rotated Rectangle: Click to set the width.')
     } else if (this.phase === 'width' && this.plane && this.pointA && this.pointB) {
       const w = this.widthTo(projectToDrawingPlane(this.plane, inference.position))
@@ -196,7 +202,7 @@ export class RotatedRectangleTool extends BaseTool {
       const s = len / d
       this.pointB = fromPlaneCoords(this.plane, au + (u - au) * s, av + (v - av) * s)
       this.phase = 'width'
-      useToolStore.getState().setMeasurement(formatLength(Math.abs(len)))
+      useToolStore.getState().setMeasurement(formatLength(Math.abs(len)), true)
       useToolStore.getState().setStatusText('Rotated Rectangle: Click to set the width.')
       return true
     }
@@ -232,6 +238,7 @@ export class RotatedRectangleTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.reset()
       this.ctx.sceneSync.clearTemp()
       this.ctx.inferenceRenderer.clear()

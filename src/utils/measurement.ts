@@ -38,6 +38,12 @@ interface ScalarResult {
 	explicitUnit: boolean
 }
 
+/** Recover a plain, unitless input for angles and scale factors. The length
+ * parser uses the active length unit even when the text contains no suffix. */
+export function unitlessValue(inches: number): number {
+	return inches / UNIT_TO_INCHES[plainNumberUnit(getCurrentUnits())]
+}
+
 /** Parse a plain (unsigned) decimal number. Returns NaN on failure. */
 function parseDecimal(s: string): number {
 	if (!/^(\d+\.?\d*|\.\d+)$/.test(s)) return NaN
@@ -142,21 +148,21 @@ export function parseMeasurement(raw: string): ParsedMeasurement | null {
 	const seg = s.match(/^(\d+)\s*s$/i)
 	if (seg) {
 		const n = parseInt(seg[1], 10)
-		return n > 0 ? { kind: 'segments', n } : null
+		return Number.isSafeInteger(n) && n > 0 ? { kind: 'segments', n } : null
 	}
 
 	// Repeat: 5x or 5*
 	const rep = s.match(/^(\d+)\s*[x*]$/i)
 	if (rep) {
 		const n = parseInt(rep[1], 10)
-		return n > 0 ? { kind: 'repeat', n } : null
+		return Number.isSafeInteger(n) && n > 0 ? { kind: 'repeat', n } : null
 	}
 
 	// Divide: 5/ (trailing slash, nothing after — distinct from fractions)
 	const div = s.match(/^(\d+)\s*\/$/)
 	if (div) {
 		const n = parseInt(div[1], 10)
-		return n > 0 ? { kind: 'divide', n } : null
+		return Number.isSafeInteger(n) && n > 0 ? { kind: 'divide', n } : null
 	}
 
 	// Pair `3,4` / `3';2'` or triple `1,2,3` — separator is comma or semicolon
@@ -164,7 +170,7 @@ export function parseMeasurement(raw: string): ParsedMeasurement | null {
 		const parts = s.split(/[,;]/)
 		if (parts.length !== 2 && parts.length !== 3) return null
 		const scalars = parts.map(parseScalarLength)
-		if (scalars.some(p => p === null)) return null
+		if (scalars.some(p => p === null || !Number.isFinite(p.value))) return null
 		const explicitUnit = scalars.some(p => p!.explicitUnit)
 		if (parts.length === 2) {
 			return { kind: 'pair', a: scalars[0]!.value, b: scalars[1]!.value, explicitUnit }
@@ -173,6 +179,6 @@ export function parseMeasurement(raw: string): ParsedMeasurement | null {
 	}
 
 	const scalar = parseScalarLength(s)
-	if (!scalar) return null
+	if (!scalar || !Number.isFinite(scalar.value)) return null
 	return { kind: 'length', value: scalar.value, explicitUnit: scalar.explicitUnit }
 }

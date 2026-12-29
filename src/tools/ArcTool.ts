@@ -3,7 +3,7 @@ import { BaseTool } from './BaseTool'
 import type { ParsedMeasurement } from '@/utils/measurement'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
-import { vec3Distance, vec3Dot, formatLength, rayPlaneIntersect } from '@/utils/math3d'
+import { vec3Add, vec3Distance, vec3Dot, vec3Scale, vec3Sub, formatLength, rayPlaneIntersect } from '@/utils/math3d'
 import { commitChain } from '@/core/CommitGeometry'
 import {
   drawingPlaneFromInference,
@@ -47,6 +47,10 @@ export class ArcTool extends BaseTool {
     sagittaSign: number
     historyRevision: number
   } | null = null
+
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
 
   deactivate(): void {
     super.deactivate()
@@ -107,6 +111,7 @@ export class ArcTool extends BaseTool {
 
     if (this.phase === 'end' && this.startPoint && this.plane) {
       const current = projectToDrawingPlane(this.plane, inference.position)
+      this.endPoint = current
       this.ctx.sceneSync.addTempLine(this.startPoint, current, 0x888888)
       this.ctx.sceneSync.addTempPoint(this.startPoint, 0x00cc44)
       useToolStore.getState().setMeasurement(formatLength(vec3Distance(this.startPoint, current)), true)
@@ -136,6 +141,7 @@ export class ArcTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (this.phase === 'start') {
+      this.lastCommit = null
       this.startPoint = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       this.phase = 'end'
@@ -145,6 +151,7 @@ export class ArcTool extends BaseTool {
       if (vec3Distance(this.startPoint, end) < 1e-4) return
       this.endPoint = end
       this.phase = 'bulge'
+      this.tool.setMeasurement('', true)
       useToolStore.getState().setStatusText('2 Point Arc: Click to set arc bulge.')
     }
   }
@@ -280,6 +287,16 @@ export class ArcTool extends BaseTool {
 
   applyMeasurement(parsed: ParsedMeasurement): boolean {
     if (parsed.kind !== 'length') return false
+    if (this.phase === 'end' && this.startPoint && this.endPoint) {
+      const length = vec3Distance(this.startPoint, this.endPoint)
+      if (length < 1e-4 || Math.abs(parsed.value) < 1e-4) return false
+      const chord = vec3Sub(this.endPoint, this.startPoint)
+      this.endPoint = vec3Add(this.startPoint, vec3Scale(chord, parsed.value / length))
+      this.phase = 'bulge'
+      this.tool.setMeasurement('', true)
+      this.tool.setStatusText('2 Point Arc: Click to set arc bulge.')
+      return true
+    }
     // Negative radius flips the bulge to the other side of the chord
     const radius = Math.abs(parsed.value)
     const flip = parsed.value < 0 ? -1 : 1
@@ -315,6 +332,7 @@ export class ArcTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.reset()
       this.ctx.sceneSync.clearTemp()
       this.ctx.inferenceRenderer.clear()

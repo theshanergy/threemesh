@@ -66,6 +66,10 @@ export class OffsetTool extends SnapshotBasedTool {
 	/** Params retained after a commit so a typed distance can re-apply it. */
 	private lastCommit: { faceId: string; sign: number; historyRevision: number } | null = null
 
+	canReapplyMeasurement(): boolean {
+		return this.canReapply(this.lastCommit?.historyRevision)
+	}
+
 	deactivate(): void {
 		if (this.state.phase === 'active') this.cancel()
 		this.lastCommit = null
@@ -159,6 +163,8 @@ export class OffsetTool extends SnapshotBasedTool {
 
 		const pts = getFaceVertexPositions(model, face) as Vec3[]
 		this.saveSnapshot()
+		this.lastCommit = null
+		this.tool.setMeasurement('', true)
 		this.lastDistance = 0
 
 		this.state = {
@@ -192,6 +198,7 @@ export class OffsetTool extends SnapshotBasedTool {
 	}
 
 	private cancel(): void {
+		this.lastCommit = null
 		this.restoreSnapshot()
 		this.resetState()
 	}

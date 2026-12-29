@@ -101,6 +101,18 @@ export abstract class BaseTool {
 		return false
 	}
 
+	/** Accept numeric corrections after an operation, without taking over
+	 * the idle numpad view shortcuts. Tools opt in with their commit record. */
+	canReapplyMeasurement(): boolean {
+		return false
+	}
+
+	protected canReapply(expectedRevision: number | undefined): boolean {
+		const store = this.scene
+		return store.historyRevision === expectedRevision && store.historyIndex >= 1 &&
+			store.model === store.history[store.historyIndex].model
+	}
+
 	/**
 	 * Re-apply a just-committed operation with an exact typed value.
 	 *
@@ -113,9 +125,8 @@ export abstract class BaseTool {
 		description: string,
 		recompute: (baseModel: SceneModel) => SceneModel | null,
 	): boolean {
-		const store = useSceneStore.getState()
-		if (store.historyRevision !== expectedRevision || store.historyIndex < 1) return false
-		if (store.model !== store.history[store.historyIndex].model) return false
+		if (!this.canReapply(expectedRevision)) return false
+		const store = this.scene
 		const base = store.history[store.historyIndex - 1].model
 		// Route the recompute through the open edit context (identity at root).
 		let recomputed: SceneModel | null = null
@@ -123,8 +134,7 @@ export abstract class BaseTool {
 			recomputed = recompute(m)
 			return recomputed ?? m
 		})
-		if (!recomputed) return false
-		store.applyModel(next)
+		if (!recomputed || !store.applyModel(next)) return false
 		store.replaceTopHistoryEntry(description)
 		return true
 	}

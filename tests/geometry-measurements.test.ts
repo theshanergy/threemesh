@@ -1,0 +1,163 @@
+import { OrthographicCamera } from 'three'
+import { afterEach, beforeAll, expect, test, vi } from 'vitest'
+import { commitLoop } from '@/core/CommitGeometry'
+import { createEmptyModel } from '@/core/GeometryModel'
+import { getFaceArea } from '@/core/FaceGeometry'
+import { sceneStorage } from '@/store/persistStorage'
+import { useSceneStore } from '@/store/sceneStore'
+import { useToolStore } from '@/store/toolStore'
+import type { ToolContext } from '@/tools/BaseTool'
+import { ToolManager } from '@/tools/ToolManager'
+import type { ToolId } from '@/types'
+import { worldToScreen } from '@/utils/math3d'
+import { parseMeasurement } from '@/utils/measurement'
+
+const scene = useSceneStore.getState
+const tool = useToolStore.getState
+const units = { system: 'metric', lengthUnit: 'mm', precision: 2 } as const
+const base = commitLoop({ ...createEmptyModel(), units }, [[0,0,0],[0,0,5],[10,0,5],[10,0,0]])
+let manager: ToolManager
+
+beforeAll(async () => {
+  if (!useSceneStore.persist.hasHydrated()) {
+    await new Promise<void>(resolve => {
+      const off = useSceneStore.persist.onFinishHydration(() => { off(); resolve() })
+    })
+  }
+})
+
+afterEach(async () => {
+  manager?.dispose()
+  vi.unstubAllGlobals()
+  await sceneStorage.removeItem('threemesh-scene')
+})
+
+function activate(id: ToolId, model = base.model) {
+  scene().loadModel(model)
+  scene().setSelection(Object.keys(model.faces))
+  const camera = new OrthographicCamera(-20,20,20,-20,0.1,100)
+  camera.position.set(5,30,5)
+  camera.up.set(0,0,-1)
+  camera.lookAt(5,0,5)
+  camera.updateMatrixWorld()
+  const setView = vi.fn()
+  const addTempPolygon = vi.fn()
+  vi.stubGlobal('__viewportRenderer', { setView })
+  manager = new ToolManager()
+  manager.setContext({
+    camera,
+    canvas: { getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    getCanvasSize: () => ({ width: 800, height: 800 }),
+    isPointInsideEditBoundary: () => true,
+    sceneSync: { clearTemp() {}, addTempPolygon, addTempPoint() {}, addTempLine() {}, addTempBox() {} },
+    inferenceRenderer: { clear() {}, render() {} },
+  } as unknown as ToolContext)
+  manager.setActiveTool(id)
+  const at = (x: number, z: number, ctrlKey = false) => {
+    const [clientX, clientY] = worldToScreen([x,0,z], camera, 800, 800)
+    return { button: 0, pointerId: 1, clientX, clientY, ctrlKey } as PointerEvent
+  }
+  return { at, setView, addTempPolygon }
+}
+
+function key(key: string, code = '', ctrlKey = false) {
+  manager.handleKeyDown({ key, code, ctrlKey, preventDefault() {} } as KeyboardEvent)
+}
+
+function type(value: string) {
+  for (const digit of value) key(digit)
+  expect(tool().measurementBuffer).toBe(value)
+  key('Enter')
+  expect(tool().measurementBuffer).toBe('')
+}
+
+test('tool corrections replace one entry and preserve unit letters, Escape and camera shortcuts', () => {
+  const { at, setView } = activate('rectangle', { ...createEmptyModel(), units })
+  manager.handlePointerDown(at(0, 0))
+  key('End', 'Numpad1')
+  expect(tool().measurementBuffer).toBe('1')
+  expect(setView).not.toHaveBeenCalled()
+  key('Escape')
+  type('254,127')
+  const area = () => getFaceArea(scene().model, Object.values(scene().model.faces)[0])
+  expect(area()).toBeCloseTo(50)
+  key('End', 'Numpad1')
+  expect(setView).toHaveBeenCalledWith('top')
+  type('50.8mm,3"')
+  expect(area()).toBeCloseTo(6)
+  type('4",2"')
+  expect(area()).toBeCloseTo(8)
+  expect(scene().historyIndex).toBe(1)
+  key('z', 'KeyZ', true)
+  key('y', 'KeyY', true)
+  key('3')
+  expect(tool().measurementBuffer).toBe('')
+  key('m')
+  expect(tool().activeTool).toBe('move')
+})
+
+test('metric models accept degree angles on click and after committing', () => {
+  const { at } = activate('rotate')
+  manager.handlePointerDown(at(0,0))
+  manager.handlePointerDown(at(10,0))
+  type('90')
+  const vertex = () => scene().model.vertices[base.vertexIds[3]]
+  expect(vertex().x).toBeCloseTo(0)
+  expect(vertex().z).toBeCloseTo(-10)
+  type('180')
+  expect(vertex().x).toBeCloseTo(-10)
+  expect(vertex().z).toBeCloseTo(0)
+  expect(scene().historyIndex).toBe(1)
+})
+
+test('metric scale factors stay unitless and explicit dimensions use physical units', () => {
+  const { at } = activate('scale')
+  manager.handlePointerDown(at(10,2.5))
+  const vertex = () => scene().model.vertices[base.vertexIds[2]]
+  type('2')
+  expect(vertex().x).toBeCloseTo(20)
+  expect(vertex().z).toBeCloseTo(5)
+  type('1.5,2')
+  expect(vertex().x).toBeCloseTo(15)
+  // The opposite face grip remains anchored at z=2.5.
+  expect(vertex().z).toBeCloseTo(7.5)
+  type('3,2,4')
+  expect(vertex().x).toBeCloseTo(30)
+  expect(vertex().z).toBeCloseTo(12.5)
+  type('127mm')
+  expect(vertex().x).toBeCloseTo(5)
+  expect(vertex().z).toBeCloseTo(5)
+  expect(scene().historyIndex).toBe(1)
+})
+
+test('a typed polygon accepts corrections to both segment count and radius', () => {
+  const { at } = activate('polygon', createEmptyModel())
+  manager.handlePointerDown(at(0, 0))
+  type('64s')
+  type('8')
+  expect(Object.keys(scene().model.edges)).toHaveLength(64)
+  type('4s')
+  type('2')
+  expect(Object.keys(scene().model.edges)).toHaveLength(4)
+  expect(getFaceArea(scene().model, Object.values(scene().model.faces)[0])).toBeCloseTo(8)
+  expect(scene().historyIndex).toBe(1)
+  key('Escape')
+  key('1')
+  expect(tool().measurementBuffer).toBe('')
+})
+
+test('an arc accepts chord and radius before and after closure', () => {
+  const { at } = activate('arc', createEmptyModel())
+  manager.handlePointerDown(at(0,0))
+  manager.handlePointerMove(at(5,0))
+  type('8')
+  type('4')
+  expect(Object.values(scene().model.vertices).some(v => Math.abs(v.x - 8) < 1e-6)).toBe(true)
+  type('10')
+  expect(scene().historyIndex).toBe(1)
+})
+
+test('measurements reject non-finite numbers and unsafe counts', () => {
+  const overflow = '9'.repeat(400)
+  for (const suffix of ['', 'mm', ',1', 's', 'x', '/']) expect(parseMeasurement(overflow + suffix)).toBeNull()
+})

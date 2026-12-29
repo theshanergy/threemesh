@@ -40,6 +40,10 @@ export class MoveTool extends SnapshotBasedTool {
   /** Params retained after a copy-move commit for typed distances and Nx / N/ arrays. */
   private lastCopyCommit: { ids: string[]; delta: Vec3; historyRevision: number } | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision ?? this.lastCopyCommit?.historyRevision)
+  }
+
   deactivate(): void {
     // Tool switch mid-drag cancels rather than committing half a move.
     if (this.state.isActive) {
@@ -69,6 +73,9 @@ export class MoveTool extends SnapshotBasedTool {
     }
 
     this.moveIds = [...ids]
+    this.lastCommit = null
+    this.lastCopyCommit = null
+    this.lastDir = null
     this.copyMode = e.ctrlKey
     this.state.isActive = true
     this.state.startPoint = inference.position
@@ -108,7 +115,7 @@ export class MoveTool extends SnapshotBasedTool {
     if (!this.state.isActive) return
 
     // Only record history if the drag actually moved something
-    if (this.lastDist > 1e-6 && this.lastDelta) {
+    if (this.modelSnapshot && this.lastDist > 1e-6 && this.lastDelta) {
       if (this.copyMode) {
         this.scene.pushToHistory('Copy')
         // Selection follows the copy (SketchUp behavior)
@@ -150,6 +157,10 @@ export class MoveTool extends SnapshotBasedTool {
       return
     }
     super.onKeyDown(e)
+    if (e.key === 'Escape') {
+      this.lastCommit = null
+      this.lastCopyCommit = null
+    }
     if (e.key === 'Escape' && this.state.isActive) {
       this.restoreSnapshot()
       this.clearSnapshot()

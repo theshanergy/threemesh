@@ -13,7 +13,7 @@ import {
 } from '@/utils/math3d'
 import { rotateSelection, copyRotateSelection } from '@/core/Operations'
 import { raycastModel } from '@/core/InferenceEngine'
-import type { ParsedMeasurement } from '@/utils/measurement'
+import { unitlessValue, type ParsedMeasurement } from '@/utils/measurement'
 
 type Phase = 'center' | 'startAngle' | 'endAngle'
 
@@ -45,6 +45,10 @@ export class RotateTool extends SnapshotBasedTool {
   private lastCommit: { ids: string[]; center: Vec3; axis: Vec3; historyRevision: number } | null = null
   /** Params retained after a copy-rotate commit for typed angles and Nx / N/ arrays. */
   private lastCopyCommit: { ids: string[]; center: Vec3; axis: Vec3; angle: number; historyRevision: number } | null = null
+
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision ?? this.lastCopyCommit?.historyRevision)
+  }
 
   deactivate(): void {
     if (this.phase === 'endAngle') this.restoreSnapshot()
@@ -110,6 +114,8 @@ export class RotateTool extends SnapshotBasedTool {
       this.yAxis = yAxis
       this.center = p
       this.phase = 'startAngle'
+      this.lastCommit = null
+      this.lastCopyCommit = null
       useToolStore.getState().setStatusText('Rotate: Click to set start of rotation.')
     } else if (this.phase === 'startAngle') {
       const projected = this.projectToPlane(p)
@@ -119,6 +125,8 @@ export class RotateTool extends SnapshotBasedTool {
       this.saveSnapshot()
       this.lastAngle = 0
       this.phase = 'endAngle'
+      this.copyMode = e.ctrlKey
+      this.tool.setMeasurement('', true)
       useToolStore.getState().setStatusText('Rotate: Click to set end of rotation. Ctrl = copy, Shift = 15° snap.')
     } else if (this.phase === 'endAngle') {
       // Commit: apply final rotation at exact click position
@@ -127,7 +135,7 @@ export class RotateTool extends SnapshotBasedTool {
       let angle = this.computeAngle(current)
       if (e.shiftKey) angle = Math.round(angle / SNAP_STEP) * SNAP_STEP
 
-      if (Math.abs(angle) > 1e-6) {
+      if (this.modelSnapshot && Math.abs(angle) > 1e-6) {
         this.previewAngle(angle)
         this.commitPreviewedAngle(angle)
       } else {
@@ -150,8 +158,8 @@ export class RotateTool extends SnapshotBasedTool {
 
     // Angle: plain number in degrees. Typed lengths ('3m' etc.) don't apply.
     if (parsed.kind !== 'length' || parsed.explicitUnit) return false
-    const radians = (parsed.value * Math.PI) / 180
-    if (Math.abs(radians) < 1e-8) return false
+    const radians = (unitlessValue(parsed.value) * Math.PI) / 180
+    if (!Number.isFinite(radians) || Math.abs(radians) < 1e-8) return false
 
     // Mid-operation (end-angle phase): commit at the exact typed angle
     if (this.phase === 'endAngle' && this.center && this.modelSnapshot) {
@@ -203,6 +211,8 @@ export class RotateTool extends SnapshotBasedTool {
     }
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
+      this.lastCopyCommit = null
       this.restoreSnapshot()
       this.clearSnapshot()
       this.resetOperation()

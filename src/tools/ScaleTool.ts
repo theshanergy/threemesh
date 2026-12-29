@@ -4,7 +4,7 @@ import { SnapshotBasedTool } from './SnapshotBasedTool'
 import { useToolStore } from '@/store/toolStore'
 import { vec3Sub, vec3Dot, vec3Normalize, vec3Length, vec3Add, vec3Scale } from '@/utils/math3d'
 import { scaleSelection, getSelectionBounds, type BoundingBox } from '@/core/Operations'
-import type { ParsedMeasurement } from '@/utils/measurement'
+import { unitlessValue, type ParsedMeasurement } from '@/utils/measurement'
 
 type Phase = 'idle' | 'drag'
 
@@ -58,6 +58,10 @@ export class ScaleTool extends SnapshotBasedTool {
     this.drawGizmo()
   }
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     if (this.phase === 'drag') this.restoreSnapshot()
     super.deactivate()
@@ -95,6 +99,8 @@ export class ScaleTool extends SnapshotBasedTool {
     this.lastFactors = [1, 1, 1]
     this.saveSnapshot()
     this.phase = 'drag'
+    this.lastCommit = null
+    this.tool.setMeasurement('', true)
     useToolStore.getState().setStatusText('Scale: Drag to scale. Ctrl toggles about-center. Drag through the anchor to mirror.')
   }
 
@@ -121,7 +127,7 @@ export class ScaleTool extends SnapshotBasedTool {
 
     const [fx, fy, fz] = this.lastFactors
     const changed = Math.abs(fx - 1) > 1e-6 || Math.abs(fy - 1) > 1e-6 || Math.abs(fz - 1) > 1e-6
-    if (changed) {
+    if (this.modelSnapshot && changed) {
       this.scene.pushToHistory('Scale')
       const { grip, bounds, ids } = this.drag
       this.lastCommit = {
@@ -145,6 +151,7 @@ export class ScaleTool extends SnapshotBasedTool {
       return
     }
     super.onKeyDown(e)
+    if (e.key === 'Escape') this.lastCommit = null
     if (e.key === 'Escape' && this.phase === 'drag') {
       this.restoreSnapshot()
       this.endDrag()
@@ -170,7 +177,7 @@ export class ScaleTool extends SnapshotBasedTool {
 
     if (parsed.kind === 'length' && !parsed.explicitUnit) {
       // Plain number = scale factor (uniform, or the dragged axis).
-      const f = parsed.value
+      const f = unitlessValue(parsed.value)
       if (Math.abs(f) < 1e-6) return false
       if (context && context.kind === 'face' && context.axis !== null) {
         factors = [1, 1, 1]
@@ -187,12 +194,12 @@ export class ScaleTool extends SnapshotBasedTool {
       factors[context.axis] = f
     } else if (parsed.kind === 'pair' && !parsed.explicitUnit) {
       // Two factors: red/green ground axes (x, z).
-      factors = [parsed.a, 1, parsed.b]
+      factors = [unitlessValue(parsed.a), 1, unitlessValue(parsed.b)]
     } else if (parsed.kind === 'triple' && !parsed.explicitUnit) {
-      factors = [parsed.a, parsed.b, parsed.c]
+      factors = [unitlessValue(parsed.a), unitlessValue(parsed.b), unitlessValue(parsed.c)]
     }
 
-    if (!factors) return false
+    if (!factors || !factors.every(Number.isFinite)) return false
     const [fx, fy, fz] = factors
     if (Math.abs(fx) < 1e-9 || Math.abs(fy) < 1e-9 || Math.abs(fz) < 1e-9) return false
 

@@ -36,7 +36,7 @@ import {
 } from '@/utils/math3d'
 import { addGuide, GUIDE_EXTENT } from '@/core/GeometryModel'
 import { raycastModel } from '@/core/InferenceEngine'
-import type { ParsedMeasurement } from '@/utils/measurement'
+import { unitlessValue, type ParsedMeasurement } from '@/utils/measurement'
 
 type Phase = 'vertex' | 'base' | 'angle'
 
@@ -159,6 +159,8 @@ export class ProtractorTool extends BaseTool {
 			const weakInference = inference.type === 'onFace' && !inference.entityId
 			this.center = weakInference && hit ? hit.point : p
 			this.phase = 'base'
+			this.lastCommit = null
+			this.tool.setMeasurement('')
 		} else if (this.phase === 'base' && this.center) {
 			const v = vec3Sub(this.projectToPlane(p), this.center)
 			if (vec3Length(v) < 1e-6) return
@@ -166,6 +168,7 @@ export class ProtractorTool extends BaseTool {
 			this.perpDir = vec3Cross(this.normal, this.baseDir)
 			this.currentAngle = 0
 			this.phase = 'angle'
+			this.tool.setMeasurement('', true)
 		} else if (this.phase === 'angle' && this.center && this.baseDir && this.perpDir) {
 			let angle = this.computeAngle(this.projectToPlane(p))
 			if (e.shiftKey) angle = Math.round(angle / SNAP_STEP) * SNAP_STEP
@@ -199,7 +202,7 @@ export class ProtractorTool extends BaseTool {
 
 		if (!this.guidesAllowed()) {
 			// Root-only guides (P1.6): inside a context this is measure-only.
-			toolStore.setMeasurement(formatAngle(angle), true)
+			toolStore.setMeasurement(formatAngle(angle))
 			toolStore.setStatusText(
 				`Protractor: Angle = ${formatAngle(angle)}. No guide created — guides are root-only (close the group/component first).`,
 			)
@@ -255,7 +258,7 @@ export class ProtractorTool extends BaseTool {
 	applyMeasurement(parsed: ParsedMeasurement): boolean {
 		// Plain number = degrees (Rotate-tool convention). Typed lengths don't apply.
 		if (parsed.kind !== 'length' || parsed.explicitUnit) return false
-		const radians = (parsed.value * Math.PI) / 180
+		const radians = (unitlessValue(parsed.value) * Math.PI) / 180
 		if (!Number.isFinite(radians)) return false
 
 		// Mid-phase-3: commit at the exact typed angle.

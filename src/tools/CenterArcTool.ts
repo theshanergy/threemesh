@@ -1,6 +1,6 @@
 import type { ToolId, Vec3, SceneModel } from '@/types'
 import { BaseTool } from './BaseTool'
-import type { ParsedMeasurement } from '@/utils/measurement'
+import { unitlessValue, type ParsedMeasurement } from '@/utils/measurement'
 import { useSceneStore } from '@/store/sceneStore'
 import { useToolStore } from '@/store/toolStore'
 import { vec3Dot, formatLength, formatAngle, rayPlaneIntersect } from '@/utils/math3d'
@@ -63,6 +63,10 @@ export class CenterArcTool extends BaseTool {
 
   private get label(): string {
     return this.pie ? 'Pie' : 'Arc'
+  }
+
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
   }
 
   deactivate(): void {
@@ -188,6 +192,8 @@ export class CenterArcTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (this.phase === 'center') {
+      this.lastCommit = null
+      this.tool.setMeasurement('', true)
       this.center = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       this.phase = 'start'
@@ -267,7 +273,7 @@ export class CenterArcTool extends BaseTool {
       this.startAngle = Math.atan2(dv * flip, du * flip)
       this.lastSweep = 0
       this.phase = 'sweep'
-      useToolStore.getState().setMeasurement(formatLength(r))
+      useToolStore.getState().setMeasurement(formatLength(r), true)
       useToolStore.getState().setStatusText(`${this.label}: Click to set the end angle.`)
       return true
     }
@@ -276,7 +282,7 @@ export class CenterArcTool extends BaseTool {
     // typed value wins; a positive value keeps the previewed direction.
     if (this.phase === 'sweep' && this.plane && this.center && this.startPoint) {
       if (parsed.explicitUnit) return false
-      const deg = parsed.value
+      const deg = unitlessValue(parsed.value)
       if (Math.abs(deg) < 1e-6 || Math.abs(deg) > 360) return false
       const sign = deg < 0 ? -1 : this.lastSweep < 0 ? -1 : 1
       this.commitArc(sign * Math.abs(deg) * (Math.PI / 180))
@@ -286,7 +292,7 @@ export class CenterArcTool extends BaseTool {
     // Just committed: re-apply with the typed angle.
     if (this.lastCommit) {
       if (parsed.explicitUnit) return false
-      const deg = parsed.value
+      const deg = unitlessValue(parsed.value)
       if (Math.abs(deg) < 1e-6 || Math.abs(deg) > 360) return false
       const prev = this.lastCommit
       const sign = deg < 0 ? -1 : prev.sweep < 0 ? -1 : 1
@@ -305,6 +311,7 @@ export class CenterArcTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.reset()
       this.ctx.sceneSync.clearTemp()
       this.ctx.inferenceRenderer.clear()

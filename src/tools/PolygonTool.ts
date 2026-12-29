@@ -27,6 +27,10 @@ export class PolygonTool extends BaseTool {
   private plane: DrawingPlane | null = null
   private lastCommit: PolygonCommit | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     super.deactivate()
     this.center = null
@@ -52,7 +56,7 @@ export class PolygonTool extends BaseTool {
       }
       this.ctx.sceneSync.addTempPolygon(points, 0x1a73e8, 0.1)
       this.ctx.sceneSync.addTempPoint(this.center, 0x00cc44)
-      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`)
+      useToolStore.getState().setMeasurement(`r: ${formatLength(radius)}`, true)
     }
 
     this.ctx.inferenceRenderer.render(inference, pos.x, pos.y, this.center ?? undefined)
@@ -65,6 +69,8 @@ export class PolygonTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (!this.center) {
+      this.lastCommit = null
+      this.tool.setMeasurement('', true)
       this.center = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       useToolStore.getState().setStatusText(`Polygon: Click to set radius. (${this.sides} sides)`)
@@ -98,6 +104,7 @@ export class PolygonTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.center = null
       this.plane = null
       this.ctx.sceneSync.clearTemp()

@@ -49,6 +49,10 @@ export class PushPullTool extends SnapshotBasedTool {
   /** Params retained after a commit so a typed distance can re-apply it. */
   private lastCommit: { faceId: string; sign: number; historyRevision: number } | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     this.lastCommit = null
     // Switching tools mid-operation cancels (restores the snapshot) rather
@@ -60,6 +64,7 @@ export class PushPullTool extends SnapshotBasedTool {
   }
 
   protected onEscape(): void {
+    this.lastCommit = null
     if (this.state.isActive) {
       this.cancelOperation()
     } else {
@@ -225,11 +230,13 @@ export class PushPullTool extends SnapshotBasedTool {
     }
 
     // Save snapshot before modifying
+    this.lastCommit = null
+    this.tool.setMeasurement('', true)
     this.saveSnapshot()
 
     this.state.isActive = true
     this.state.activeFaceId = faceId
-    this.state.activeFaceVertexIds = face ? new Set(face.vertices) : new Set()
+    this.state.activeFaceVertexIds = new Set(face ? [...face.vertices, ...(face.holes ?? []).flat()] : [])
     this.state.startMouseX = mouseX
     this.state.startMouseY = mouseY
     this.state.faceOrigin = faceOrigin

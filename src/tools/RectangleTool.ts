@@ -28,6 +28,10 @@ export class RectangleTool extends BaseTool {
   private plane: DrawingPlane | null = null
   private lastCommit: RectCommit | null = null
 
+  canReapplyMeasurement(): boolean {
+    return this.canReapply(this.lastCommit?.historyRevision)
+  }
+
   deactivate(): void {
     super.deactivate()
     this.startPoint = null
@@ -63,6 +67,9 @@ export class RectangleTool extends BaseTool {
     if (inference.type === 'none') return
 
     if (!this.startPoint) {
+      this.lastCommit = null
+      this.currentPoint = null
+      this.tool.setMeasurement('', true)
       this.startPoint = inference.position
       this.plane = drawingPlaneFromInference(inference, this.getEditModel())
       useToolStore.getState().setStatusText('Rectangle: Click to set opposite corner.')
@@ -137,6 +144,7 @@ export class RectangleTool extends BaseTool {
   onKeyDown(e: KeyboardEvent): void {
     super.onKeyDown(e)
     if (e.key === 'Escape') {
+      this.lastCommit = null
       this.startPoint = null
       this.currentPoint = null
       this.plane = null
