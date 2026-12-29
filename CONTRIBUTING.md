@@ -11,15 +11,19 @@ Thanks for helping improve ThreeMesh. Focused bug fixes and features that fit th
 
 1. Fork the repository and create a branch from `master`.
 2. Make a focused change and keep unrelated formatting out of the diff.
-3. Run the required checks:
+3. Run the project checks.
 
    ```sh
+   npm ci
    npm run type-check
+   npm test
    npm run build
    ```
 
-4. Exercise the affected workflow in a current desktop browser. Geometry changes should be checked with undo/redo, save/open, and nested component editing where relevant.
+4. Run `npm run test:browser` with a local Chrome installation and exercise the affected workflow in a current desktop browser. Geometry changes should be checked with undo/redo, save/open, and nested component editing where relevant.
 5. Open a pull request that explains the behavior change, the reasoning behind it, and how it was verified.
+
+Use `npm run bench` and `npm run profile` for performance-sensitive changes. The [benchmark guide](docs/architecture-review.md#reproducing-the-measurements) explains how to run the same driver against a baseline checkout and how to compare private assets without adding them to the repository.
 
 Do not commit `node_modules/`, `dist/`, credentials, personal model files, or generated editor state. Production dependencies should be justified in the pull request and committed with the corresponding `package-lock.json` update.
 

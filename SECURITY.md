@@ -20,4 +20,4 @@ Avoid including real credentials, private model files, or other people's data. T
 
 ## Scope
 
-Security reports are especially useful for issues involving malicious model or image imports, unexpected network requests, persistent script execution, data loss, or bypasses of the deployment content security policy. Ordinary geometry bugs and feature requests belong in the public issue tracker.
+Security reports are especially useful for issues involving malicious model or image imports, unexpected network requests, persistent script execution, data loss, or deployments that unexpectedly expose local project data. Ordinary geometry bugs and feature requests belong in the public issue tracker.
