@@ -23,11 +23,11 @@ import { importMesh, importMeshSync, packMesh, type MeshImport } from './meshImp
 import { embeddedPaint } from './importTextures'
 import { readMesh } from './meshLoaders'
 import { buildExportGroup, type ExportTextureContext } from './modelMeshes'
-import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
+import { serializeModel, deserializeModel, assertWritableModel, FILE_EXTENSION } from '@/core/fileFormat'
 export { buildExportGroup, buildDefinitionGroup } from './modelMeshes'
 import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
-const MAX_NATIVE_FILE_BYTES = 128 * 1024 * 1024
+const LARGE_NATIVE_FILE_BYTES = 128 * 1024 * 1024
 const MAX_FOREIGN_FILE_BYTES = 100 * 1024 * 1024
 
 // ─── Download helper ─────────────────────────────────────────────────────────
@@ -65,12 +65,11 @@ function downloadModel(name: string): boolean {
 	const model = history[historyIndex].model
 	const ui = useUIStore.getState()
 	try {
-		validateStoredModel(model)
+		assertWritableModel(model)
 		const json = serializeModel(model, name)
 		const blob = new Blob([json], { type: 'application/json' })
-		if (blob.size > MAX_NATIVE_FILE_BYTES) {
-			throw new Error('The model exceeds the native file size limit. Remove unused components or textures and try again.')
-		}
+		// An assembly can grow beyond the Open warning threshold during an
+		// editing session. A large download may be the only portable backup.
 		downloadBlob(blob, `${name}${FILE_EXTENSION}`)
 		ui.setFileName(name)
 		ui.markSaved()
@@ -121,8 +120,16 @@ export async function openModelFile(fileArg?: File): Promise<void> {
 	if (!file) return
 	const request = ++openRequest
 	try {
-		if (file.size > MAX_NATIVE_FILE_BYTES) {
-			throw new Error(`File is larger than the ${MAX_NATIVE_FILE_BYTES / 1024 / 1024} MiB safety limit.`)
+		if (file.size > LARGE_NATIVE_FILE_BYTES) {
+			const choice = await showChoiceDialog({
+				title: 'Open Large Model',
+				message: `This file is ${Math.ceil(file.size / 1024 / 1024)} MiB. Opening it may use several times that much memory and make this tab unresponsive. Save any work you need to keep before continuing.`,
+				buttons: [
+					{ label: 'Cancel', value: 'cancel' },
+					{ label: 'Open Anyway', value: 'open', kind: 'danger' },
+				],
+			})
+			if (choice !== 'open' || request !== openRequest) return
 		}
 		const text = await file.text()
 		if (request !== openRequest) return
@@ -523,7 +530,7 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 	const job = startImport(file.name)
 	try {
 		if (file.size > MAX_FOREIGN_FILE_BYTES) {
-			throw new Error('File is larger than the 100 MB safety limit.')
+			throw new Error('File is larger than the 100 MiB safety limit.')
 		}
 		const start = useSceneStore.getState()
 		const ensureCurrent = () => {

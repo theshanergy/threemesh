@@ -106,12 +106,14 @@ function validateId(id: string): void {
  * `where` labels error messages; `definitionIds` is the set of valid
  * definition ids that instances may reference.
  */
-function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>): ValidatedGeometry {
+function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>, writing: boolean): ValidatedGeometry {
 	if (raw.brep != null) throw new Error('This document contains exact BRep geometry. Open it in a BRep-compatible version of ThreeMesh.')
 	// Vertices
 	const rawVertices = raw.vertices
 	if (rawVertices !== undefined && !isDict(rawVertices)) throw new Error(`${where}: "vertices" is not an object.`)
-	const vertices: Record<string, Vertex> = {}
+	// When writing, validate in place without allocating a second copy of
+	// every vertex, edge, loop and face. Reads always normalize untrusted input.
+	const vertices = (writing ? rawVertices ?? {} : {}) as Record<string, Vertex>
 	for (const id of Object.keys(rawVertices ?? {})) {
 		validateId(id)
 		const v = (rawVertices as Dict)[id]
@@ -119,13 +121,13 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 		for (const field of ['x', 'y', 'z'] as const) {
 			if (!isFinite3(v[field])) throw coordError('Vertex', id, field, v[field], where)
 		}
-		vertices[id] = { id, x: v.x as number, y: v.y as number, z: v.z as number }
+		if (!writing) vertices[id] = { id, x: v.x as number, y: v.y as number, z: v.z as number }
 	}
 
 	// Edges
 	const rawEdges = raw.edges
 	if (rawEdges !== undefined && !isDict(rawEdges)) throw new Error(`${where}: "edges" is not an object.`)
-	const edges: Record<string, Edge> = {}
+	const edges = (writing ? rawEdges ?? {} : {}) as Record<string, Edge>
 	for (const id of Object.keys(rawEdges ?? {})) {
 		validateId(id)
 		const e = (rawEdges as Dict)[id]
@@ -135,6 +137,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 		}
 		if (!Object.prototype.hasOwnProperty.call(vertices, e.v1)) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v1}".`)
 		if (!Object.prototype.hasOwnProperty.call(vertices, e.v2)) throw new Error(`Edge "${id}" in ${where} references missing vertex "${e.v2}".`)
+		if (writing) continue
 		edges[id] = {
 			id,
 			v1: e.v1,
@@ -150,7 +153,7 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 	// Faces
 	const rawFaces = raw.faces
 	if (rawFaces !== undefined && !isDict(rawFaces)) throw new Error(`${where}: "faces" is not an object.`)
-	const faces: Record<string, Face> = {}
+	const faces = (writing ? rawFaces ?? {} : {}) as Record<string, Face>
 	for (const id of Object.keys(rawFaces ?? {})) {
 		validateId(id)
 		const f = (rawFaces as Dict)[id]
@@ -163,6 +166,23 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 			if (!Object.prototype.hasOwnProperty.call(vertices, vid)) throw new Error(`Face "${id}" in ${where} references missing vertex "${vid}".`)
 		}
 		const loop = f.vertices as string[]
+		// Silently dropping a broken loop caps a real opening on the next
+		// save. Preserve the original file and report the offending face.
+		const holes: string[][] = []
+		if (f.holes !== undefined) {
+			if (!Array.isArray(f.holes)) throw new Error(`Face "${id}" in ${where} has invalid holes.`)
+			for (const loop of f.holes) {
+				if (!Array.isArray(loop) || loop.length < 3 ||
+					!loop.every(vid => typeof vid === 'string' && Object.prototype.hasOwnProperty.call(vertices, vid))) {
+					throw new Error(`Face "${id}" in ${where} has an invalid hole boundary.`)
+				}
+				if (!writing) holes.push([...loop])
+			}
+		}
+		if (f.uvs !== undefined && (!Array.isArray(f.uvs) || f.uvs.length !== 6 || !f.uvs.every(isFinite3))) {
+			throw new Error(`Face "${id}" has invalid texture coordinates.`)
+		}
+		if (writing) continue
 		// Normal: keep if valid, recompute otherwise (the old NaN bug also
 		// corrupted normals — recoverable, unlike positions).
 		let normal: [number, number, number]
@@ -174,22 +194,6 @@ function validateGeometry(raw: Dict, where: string, definitionIds: Set<string>):
 				return [v.x, v.y, v.z] as [number, number, number]
 			})
 			normal = polygonNormal(positions)
-		}
-		// Silently dropping a broken loop caps a real opening on the next
-		// save. Preserve the original file and report the offending face.
-		const holes: string[][] = []
-		if (f.holes !== undefined) {
-			if (!Array.isArray(f.holes)) throw new Error(`Face "${id}" in ${where} has invalid holes.`)
-			for (const loop of f.holes) {
-				if (!Array.isArray(loop) || loop.length < 3 ||
-					!loop.every(vid => typeof vid === 'string' && Object.prototype.hasOwnProperty.call(vertices, vid))) {
-					throw new Error(`Face "${id}" in ${where} has an invalid hole boundary.`)
-				}
-				holes.push([...loop])
-			}
-		}
-		if (f.uvs !== undefined && (!Array.isArray(f.uvs) || f.uvs.length !== 6 || !f.uvs.every(isFinite3))) {
-			throw new Error(`Face "${id}" has invalid texture coordinates.`)
 		}
 		faces[id] = {
 			id,
@@ -243,7 +247,7 @@ function validateInstance(id: string, inst: unknown, where: string, definitionId
 
 // ─── Full model validation ───────────────────────────────────────────────────
 
-function validateSceneModel(raw: unknown): SceneModel {
+function validateSceneModel(raw: unknown, writing = false): SceneModel {
 	if (!isDict(raw)) throw new Error('Model is not an object.')
 	if (!isDict(raw.vertices) && !isDict(raw.edges) && !isDict(raw.faces)) {
 		throw new Error('Missing model geometry. Open a ThreeMesh document.')
@@ -260,7 +264,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 		if (!isDict(def)) throw new Error(`Component definition "${id}" is not an object.`)
 		if (!isDict(def.geometry)) throw new Error(`Component definition "${id}" has no geometry.`)
 		const name = typeof def.name === 'string' ? def.name : 'Component'
-		const geo = validateGeometry(def.geometry, `definition "${name}"`, definitionIds)
+		const geo = validateGeometry(def.geometry, `definition "${name}"`, definitionIds, writing)
 		const geometry: DefinitionGeometry = {
 			vertices: geo.vertices,
 			edges: geo.edges,
@@ -277,7 +281,7 @@ function validateSceneModel(raw: unknown): SceneModel {
 	}
 
 	// Root geometry + root-level instances
-	const rootGeo = validateGeometry(raw, 'model', definitionIds)
+	const rootGeo = validateGeometry(raw, 'model', definitionIds, writing)
 	assertComponentGraph(componentDefinitions, rootGeo.instances)
 
 	// Materials
@@ -539,12 +543,16 @@ function validateSceneModel(raw: unknown): SceneModel {
 
 /**
  * Validate a model object that is already parsed (in-memory or from storage).
- * Full referential-integrity + coordinate-finiteness validation — used by the
- * persistence layer (src/store/persistStorage.ts) as the autosave integrity
- * gate and rehydration guard. Throws on any problem.
+ * Constructs normalized records and checks integrity before rehydration.
  */
 export function validateStoredModel(raw: unknown): SceneModel {
 	return validateSceneModel(raw)
+}
+
+/** Check the committed snapshot before download or autosave. Never install
+ * the result of this pass as a new model. */
+export function assertWritableModel(model: SceneModel): void {
+	validateSceneModel(model, true)
 }
 
 /**

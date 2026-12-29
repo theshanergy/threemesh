@@ -5,7 +5,7 @@
  */
 import type { PersistStorage, StorageValue } from 'zustand/middleware'
 import type { SceneModel } from '@/types'
-import { validateStoredModel } from '@/core/fileFormat'
+import { assertWritableModel, validateStoredModel } from '@/core/fileFormat'
 import { genId } from '@/utils/id'
 import { AUTOSAVE_MESSAGES, useUIStore } from '@/store/uiStore'
 import { showToast } from '@/store/dialogStore'
@@ -113,7 +113,7 @@ async function writeScene(target: PendingWrite, file: FileState): Promise<void> 
 	let serialized: string | undefined
 	if (value) {
 		// A broken edit must never displace the last good model or its filename.
-		validateStoredModel(value.state.model)
+		assertWritableModel(value.state.model)
 		serialized = JSON.stringify({ ...value, revision })
 	} else if (revision !== expected) {
 		// A metadata-only update for a geometry write that failed.

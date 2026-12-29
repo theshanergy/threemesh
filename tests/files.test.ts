@@ -132,3 +132,38 @@ test('Save downloads the committed geometry without dismissing the active previe
   expect(deserializeModel(await blob!.text()).model).toEqual(committed)
   expect(scene().model).toBe(preview)
 })
+
+test('large native backups can be saved and opening them requires a decision before reading', async () => {
+  scene().loadModel(sketch())
+  const file = native('Large')
+  const read = vi.spyOn(file, 'text')
+  const click = vi.fn()
+  vi.stubGlobal('document', { createElement: () => ({ click }) })
+  vi.spyOn(Blob.prototype, 'size', 'get').mockReturnValue(129 * 1024 * 1024)
+  expect(saveModel()).toBe(true)
+  expect(click).toHaveBeenCalledOnce()
+  const original = scene().model
+  const canceled = openModelFile(file)
+  expect(dialogs().dialogs[0]).toMatchObject({ title: 'Open Large Model' })
+  answer('cancel')
+  await canceled
+  expect(read).not.toHaveBeenCalled()
+  expect(scene().model).toBe(original)
+  const confirmed = openModelFile(file)
+  answer('open')
+  await confirmed
+  expect(read).toHaveBeenCalledOnce()
+  expect(ui().fileName).toBe('Large')
+})
+
+test('the fast write check rejects invalid references without mutating a committed model', () => {
+  const model = sketch()
+  scene().loadModel(model)
+  const host = Object.values(model.faces).find(f => f.holes)!
+  host.holes![0][0] = 'missing'
+  const before = JSON.stringify(model)
+  expect(saveModel()).toBe(false)
+  expect(dialogs().toasts[dialogs().toasts.length - 1]?.message).toMatch(/hole boundary/)
+  expect(JSON.stringify(model)).toBe(before)
+  scene().resetModel()
+})
