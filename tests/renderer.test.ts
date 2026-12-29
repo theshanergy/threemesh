@@ -4,6 +4,7 @@ import { commitLoop } from '@/core/CommitGeometry'
 import { createEmptyModel, moveVertices } from '@/core/GeometryModel'
 import { addSectionPlane } from '@/core/SectionPlanes'
 import { CameraController } from '@/renderer/CameraController'
+import { detachChildren } from '@/renderer/detachChildren'
 import { SceneSync } from '@/renderer/SceneSync'
 
 test('moving just a hole updates both sides of the host face and leaves unrelated material batches intact', () => {
@@ -100,4 +101,23 @@ test('hover previews keep cutouts open', () => {
   ray.ray.origin.set(1, 5, 3)
   expect(ray.intersectObject(mesh).length).toBeGreaterThan(0)
   sync.dispose()
+})
+
+test('bulk detach keeps child order and emits Three removal events exactly once', () => {
+  const group = new THREE.Group()
+  const [a, b, c, d] = Array.from({ length: 4 }, () => new THREE.Object3D())
+  group.add(a, b, c, d)
+  const removed: THREE.Object3D[] = []
+  group.addEventListener('childremoved', event => removed.push(event.child))
+  const childEvent = vi.fn()
+  b.addEventListener('removed', childEvent)
+  detachChildren(group, new Set([b, d]))
+  expect(group.children).toEqual([a, c])
+  expect(removed).toEqual([b, d])
+  expect(b.parent).toBeNull()
+  expect(c.parent).toBe(group)
+  detachChildren(group)
+  expect(group.children).toHaveLength(0)
+  expect(removed).toEqual([b, d, a, c])
+  expect(childEvent).toHaveBeenCalledOnce()
 })

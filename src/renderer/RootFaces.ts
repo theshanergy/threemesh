@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { buildFaceBatch, partitionSelection, type FaceBatch } from '@/core/FaceBatches'
 import type { SmoothNormalMap } from '@/core/SoftenEdges'
 import type { Face, RenderStyle, SceneModel } from '@/types'
+import { detachChildren } from './detachChildren'
 
 // Bound the upload and retriangulation cost of a local edit. With 12k
 // triangles, 256 held single-vertex edits close to smaller page sizes
@@ -93,6 +94,7 @@ export class RootFaces {
 		const merge = (face: Face) => batch && !face.hidden &&
 			(!face.materialId || (model.materials[face.materialId]?.opacity ?? 1) === 1)
 		const available = new Map<string, Map<string | null, Page>>()
+		const removed = new Set<THREE.Mesh>()
 		const offer = (page: Page) => {
 			if (!available.has(page.layerId)) available.set(page.layerId, new Map())
 			available.get(page.layerId)!.set(page.materialId, page)
@@ -108,10 +110,11 @@ export class RootFaces {
 			}
 			if (!page.ids.size) {
 				this.release(page)
-				this.group.remove(page.draw!.front)
+				removed.add(page.draw!.front)
 				this.pages.delete(page)
 			} else if (page.merge && page.ids.size < PAGE_SIZE) offer(page)
 		}
+		detachChildren(this.group, removed)
 		for (const face of faces) {
 			if (this.byId.has(face.id) || !visible(face)) continue
 			const canMerge = merge(face)
@@ -209,7 +212,7 @@ export class RootFaces {
 
 	dispose(): void {
 		for (const page of this.pages) this.release(page)
-		this.group.clear()
+		detachChildren(this.group)
 		this.pages.clear()
 		this.byId.clear()
 		this.previous = null
