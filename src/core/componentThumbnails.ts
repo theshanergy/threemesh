@@ -7,21 +7,44 @@
  * scene with two lights, and a perspective camera fitted to the definition's
  * bounding sphere from a fixed isometric-ish direction. Rendered on demand
  * when the panel asks (panel open), read back as a PNG data URL in the same
- * task, and cached in a WeakMap keyed by the definition's GEOMETRY object —
- * geometry edits produce a new immutable geometry container (cache miss →
- * re-render), while renames keep the same geometry (cache hit).
+ * task. Cache keys include immutable geometry (including nested definitions),
+ * layer visibility and materials. A rename or unrelated instance move is free.
  */
 
 import * as THREE from 'three'
 import type { SceneModel, DefinitionGeometry } from '@/types'
-import { buildDefinitionGroup } from './fileIO'
+import { buildDefinitionGroup } from './modelMeshes'
 
 const THUMB_SIZE = 96
 const VIEW_DIR = new THREE.Vector3(1, 0.75, 1).normalize()
 
 let sharedRenderer: THREE.WebGLRenderer | null = null
 
-const cache = new WeakMap<DefinitionGeometry, string>()
+interface Preview {
+	url: string
+	materials: SceneModel['materials']
+	layers: SceneModel['layers']
+	children: Map<string, DefinitionGeometry>
+}
+const cache = new WeakMap<DefinitionGeometry, Preview>()
+
+function dependencies(model: SceneModel, geometry: DefinitionGeometry, children = new Map<string, DefinitionGeometry>()) {
+	for (const { definitionId: id } of Object.values(geometry.instances ?? {})) {
+		const child = model.componentDefinitions[id]?.geometry
+		if (!child || children.has(id)) continue
+		children.set(id, child)
+		dependencies(model, child, children)
+	}
+	return children
+}
+
+function current(model: SceneModel, preview: Preview): boolean {
+	if (model.materials !== preview.materials || model.layers !== preview.layers) return false
+	for (const [id, geometry] of preview.children) {
+		if (model.componentDefinitions[id]?.geometry !== geometry) return false
+	}
+	return true
+}
 
 function getRenderer(): THREE.WebGLRenderer | null {
 	if (sharedRenderer) return sharedRenderer
@@ -45,7 +68,7 @@ function getRenderer(): THREE.WebGLRenderer | null {
  */
 export function getDefinitionThumbnail(model: SceneModel, def: { geometry: DefinitionGeometry }): string | null {
 	const cached = cache.get(def.geometry)
-	if (cached) return cached
+	if (cached && current(model, cached)) return cached.url
 
 	const renderer = getRenderer()
 	if (!renderer) return null
@@ -74,19 +97,21 @@ export function getDefinitionThumbnail(model: SceneModel, def: { geometry: Defin
 		// Render + read back in the same task (WebGL buffers clear after present).
 		renderer.render(scene, camera)
 		const url = renderer.domElement.toDataURL('image/png')
-		cache.set(def.geometry, url)
+		cache.set(def.geometry, { url, materials: model.materials, layers: model.layers, children: dependencies(model, def.geometry) })
 		return url
 	} catch {
 		return null
 	} finally {
 		// Preview meshes are throwaway — free GPU resources immediately.
+		const buffers = new Set<THREE.BufferGeometry>()
+		const paints = new Set<THREE.Material>()
 		group.traverse((obj) => {
-			if (obj instanceof THREE.Mesh) {
-				obj.geometry.dispose()
-				const mat = obj.material
-				if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
-				else mat.dispose()
-			}
+			if (!(obj instanceof THREE.Mesh)) return
+			buffers.add(obj.geometry)
+			if (Array.isArray(obj.material)) obj.material.forEach(m => paints.add(m))
+			else paints.add(obj.material)
 		})
+		buffers.forEach(geometry => geometry.dispose())
+		paints.forEach(material => material.dispose())
 	}
 }

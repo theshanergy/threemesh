@@ -42,6 +42,7 @@ function answer(choice: string) {
 
 test('compact portable files preserve units, holes and IDs, and old bare files still load', () => {
   const model = sketch()
+  model.units = { system: 'metric', lengthUnit: 'mm', precision: 2 }
   const json = serializeModel(model, 'Parts')
   expect(json.length).toBeLessThan(JSON.stringify(model, null, 2).length)
   expect(deserializeModel(json)).toEqual({ model, name: 'Parts' })
@@ -114,4 +115,20 @@ test('Save refuses non-finite coordinates before creating a download', () => {
   expect(ui().hasUnsavedChanges).toBe(true)
   expect(dialogs().toasts[dialogs().toasts.length - 1]?.message).toMatch(/NaN/)
   scene().resetModel()
+})
+
+test('Save downloads the committed geometry without dismissing the active preview', async () => {
+  const committed = sketch()
+  const preview = createEmptyModel()
+  scene().loadModel(committed)
+  scene().applyModel(preview)
+  let blob: Blob | undefined
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(data => {
+    blob = data as Blob
+    return 'blob:mock'
+  })
+  vi.stubGlobal('document', { createElement: () => ({ click() {} }) })
+  expect(saveModel()).toBe(true)
+  expect(deserializeModel(await blob!.text()).model).toEqual(committed)
+  expect(scene().model).toBe(preview)
 })

@@ -9,15 +9,19 @@
  */
 
 import * as THREE from 'three'
-import type { SceneModel, DefinitionGeometry, ComponentInstance, Vertex, Edge, Face, Vec3 } from '@/types'
+import type { SceneModel, Vertex, Edge, Face } from '@/types'
+import { insertInstance } from './EditContext'
+import { isSceneCurrent } from '@/store/sceneRevision'
 import { useSceneStore } from '@/store/sceneStore'
 import { useUIStore } from '@/store/uiStore'
 import { getViewportRenderer } from '@/utils/globals'
+import { IDENTITY_MAT4 } from './GroupOperations'
 import { genId } from '@/utils/id'
-import { formatLength, planarFaceUVs } from '@/utils/math3d'
-import { getFaceTriangulation } from '@/core/FaceGeometry'
+import { formatLength } from '@/utils/math3d'
+import { UNIT_TO_INCHES } from '@/utils/units'
+import { buildExportGroup, type ExportTextureContext } from './modelMeshes'
 import { serializeModel, deserializeModel, validateStoredModel, FILE_EXTENSION } from '@/core/fileFormat'
-import { DEFAULT_TEXTURE_SCALE } from '@/utils/textureImage'
+export { buildExportGroup, buildDefinitionGroup } from './modelMeshes'
 import { showToast, showPromptDialog, showChoiceDialog, showSVGImportDialog } from '@/store/dialogStore'
 
 const MAX_NATIVE_FILE_BYTES = 50 * 1024 * 1024
@@ -52,7 +56,10 @@ function pickFile(accept: string): Promise<File | null> {
 // ─── Native format: Save / Save As / Open / New ─────────────────────────────
 
 function downloadModel(name: string): boolean {
-	const model = useSceneStore.getState().model
+	// A live drag or slider preview is uncommitted. Save the same document
+	// revision as autosave, without changing the tool's transient state.
+	const { history, historyIndex } = useSceneStore.getState()
+	const model = history[historyIndex].model
 	const ui = useUIStore.getState()
 	try {
 		validateStoredModel(model)
@@ -137,188 +144,44 @@ export async function newModel(): Promise<void> {
 	ui.markSaved()
 }
 
-// ─── Export scene building ───────────────────────────────────────────────────
-
-const MAX_INSTANCE_DEPTH = 32
-
-function isLayerVisible(model: SceneModel, layerId: string): boolean {
-	const layer = model.layers[layerId]
-	return layer ? layer.visible : true
-}
-
-/**
- * Optional texture support for exporters that can embed images (GLB).
- * Textures decode async — exporters that pass a context must await
- * `Promise.all(ctx.pending)` before parsing the group.
- */
-interface ExportTextureContext {
-	cache: Map<string, THREE.Texture>
-	pending: Promise<void>[]
-}
-
-function getExportTexture(ctx: ExportTextureContext, dataUrl: string): THREE.Texture {
-	let texture = ctx.cache.get(dataUrl)
-	if (!texture) {
-		const tex = new THREE.Texture()
-		tex.wrapS = THREE.RepeatWrapping
-		tex.wrapT = THREE.RepeatWrapping
-		tex.colorSpace = THREE.SRGBColorSpace
-		ctx.pending.push(
-			new Promise<void>((resolve) => {
-				const img = new Image()
-				img.onload = () => {
-					tex.image = img
-					tex.needsUpdate = true
-					resolve()
-				}
-				img.onerror = () => resolve() // export proceeds untextured on decode failure
-				img.src = dataUrl
-			}),
-		)
-		ctx.cache.set(dataUrl, tex)
-		texture = tex
-	}
-	return texture
-}
-
-function buildGeometryMeshes(
-	geo: Pick<DefinitionGeometry, 'vertices' | 'edges' | 'faces'>,
-	model: SceneModel,
-	parent: THREE.Object3D,
-	textureCtx?: ExportTextureContext,
-): void {
-	for (const face of Object.values(geo.faces)) {
-		if (face.hidden || face.vertices.length < 3) continue
-		if (!isLayerVisible(model, face.layerId)) continue
-		// P0.4 hole support: shared triangulation excludes hole regions.
-		let positions: Vec3[]
-		let indices: number[]
-		try {
-			;({ positions, indices } = getFaceTriangulation(geo, face))
-		} catch {
-			continue
-		}
-		if (indices.length === 0) continue
-
-		const mat = face.materialId ? model.materials[face.materialId] : null
-		const scaleU = mat?.textureScaleU && mat.textureScaleU > 0 ? mat.textureScaleU : DEFAULT_TEXTURE_SCALE
-		const scaleV = mat?.textureScaleV && mat.textureScaleV > 0 ? mat.textureScaleV : DEFAULT_TEXTURE_SCALE
-
-		const posArray = new Float32Array(positions.length * 3)
-		for (let i = 0; i < positions.length; i++) {
-			posArray[i * 3] = positions[i][0]
-			posArray[i * 3 + 1] = positions[i][1]
-			posArray[i * 3 + 2] = positions[i][2]
-		}
-		const geometry = new THREE.BufferGeometry()
-		geometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3))
-		geometry.setAttribute('uv', new THREE.BufferAttribute(planarFaceUVs(positions, face.normal, scaleU, scaleV), 2))
-		geometry.setIndex(indices)
-		geometry.computeVertexNormals()
-
-		const material = new THREE.MeshStandardMaterial({
-			color: new THREE.Color(mat?.color ?? '#d4d4d4'),
-			opacity: mat?.opacity ?? 1,
-			transparent: (mat?.opacity ?? 1) < 1,
-			side: THREE.DoubleSide,
-		})
-		if (textureCtx && mat?.textureUrl) {
-			material.map = getExportTexture(textureCtx, mat.textureUrl)
-		}
-		parent.add(new THREE.Mesh(geometry, material))
-	}
-}
-
-function addInstanceObjects(
-	instances: Record<string, ComponentInstance>,
-	model: SceneModel,
-	parent: THREE.Object3D,
-	depth: number,
-	textureCtx?: ExportTextureContext,
-): void {
-	if (depth >= MAX_INSTANCE_DEPTH) return
-	for (const instance of Object.values(instances)) {
-		if (instance.hidden || !isLayerVisible(model, instance.layerId)) continue
-		const def = model.componentDefinitions[instance.definitionId]
-		if (!def) continue
-		const group = new THREE.Group()
-		group.name = instance.name || def.name
-		group.matrixAutoUpdate = false
-		group.matrix.fromArray(instance.transform)
-		buildGeometryMeshes(def.geometry, model, group, textureCtx)
-		addInstanceObjects(def.geometry.instances ?? {}, model, group, depth + 1, textureCtx)
-		parent.add(group)
-	}
-}
-
-/**
- * Rebuild the rendered model geometry as a standalone THREE.Group. Pass a
- * texture context to include material textures (GLB only — STL/OBJ can't
- * carry them); the caller must await the context's pending promises before
- * exporting.
- */
-export function buildExportGroup(model: SceneModel, textureCtx?: ExportTextureContext): THREE.Group {
-	const root = new THREE.Group()
-	root.name = 'ThreeMeshModel'
-	buildGeometryMeshes(model, model, root, textureCtx)
-	addInstanceObjects(model.componentInstances, model, root, 0, textureCtx)
-	root.updateMatrixWorld(true)
-	return root
-}
-
-/**
- * Standalone mesh group for ONE definition in its local coordinate system
- * (nested child instances included). Used by the Components panel thumbnail
- * renderer (P3.9) — same builders as the exporters, so previews match what
- * the definition renders as.
- */
-export function buildDefinitionGroup(model: SceneModel, def: { geometry: DefinitionGeometry }): THREE.Group {
-	const group = new THREE.Group()
-	buildGeometryMeshes(def.geometry, model, group)
-	addInstanceObjects(def.geometry.instances ?? {}, model, group, 1)
-	group.updateMatrixWorld(true)
-	return group
-}
-
 // ─── Exporters ───────────────────────────────────────────────────────────────
 
-export async function exportSTL(): Promise<void> {
-	const { STLExporter } = await import('three/addons/exporters/STLExporter.js')
-	const model = useSceneStore.getState().model
+/** Snapshot the committed document before any lazy module or image loads. */
+async function exportMesh(ext: 'stl' | 'obj' | 'glb'): Promise<void> {
+	const { history, historyIndex } = useSceneStore.getState()
+	const model = history[historyIndex].model
 	const fileName = useUIStore.getState().fileName
-	const group = buildExportGroup(model)
-	const result = new STLExporter().parse(group, { binary: true }) as unknown as DataView<ArrayBuffer>
-	downloadBlob(new Blob([result.buffer], { type: 'model/stl' }), `${fileName}.stl`)
+	const textureCtx: ExportTextureContext = { cache: new Map(), pending: [] }
+	try {
+		const group = ext === 'glb' ? buildExportGroup(model, textureCtx, 'gltf') : buildExportGroup(model)
+		if (!group.getObjectByProperty('isMesh', true)) throw new Error('The model has no visible faces.')
+		let blob: Blob
+		if (ext === 'stl') {
+			const { STLExporter } = await import('three/addons/exporters/STLExporter.js')
+			const data = new STLExporter().parse(group, { binary: true }) as DataView<ArrayBuffer>
+			blob = new Blob([data], { type: 'model/stl' })
+		} else if (ext === 'obj') {
+			const { OBJExporter } = await import('three/addons/exporters/OBJExporter.js')
+			blob = new Blob([new OBJExporter().parse(group)], { type: 'model/obj' })
+		} else {
+			const [{ GLTFExporter }] = await Promise.all([
+				import('three/addons/exporters/GLTFExporter.js'), Promise.all(textureCtx.pending),
+			])
+			const data = await new GLTFExporter().parseAsync(group, { binary: true })
+			if (!(data instanceof ArrayBuffer)) throw new Error('Expected a binary glTF document.')
+			blob = new Blob([data], { type: 'model/gltf-binary' })
+		}
+		downloadBlob(blob, `${fileName}.${ext}`)
+	} catch (error) {
+		showToast(`Could not export ${ext.toUpperCase()}. ${error instanceof Error ? error.message : String(error)}`, 'error')
+	} finally {
+		textureCtx.cache.forEach(texture => texture.dispose())
+	}
 }
 
-export async function exportOBJ(): Promise<void> {
-	const { OBJExporter } = await import('three/addons/exporters/OBJExporter.js')
-	const model = useSceneStore.getState().model
-	const fileName = useUIStore.getState().fileName
-	const group = buildExportGroup(model)
-	const text = new OBJExporter().parse(group)
-	downloadBlob(new Blob([text], { type: 'model/obj' }), `${fileName}.obj`)
-}
-
-export async function exportGLB(): Promise<void> {
-	const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js')
-	const model = useSceneStore.getState().model
-	const fileName = useUIStore.getState().fileName
-	// GLB embeds textures — build with a texture context and wait for the
-	// data-URL images to decode before parsing.
-	const textureCtx: { cache: Map<string, THREE.Texture>; pending: Promise<void>[] } = { cache: new Map(), pending: [] }
-	const group = buildExportGroup(model, textureCtx)
-	await Promise.all(textureCtx.pending)
-	const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
-		new GLTFExporter().parse(
-			group,
-			(result) => resolve(result as ArrayBuffer),
-			(err) => reject(err),
-			{ binary: true },
-		)
-	})
-	downloadBlob(new Blob([buffer], { type: 'model/gltf-binary' }), `${fileName}.glb`)
-}
+export const exportSTL = () => exportMesh('stl')
+export const exportOBJ = () => exportMesh('obj')
+export const exportGLB = () => exportMesh('glb')
 
 /**
  * PNG snapshot of the viewport. WebGL buffers are cleared after present, so
@@ -673,10 +536,13 @@ function object3DToGeometry(object: THREE.Object3D, layerId: string): ImportedGe
 		if (!pos) return
 		const index = geom.index
 		const count = index ? index.count : pos.count
+		const mirrored = child.matrixWorld.determinant() < 0
 		for (let i = 0; i + 2 < count; i += 3) {
 			const i0 = index ? index.getX(i) : i
-			const i1 = index ? index.getX(i + 1) : i + 1
-			const i2 = index ? index.getX(i + 2) : i + 2
+			const second = i + (mirrored ? 2 : 1)
+			const third = i + (mirrored ? 1 : 2)
+			const i1 = index ? index.getX(second) : second
+			const i2 = index ? index.getX(third) : third
 			pa.fromBufferAttribute(pos, i0).applyMatrix4(child.matrixWorld)
 			pb.fromBufferAttribute(pos, i1).applyMatrix4(child.matrixWorld)
 			pc.fromBufferAttribute(pos, i2).applyMatrix4(child.matrixWorld)
@@ -737,7 +603,12 @@ async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 		const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
 			new GLTFLoader(createLocalOnlyLoadingManager()).parse(source, '', resolve, reject)
 		})
-		return { object: gltf.scene }
+		// glTF world distances are meters. Apply the conversion outside the
+		// node hierarchy so translations and mesh positions scale together.
+		const root = new THREE.Group()
+		root.scale.setScalar(UNIT_TO_INCHES.m)
+		root.add(gltf.scene)
+		return { object: root }
 	}
 	if (ext === 'svg') {
 		const parsed = await parseSVG(await file.text())
@@ -755,7 +626,7 @@ async function parseForeignFile(file: File): Promise<ParsedForeignFile> {
 
 /**
  * Convert a parsed Object3D into a new component definition + one instance
- * placed at the origin, commit it to the store and select it.
+ * placed at the active context origin, commit it to the store and select it.
  * Returns the new instance id. Throws on empty/oversized meshes.
  */
 export function importObjectAsComponent(object: THREE.Object3D, name: string, description = ''): string {
@@ -777,20 +648,12 @@ export function importObjectAsComponent(object: THREE.Object3D, name: string, de
 				geometry: { vertices: geo.vertices, edges: geo.edges, faces: geo.faces, instances: {} },
 			},
 		},
-		componentInstances: {
-			...model.componentInstances,
-			[instId]: {
-				id: instId,
-				definitionId: defId,
-				name: '',
-				transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-				layerId: model.activeLayerId,
-				hidden: false,
-				locked: false,
-			},
-		},
 	}
-	store.applyModel(newModel)
+	const placed = insertInstance(newModel, store.editingPath, {
+		id: instId, definitionId: defId, name: '', transform: [...IDENTITY_MAT4],
+		layerId: model.activeLayerId, hidden: false, locked: false,
+	})
+	if (!store.applyModel(placed)) throw new Error('Could not place the component in this hierarchy.')
 	store.setSelection([instId])
 	store.pushToHistory(`Import ${name}`)
 	return instId
@@ -808,6 +671,7 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 		if (file.size > MAX_FOREIGN_FILE_BYTES) {
 			throw new Error('File is larger than the 100 MB safety limit.')
 		}
+		const start = useSceneStore.getState()
 		const parsed = await parseForeignFile(file)
 		if (parsed.svg) {
 			const settings = await showSVGImportDialog({
@@ -819,6 +683,7 @@ export async function importForeignFile(fileArg?: File, accept = '.stl,.obj,.fbx
 			if (!settings) return
 			parsed.object.scale.multiplyScalar(settings.scale)
 		}
+		if (!isSceneCurrent(start)) throw new Error('The model or editing context changed. Import the file again.')
 		const baseName = file.name.replace(/\.[^.]+$/, '')
 		importObjectAsComponent(parsed.object, baseName, `Imported from ${file.name}`)
 		const size = parsed.svg
