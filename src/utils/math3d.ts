@@ -74,28 +74,10 @@ export interface Plane {
 export function planeFromPoints(points: Vec3[]): Plane | null {
   if (points.length < 3) return null
 
-  // Newell's method for best-fit plane normal
-  let nx = 0, ny = 0, nz = 0
-  const n = points.length
-  for (let i = 0; i < n; i++) {
-    const curr = points[i]
-    const next = points[(i + 1) % n]
-    nx += (curr[1] - next[1]) * (curr[2] + next[2])
-    ny += (curr[2] - next[2]) * (curr[0] + next[0])
-    nz += (curr[0] - next[0]) * (curr[1] + next[1])
-  }
-
-  const normal = vec3Normalize([nx, ny, nz])
+  const normal = vec3Normalize(polygonAreaVector(points))
   if (vec3Length(normal) < 1e-10) return null
 
-  // Use centroid to compute constant
-  const centroid: Vec3 = [
-    points.reduce((s, p) => s + p[0], 0) / n,
-    points.reduce((s, p) => s + p[1], 0) / n,
-    points.reduce((s, p) => s + p[2], 0) / n,
-  ]
-
-  return { normal, constant: -vec3Dot(normal, centroid) }
+  return { normal, constant: -vec3Dot(normal, polygonCentroid(points)) }
 }
 
 export function pointToPlaneDistance(point: Vec3, plane: Plane): number {
@@ -202,20 +184,25 @@ export function screenToNDC(x: number, y: number, width: number, height: number)
 
 // ─── Polygon Operations ──────────────────────────────────────────────────────
 
-export function polygonArea(points: Vec3[]): number {
-  if (points.length < 3) return 0
-  // Newell's method: accumulate the cross-product (vector area), then take
-  // half its magnitude. Correct for planar polygons in any orientation.
+/**
+ * Newell's vector is twice the oriented area. Subtracting the local origin
+ * before the products avoids cancellation on translated models.
+ */
+function polygonAreaVector(points: Vec3[]): Vec3 {
+  if (points.length < 3) return [0, 0, 0]
+  const x = points[0][0], y = points[0][1], z = points[0][2]
   let ax = 0, ay = 0, az = 0
-  const n = points.length
-  for (let i = 0; i < n; i++) {
-    const a = points[i]
-    const b = points[(i + 1) % n]
-    ax += a[1] * b[2] - b[1] * a[2]
-    ay += a[2] * b[0] - b[2] * a[0]
-    az += a[0] * b[1] - b[0] * a[1]
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i], b = points[(i + 1) % points.length]
+    ax += (a[1] - b[1]) * ((a[2] - z) + (b[2] - z))
+    ay += (a[2] - b[2]) * ((a[0] - x) + (b[0] - x))
+    az += (a[0] - b[0]) * ((a[1] - y) + (b[1] - y))
   }
-  return Math.sqrt(ax * ax + ay * ay + az * az) / 2
+  return [ax, ay, az]
+}
+
+export function polygonArea(points: Vec3[]): number {
+  return vec3Length(polygonAreaVector(points)) / 2
 }
 
 export function polygonCentroid(points: Vec3[]): Vec3 {
@@ -228,95 +215,70 @@ export function polygonCentroid(points: Vec3[]): Vec3 {
 }
 
 export function polygonNormal(points: Vec3[]): Vec3 {
-  const plane = planeFromPoints(points)
-  return plane ? plane.normal : [0, 1, 0]
+  const normal = vec3Normalize(polygonAreaVector(points))
+  return vec3Dot(normal, normal) > 0 ? normal : [0, 1, 0]
 }
 
-/** Ear-clipping triangulation. Returns indices into the points array. */
+/** Simple polygons use the same projected Earcut path as faces with holes.
+ * Keep triangles and quads allocation-light for imported meshes and walls. */
 export function triangulate(points: Vec3[]): number[] {
-  const n = points.length
-  if (n < 3) return []
-  if (n === 3) return [0, 1, 2]
+  if (points.length < 3) return []
+  if (points.length === 3) return [0, 1, 2]
+  if (points.length !== 4) return triangulateProjected(points, [])
 
-  const indices: number[] = []
-  const remaining = Array.from({ length: n }, (_, i) => i)
-  const normal = polygonNormal(points)
-
-  let iterations = 0
-  while (remaining.length > 3 && iterations < n * n) {
-    iterations++
-    for (let i = 0; i < remaining.length; i++) {
-      const prev = remaining[(i - 1 + remaining.length) % remaining.length]
-      const curr = remaining[i]
-      const next = remaining[(i + 1) % remaining.length]
-
-      const a = points[prev]
-      const b = points[curr]
-      const c = points[next]
-
-      if (isEar(a, b, c, points, remaining, normal)) {
-        indices.push(prev, curr, next)
-        remaining.splice(i, 1)
-        break
-      }
-    }
-  }
-
-  if (remaining.length === 3) {
-    indices.push(remaining[0], remaining[1], remaining[2])
-  }
-
-  return indices
+  const [a, b, c, d] = points
+  const area = polygonAreaVector(points)
+  const forward = (u: Vec3, v: Vec3, w: Vec3) =>
+    vec3Dot(vec3Cross(vec3Sub(v, u), vec3Sub(w, u)), area) > 0
+  // The valid diagonal of a concave quad keeps both triangles facing
+  // forward. Prefer the historical 1–3 diagonal when either would work.
+  if (forward(d, a, b) && forward(b, c, d)) return [3, 0, 1, 1, 2, 3]
+  if (forward(a, b, c) && forward(a, c, d)) return [0, 1, 2, 0, 2, 3]
+  if (a[0] === d[0] && a[1] === d[1] && a[2] === d[2] && forward(a, b, c)) return [0, 1, 2]
+  return []
 }
 
-function isEar(a: Vec3, b: Vec3, c: Vec3, points: Vec3[], remaining: number[], normal: Vec3): boolean {
-  // Check if triangle ABC is convex (winding correct)
-  const ab = vec3Sub(b, a)
-  const bc = vec3Sub(c, b)
-  const cross = vec3Cross(ab, bc)
-  if (vec3Dot(cross, normal) < 0) return false
-
-  // Check no other points inside this triangle
-  for (const idx of remaining) {
-    const p = points[idx]
-    if (vec3Equal(p, a) || vec3Equal(p, b) || vec3Equal(p, c)) continue
-    if (pointInTriangle(p, a, b, c, normal)) return false
-  }
-  return true
+export function triangulateWithHoles(outer: Vec3[], holes: Vec3[][], normal?: Vec3): number[] {
+  if (outer.length < 3) return []
+  if (holes.length === 0) return triangulate(outer)
+  return triangulateProjected(outer, holes, normal)
 }
 
 /**
- * Triangulate a planar polygon WITH hole loops (P0.4 island support).
- * Projects outer + hole points into the plane basis (buildPlaneAxes) and runs
- * THREE.ShapeUtils.triangulateShape (earcut — winding-agnostic for both the
- * contour and the holes). Returns flat triangle indices into the CONCATENATED
- * point array [outer..., hole0..., hole1..., ...]. Callers must pre-filter
- * hole loops to length >= 3 so the concatenation offsets line up. Falls back
- * to the legacy ear-clipper when there are no holes (identical output).
+ * Project onto the plane with the largest signed area. Swapping the two
+ * projection axes for a negative normal preserves winding through Earcut.
+ * Returned indices address [outer..., hole0..., hole1..., ...].
  */
-export function triangulateWithHoles(outer: Vec3[], holes: Vec3[][], normal?: Vec3): number[] {
-  if (holes.length === 0) return triangulate(outer)
-  if (outer.length < 3) return []
-
-  const n = normal && vec3Length(normal) > 0.5 ? normal : polygonNormal(outer)
-  const { xAxis, yAxis } = buildPlaneAxes(n)
+function triangulateProjected(outer: Vec3[], holes: Vec3[][], normal?: Vec3): number[] {
+  const n = normal && vec3Dot(normal, normal) > 0.25 ? normal : polygonNormal(outer)
+  const x = Math.abs(n[0]), y = Math.abs(n[1]), z = Math.abs(n[2])
+  const drop = x >= y && x >= z ? 0 : y >= z ? 1 : 2
+  const u = (drop + (n[drop] < 0 ? 2 : 1)) % 3
+  const v = (drop + (n[drop] < 0 ? 1 : 2)) % 3
   const origin = outer[0]
-  const to2D = (p: Vec3): THREE.Vector2 => {
-    const d = vec3Sub(p, origin)
-    return new THREE.Vector2(vec3Dot(d, xAxis), vec3Dot(d, yAxis))
-  }
-
-  const contour = outer.map(to2D)
-  const holes2D = holes.map(h => h.map(to2D))
+  const project = (p: Vec3) => new THREE.Vector2(p[u] - origin[u], p[v] - origin[v])
+  const contour = outer.map(project)
+  const cutouts = holes.map(h => h.map(project))
   try {
-    const tris = THREE.ShapeUtils.triangulateShape(contour, holes2D)
+    const triangles = THREE.ShapeUtils.triangulateShape(contour, cutouts)
     const indices: number[] = []
-    for (const t of tris) indices.push(t[0], t[1], t[2])
+    // ShapeUtils removes repeated closing points from its inputs. Preserve
+    // the caller's original offsets for all subsequent hole indices.
+    if (holes.length && (contour.length !== outer.length || cutouts.some((h, i) => h.length !== holes[i].length))) {
+      const remap = Array.from({ length: contour.length }, (_, i) => i)
+      let start = outer.length
+      for (let i = 0; i < holes.length; i++) {
+        for (let j = 0; j < cutouts[i].length; j++) remap.push(start + j)
+        start += holes[i].length
+      }
+      for (const t of triangles) indices.push(remap[t[0]], remap[t[1]], remap[t[2]])
+    } else {
+      for (const t of triangles) indices.push(t[0], t[1], t[2])
+    }
     return indices
   } catch {
-    // Degenerate input (self-intersecting hole, etc.) — render the outer
-    // loop solid rather than nothing.
-    return triangulate(outer)
+    // Malformed input must not fill a cutout or retry the same contour.
+    return []
   }
 }
 
@@ -344,15 +306,6 @@ export function pointInPlanarPolygon(point: Vec3, polygon: Vec3[], normal: Vec3,
     if ((a[v] > py) !== (b[v] > py) && px < a[u] + (py - a[v]) * dx / dy) inside = !inside
   }
   return inside
-}
-
-function pointInTriangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, normal: Vec3): boolean {
-  const d1 = vec3Dot(vec3Cross(vec3Sub(b, a), vec3Sub(p, a)), normal)
-  const d2 = vec3Dot(vec3Cross(vec3Sub(c, b), vec3Sub(p, b)), normal)
-  const d3 = vec3Dot(vec3Cross(vec3Sub(a, c), vec3Sub(p, c)), normal)
-  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0
-  const hasPos = d1 > 0 || d2 > 0 || d3 > 0
-  return !(hasNeg && hasPos)
 }
 
 // ─── Geometry Utilities ──────────────────────────────────────────────────────

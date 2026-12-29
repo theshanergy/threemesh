@@ -79,17 +79,16 @@ export interface FaceTriangulation {
 }
 
 /**
- * Triangulation of a face including its hole loops. Hole-free faces produce
- * exactly the legacy ear-clip output (positions = outer loop). Throws when an
- * OUTER vertex is missing (same contract as getFaceVertexPositions — callers
- * already guard); broken hole loops degrade to solid.
+ * Resolve the outer loop once. Only faces with cutouts need additional
+ * position and id buffers. Missing outer vertices throw as in
+ * getFaceVertexPositions while unresolved hole loops are skipped.
  */
 export function getFaceTriangulation(model: VertexSource, face: Face): FaceTriangulation {
   const outer = getFaceVertexPositions(model, face)
-  const { ids, points } = getFaceHoleLoops(model, face)
-  if (points.length === 0) {
+  if (!face.holes?.length) {
     return { positions: outer, vertexIds: face.vertices, indices: triangulate(outer) }
   }
+  const { ids, points } = getFaceHoleLoops(model, face)
   return {
     positions: [...outer, ...points.flat()],
     vertexIds: [...face.vertices, ...ids.flat()],
