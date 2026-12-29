@@ -21,15 +21,16 @@ import type { SceneModel, Vec3 } from '@/types'
 import {
   addEdge,
   addFace,
+  appendGeometry,
   findEdge,
   getOrCreateVerticesBatch,
   getVertexPos,
   splitAllEdgesAtVertex,
 } from './GeometryModel'
 import { isFaceBoundary, removePartitionedFaces, runFaceDetection } from './FaceDetection'
-import { attachIslandFace } from './FaceGeometry'
+import { boundariesIntersect, integrateDrawnFace } from './FaceGeometry'
 import { findFaceIdByCycle, getVertexEdgesIndex, getVertexGrid, isSpatialIndexingEnabled } from './SpatialIndex'
-import { isPointOnSegment, vec3Dot, vec3Sub } from '@/utils/math3d'
+import { arePointsCoplanar, isPointOnSegment, planeFromPoints, vec3Dot, vec3Sub } from '@/utils/math3d'
 
 export interface CommitLoopOptions {
   /** Soft flag applied to newly created loop edges (circle/polygon segments). */
@@ -79,14 +80,15 @@ export function commitLoop(
     vertexIds.pop()
   }
 
-  const facesBefore = new Set(Object.keys(m.faces))
-
   // 2. Split every existing edge that geometrically passes through one of
   // the loop vertices, so the loop connects into surrounding topology.
   for (const vid of vertexIds) {
     m = splitAllEdgesAtVertex(m, vid)
   }
+  const detached = appendDetachedContour(model, m, vertexIds, true, opts)
+  if (detached) return detached
   vertexIds = includeBoundarySplits(m, vertexIds, true)
+  const facesBefore = new Set(Object.keys(m.faces))
 
   // 3 + 4. Add loop edges; run face detection for each newly created edge.
   // Pre-existing edges are reused as-is and skipped for detection — their
@@ -131,7 +133,8 @@ export function commitLoop(
     // pre-existing edges (face detection never ran) — attach it as a hole
     // of its coplanar host. No-op when the host already carries the loop
     // (shared vertices reject the attach).
-    m = attachIslandFace(m, fid).model
+    m = integrateDrawnFace(m, fid)
+    if (!m.faces[fid]) loopFaceId = null
   }
 
   // 6. Drop pre-existing faces that the new faces exactly partition.
@@ -177,6 +180,8 @@ export function commitChain(
   for (const vid of vertexIds) {
     m = splitAllEdgesAtVertex(m, vid)
   }
+  const detached = appendDetachedContour(model, m, vertexIds, false, opts)
+  if (detached) return { model: detached.model, vertexIds, changed: true }
   vertexIds = includeBoundarySplits(m, vertexIds, false)
 
   // Add each segment; run face detection on newly created edges only.
@@ -198,6 +203,37 @@ export function commitChain(
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * With all-new vertices, no edge splits and a simple planar path, no
+ * intermediate segment can close a region. Append the whole stroke once.
+ * An open stroke may close back onto its own first point. Any contact with
+ * existing topology takes the ordinary segment-by-segment path.
+ */
+function appendDetachedContour(
+  original: SceneModel, model: SceneModel, ids: string[], closed: boolean, opts: CommitLoopOptions,
+): CommitLoopResult | null {
+  if (ids.length < 3 || model.edges !== original.edges || ids.some(id => original.vertices[id])) return null
+  const repeatsFirst = !closed && ids[0] === ids[ids.length - 1]
+  const loop = repeatsFirst ? ids.slice(0, -1) : ids
+  if (new Set(loop).size !== loop.length) return null
+  const points = loop.map(id => getVertexPos(model, id))
+  const plane = planeFromPoints(points)
+  if (!plane || !arePointsCoplanar(points) || boundariesIntersect(points, plane.normal)) return null
+
+  const edgeIds: string[] = []
+  const newFaceIds: string[] = []
+  const next = appendGeometry(model, add => {
+    const edgeCount = closed ? ids.length : ids.length - 1
+    for (let i = 0; i < edgeCount; i++) {
+      edgeIds.push(add.edge(ids[i], ids[(i + 1) % ids.length], opts))
+    }
+    if (closed || repeatsFirst) newFaceIds.push(add.face(loop, { layerId: opts.layerId }))
+  })
+  const result = newFaceIds.length ? integrateDrawnFace(next, newFaceIds[0]) : next
+  if (newFaceIds.length && !result.faces[newFaceIds[0]]) newFaceIds.pop()
+  return { model: result, vertexIds: ids, edgeIds, newFaceIds, loopFaceId: newFaceIds[0] ?? null }
+}
 
 /**
  * Reuse a subdivided boundary when redrawing a segment between two existing

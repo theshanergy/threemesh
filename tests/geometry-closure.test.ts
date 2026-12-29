@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { commitChain, commitLoop } from '@/core/CommitGeometry'
-import { createEmptyModel, removeFace } from '@/core/GeometryModel'
+import { addLayer, createEmptyModel, removeFace } from '@/core/GeometryModel'
 import { getFaceArea } from '@/core/FaceGeometry'
 import type { Vec3 } from '@/types'
 
@@ -85,4 +85,56 @@ test('a redrawn island refills the same opening without removing its host hole',
   expect(restored.loopFaceId).toBeTruthy()
   expect(restored.model.faces[host.loopFaceId!].holes).toHaveLength(1)
   expect(Object.keys(restored.model.faces)).toHaveLength(2)
+})
+
+test('detached strokes batch thousands of segments and retain curve flags and tags', () => {
+  const [base, layerId] = addLayer(createEmptyModel(), 'Profile')
+  const opts = { soft: true, smooth: true, curve: true, layerId }
+  const points = Array.from({ length: 2048 }, (_, i): Vec3 => {
+    const a = i * Math.PI / 1024
+    return [100*Math.sin(a), 2, 100*Math.cos(a)]
+  })
+  const shape = commitLoop(base, points, opts)
+  expect(shape.edgeIds).toHaveLength(points.length)
+  expect(shape.newFaceIds).toEqual([shape.loopFaceId])
+  expect(shape.model.faces[shape.loopFaceId!].layerId).toBe(layerId)
+  expect(shape.model.edges[shape.edgeIds[points.length - 1]]).toMatchObject(opts)
+  const chain = commitChain(base, [...points,points[0]], opts)
+  expect(Object.keys(chain.model.edges)).toHaveLength(points.length)
+  expect(Object.keys(chain.model.faces)).toHaveLength(1)
+  expect(chain.vertexIds[points.length]).toBe(chain.vertexIds[0])
+})
+
+test('nested islands own their immediate cutouts in every drawing order', () => {
+  for (const order of [[0,2,4], [0,4,2], [2,0,4], [2,4,0], [4,0,2], [4,2,0]]) {
+    let model = createEmptyModel()
+    for (const k of order) {
+      const q = 10 - k
+      model = commitLoop(model, [[k,0,k],[q,0,k],[q,0,q],[k,0,q]]).model
+    }
+    expect(Object.values(model.faces).map(f => getFaceArea(model, f)).sort((a,b) => a-b)).toEqual([4,32,64])
+  }
+})
+
+test('enclosing an erased island transfers the empty opening to its immediate host', () => {
+  const outer = commitLoop(createEmptyModel(), square())
+  const inner = commitLoop(outer.model, [[4,0,4],[6,0,4],[6,0,6],[4,0,6]])
+  const erased = removeFace(inner.model, inner.loopFaceId!)
+  const frame = commitLoop(erased, [[2,0,2],[8,0,2],[8,0,8],[2,0,8]])
+  expect(getFaceArea(frame.model, frame.model.faces[frame.loopFaceId!])).toBe(32)
+  expect(getFaceArea(frame.model, frame.model.faces[outer.loopFaceId!])).toBe(64)
+  expect(erased.faces[outer.loopFaceId!].holes?.[0]).toEqual(inner.vertexIds)
+})
+
+test('crossing contours stay editable as linework without covering a concavity', () => {
+  const star: Vec3[] = [[0,0,0], [10,0,9], [1,0,6], [7,0,0]]
+  const crossed = commitLoop(createEmptyModel(), star)
+  expect(crossed.loopFaceId).toBeNull()
+  expect(crossed.edgeIds).toHaveLength(4)
+  const u = commitLoop(createEmptyModel(),
+    [[0,0,0],[10,0,0],[10,0,8],[6,0,8],[6,0,3],[4,0,3],[4,0,8],[0,0,8]])
+  const across = commitLoop(u.model, [[1,0,4],[8,0,4],[8,0,7],[1,0,7]])
+  expect(across.loopFaceId).toBeNull()
+  expect(across.newFaceIds).toHaveLength(0)
+  expect(across.model.faces[u.loopFaceId!]).toBe(u.model.faces[u.loopFaceId!])
 })

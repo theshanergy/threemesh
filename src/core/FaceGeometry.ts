@@ -13,9 +13,11 @@
 import type { Face, SceneModel, Vec3 } from '@/types'
 import { Box3, Vector3 } from 'three'
 import { BoundsTree } from './BoundsTree'
+import { canonicalCycleKey } from './SpatialIndex'
 import {
   getFaceVertexPositions,
   getVertexPos,
+  removeFace,
   type VertexSource,
 } from './GeometryModel'
 import {
@@ -109,78 +111,114 @@ export function getFaceArea(model: VertexSource, face: Face): number {
 
 export interface AttachIslandResult {
   model: SceneModel
-  /** Id of the host face that gained a hole, or null when no host matched. */
+  /** Id of the face that gained a hole, or null when no host matched. */
   hostId: string | null
+  /** A newly drawn loop crossing existing geometry must stay as linework. */
+  blocked?: boolean
+}
+
+interface Perimeter {
+  faceId?: string
+  ids: string[]
+  points: Vec3[]
 }
 
 /**
- * Island subdivision: if `faceId` is a coplanar loop STRICTLY inside another
- * face — no shared vertices with the host's outer boundary or existing
- * holes, every vertex inside the host's outer loop and outside its holes,
- * and no existing hole inside the island — add the island's outer loop as a
- * hole of that host. The island face itself is kept on top (SketchUp
- * result: island face + host-with-hole, no z-fighting).
- *
- * Nested islands work naturally: a loop inside an existing island face is
- * rejected by the OUTER host (its points fall inside the host's hole) and
- * attaches to the island face instead; when several hosts qualify the
- * smallest-area one wins.
- *
- * Annotated limitations: loops crossing or overlapping an existing hole, or
- * enclosing one, are left alone (no hole added — today's behavior).
+ * Insert an island into the smallest containing face. A newly drawn loop
+ * can itself enclose older islands or empty openings. Transfer those holes
+ * from the host, so nested loops work in any drawing order.
  */
 export function attachIslandFace(model: SceneModel, faceId: string): AttachIslandResult {
   const face = model.faces[faceId]
-  if (!face || face.vertices.length < 3) return { model, hostId: null }
-  let facePts: Vec3[]
-  try {
-    facePts = getFaceVertexPositions(model, face)
-  } catch {
-    return { model, hostId: null }
-  }
-  const faceVertexSet = new Set(face.vertices)
-
-  let best: { id: string; area: number } | null = null
-  for (const host of Object.values(model.faces)) {
+  const unchanged = { model, hostId: null }
+  const blocked = { ...unchanged, blocked: true }
+  const points = face && resolveLoopPositions(model, face.vertices)
+  if (!points || points.length < 3) return unchanged
+  const vertices = new Set(face.vertices)
+  const enclosed: Perimeter[] = []
+  let best: { host: Face; area: number; keep: string[][]; transfer: Perimeter[] } | null = null
+  for (const host of overlappingFaces(model, points)) {
     if (host.id === faceId || host.vertices.length < 3) continue
-    let hostPts: Vec3[]
-    try {
-      hostPts = getFaceVertexPositions(model, host)
-    } catch {
+    // A shared vertex belongs to a perimeter subdivision or a redrawn hole.
+    if (host.vertices.some(id => vertices.has(id)) ||
+        host.holes?.some(loop => loop.some(id => vertices.has(id)))) continue
+    const boundary = resolveLoopPositions(model, host.vertices)
+    if (!boundary || !arePointsCoplanar([...boundary, ...points])) continue
+
+    const relation = loopRelation(points, boundary, face.normal)
+    if (relation === 'contact') return blocked
+    if (relation === 'disjoint') continue
+    if (relation === 'contains') {
+      enclosed.push({ faceId: host.id, ids: host.vertices, points: boundary })
       continue
     }
 
-    // No shared vertices with the host boundary or its existing holes — a
-    // loop touching the host is the subdivision path, not an island.
-    // (Cheap check first: subdivision-created faces bail here.)
-    if (host.vertices.some(v => faceVertexSet.has(v))) continue
-    const { ids: holeIds, points: holePts } = getFaceHoleLoops(model, host)
-    if (holeIds.some(loop => loop.some(v => faceVertexSet.has(v)))) continue
-
-    // Coplanar: the combined point set must lie on one plane.
-    if (!arePointsCoplanar([...hostPts, ...facePts])) continue
-
-    const normal = host.normal as Vec3
-    // Every island vertex strictly inside the host's outer loop…
-    if (!facePts.every(p => pointInPlanarPolygon(p, hostPts, normal))) continue
-    // …outside every existing hole (a loop crossing/overlapping a hole is
-    // left as today)…
-    if (holePts.some(h => facePts.some(p => pointInPlanarPolygon(p, h, normal)))) continue
-    // …and not enclosing an existing hole either (hole-in-hole is
-    // unrepresentable for the triangulator).
-    if (holePts.some(h => h.some(p => pointInPlanarPolygon(p, facePts, normal)))) continue
-
-    const area = polygonArea(hostPts)
-    if (!best || area < best.area) best = { id: host.id, area }
+    let inHole = false
+    const keep: string[][] = []
+    const transfer: Perimeter[] = []
+    for (const ids of host.holes ?? []) {
+      const hole = resolveLoopPositions(model, ids)
+      if (!hole) return blocked
+      const location = loopRelation(hole, points, face.normal)
+      if (location === 'contact') return blocked
+      if (location === 'contains') {
+        inHole = true
+        break
+      }
+      if (location === 'inside') transfer.push({ ids, points: hole })
+      else keep.push(ids)
+    }
+    if (inHole) continue
+    const area = polygonArea(boundary)
+    if (!best || area < best.area) best = { host, area, keep, transfer }
   }
-  if (!best) return { model, hostId: null }
+  if (!best && !enclosed.length) return unchanged
 
-  const host = model.faces[best.id]
-  const holes = [...(host.holes ?? []), [...face.vertices]]
-  return {
-    model: { ...model, faces: { ...model.faces, [best.id]: { ...host, holes } } },
-    hostId: best.id,
+  // Outside any host, the new perimeter can surround a whole stack of
+  // nested islands. Only its immediate children become holes.
+  const incoming = best?.transfer ?? enclosed.sort((a, b) => polygonArea(b.points) - polygonArea(a.points))
+  const holes = getFaceHoleLoops(model, face)
+  const previous = holes.ids.length
+  const accepted = new Map<string, number>()
+  for (const ring of incoming) {
+    let covered = false
+    // Existing host holes are disjoint by construction. For independent
+    // islands, only check earlier perimeters whose boxes can overlap.
+    const candidates = Array.from({ length: previous }, (_, i) => i)
+    if (accepted.size) {
+      for (const other of overlappingFaces(model, ring.points)) {
+        const index = accepted.get(other.id)
+        if (index !== undefined) candidates.push(index)
+      }
+    }
+    for (const i of candidates) {
+      const relation = loopRelation(ring.points, holes.points[i], face.normal)
+      if (relation === 'inside' ||
+          (relation === 'contact' && canonicalCycleKey(ring.ids) === canonicalCycleKey(holes.ids[i]))) {
+        covered = true
+        break
+      }
+      if (relation !== 'disjoint') return blocked
+    }
+    if (!covered) {
+      if (ring.faceId) accepted.set(ring.faceId, holes.ids.length)
+      holes.ids.push(ring.ids)
+      holes.points.push(ring.points)
+    }
   }
+  if (!best && previous === holes.ids.length) return unchanged
+
+  const faces = { ...model.faces }
+  if (previous < holes.ids.length) faces[faceId] = { ...face, holes: holes.ids }
+  if (best) faces[best.host.id] = { ...best.host, holes: [...best.keep, [...face.vertices]] }
+  return { model: { ...model, faces }, hostId: best?.host.id ?? faceId }
+}
+
+/** Existing faces are never deleted by a failed imprint. For a newly drawn
+ * contour, retain just the edges when filling would create overlapping faces. */
+export function integrateDrawnFace(model: SceneModel, faceId: string): SceneModel {
+  const result = attachIslandFace(model, faceId)
+  return result.blocked ? removeFace(model, faceId) : result.model
 }
 
 // ─── Loop Utilities ──────────────────────────────────────────────────────────

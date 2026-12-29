@@ -18,7 +18,7 @@ import {
   vec3Cross, vec3Dot, vec3Length, vec3Negate, vec3Normalize, vec3Sub,
 } from '@/utils/math3d'
 import type { Vec3 } from '@/types'
-import { attachIslandFace, resolveLoopPositions } from './FaceGeometry'
+import { boundariesIntersect, integrateDrawnFace, resolveLoopPositions } from './FaceGeometry'
 import { canonicalCycleKey, findFaceIdByCycle, getVertexEdgesIndex } from './SpatialIndex'
 
 // Re-export: canonicalCycleKey historically lived here (CommitGeometry and
@@ -174,7 +174,7 @@ function findCyclesContainingEdge(
           const b = vec3Sub(points[i + 1], origin)
           area += vec3Dot(normal, vec3Cross(a, b))
         }
-        return area > 1e-10 && arePointsCoplanar(points) ? path : null
+        return area > 1e-10 && arePointsCoplanar(points) && !boundariesIntersect(points, normal) ? path : null
       }
       // Loose branches walk out and back. Erase the excursion from the
       // result while keeping the incoming direction for the next turn.
@@ -377,7 +377,7 @@ export function runFaceDetection(
   // open-chain tools that close a loop (arc pairs/lines/freehand via
   // commitChain) get island handling.
   for (const fid of newFaceIds) {
-    if (m.faces[fid]) m = attachIslandFace(m, fid).model
+    if (m.faces[fid]) m = integrateDrawnFace(m, fid)
   }
 
   return m
